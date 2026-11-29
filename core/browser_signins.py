@@ -63,6 +63,12 @@ UNSUPPORTED_NOTE = "Not supported - use Sign in inside Mist's browser instead"
 SIGNINS_EXPLANATION = (
     "Mist copies only the cookies and site data that keep you signed in (never saved "
     "passwords) into its own browser; the browser Mist drives is always its own.")
+# Google refuses sign-in in automated browsers ("This browser or app may not
+# be secure"); MistAI says so and never works around it.
+GOOGLE_SIGNIN_NOTE = (
+    "Google and Gmail block signing in inside Mist's browser because it is an automated "
+    "browser. For them, use the Firefox copy above (if you are already signed in to Google "
+    "in Firefox) or your own browser.")
 
 _EXE_FAMILIES = {
     "firefox.exe": "firefox", "chrome.exe": "chrome", "msedge.exe": "edge",

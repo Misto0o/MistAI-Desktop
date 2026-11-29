@@ -4375,6 +4375,80 @@ def test_a_task_cancels_the_drift_at_once():
     assert orb._drift.phase == "rest" and orb.dock != "drift"
 
 
+def _tick_for(orb, seconds, step=0.25):
+    for _ in range(int(seconds / step)):
+        orb._clock.t += step
+        orb.tick()
+
+
+def test_drifts_are_spaced_by_the_delay_with_no_rapid_restart(capsys):
+    orb = _behavior_orb(options=("orb_idle_drift",))
+    orb._drift = ob.DriftPlanner(rng=_random.Random(11))
+    outs = []
+    for _ in range(int((ob.QUIET_AFTER_S - 30) / 0.25)):       # just under the quiet-down
+        orb._clock.t += 0.25
+        before = len(orb._tween.plays)
+        orb.tick()
+        if len(orb._tween.plays) > before and orb.dock == "drift":
+            outs.append(orb._clock.t)
+    assert len(outs) >= 5
+    gaps = [b - a for a, b in zip(outs, outs[1:])]
+    assert min(gaps) >= ob.DRIFT_DELAY_S[0]
+    assert max(gaps) <= ob.DRIFT_DELAY_S[1] + ob.DRIFT_FLIGHT_S + ob.DRIFT_PAUSE_S[1] + 1
+    out = capsys.readouterr().out
+    assert re.search(r"\[FloatingOrb\] \d\d:\d\d:\d\d drift out \(waited \d+\.\ds of delay "
+                     r"\d+\.\ds; idle \d+s\)", out)
+    assert re.search(r"\[FloatingOrb\] \d\d:\d\d:\d\d drift home", out)
+
+
+def test_the_drift_quiets_down_after_long_idle_until_user_activity():
+    p = ob.DriftPlanner(rng=_random.Random(12))
+    t, acts = 0.0, []
+    while t < ob.QUIET_AFTER_S + 300:
+        acts.append(p.update(t, _facts()))
+        t += 0.25
+    assert acts.count("quiet") == 1 and p.quiet
+    assert "go" not in acts[acts.index("quiet"):]                  # silent from then on
+    assert p.update(t, _facts(fullscreen=True)) is None and p.quiet  # not user activity
+    p.update(t + 1, _facts(idle=False))                            # e.g. push-to-talk
+    assert not p.quiet and p.woke_by == "state"
+    p.update(t + 2, _facts())
+    assert p.update(t + 2 + p.delay + 0.01, _facts()) == "go"
+
+
+def test_quiet_reads_the_cursor_at_most_once_a_second_and_wakes_on_it():
+    p = ob.DriftPlanner(rng=_random.Random(13), quiet_after=0.0)
+    p.update(0.0, _facts())
+    assert p.update(p.delay, _facts()) == "quiet"
+    reads = []
+
+    def near():
+        reads.append(1)
+        return len(reads) >= 3
+
+    t = p.delay
+    for _ in range(12):                                            # 3 s of ticks
+        t += 0.25
+        p.update(t, _facts(), near)
+    assert len(reads) == 3 and not p.quiet and p.woke_by == "cursor"
+
+
+def test_a_typed_message_ends_the_quiet_through_the_orb_and_api(capsys):
+    orb = _behavior_orb(options=("orb_idle_drift",))
+    orb._drift = ob.DriftPlanner(rng=_random.Random(14), quiet_after=0.0)
+    _tick_for(orb, 61)
+    assert orb._drift.quiet and orb._tween.plays == []
+    from core.api import Api
+    fo_api_activity = Api._orb_activity
+    fo_api_activity(SimpleNamespace(_orb=orb))
+    assert not orb._drift.quiet and orb._drift.woke_by == "message"
+    orb.tick()
+    out = capsys.readouterr().out
+    assert re.search(r"\d\d:\d\d:\d\d drift quiet: idle \d+s, no drifts until user activity", out)
+    assert re.search(r"\d\d:\d\d:\d\d drift resumed \(message\)", out)
+    fo_api_activity(SimpleNamespace())                             # no orb: nothing, no error
+
+
 def test_no_drift_with_the_setting_off_or_the_cursor_near():
     orb = _behavior_orb(options=())
     for _ in range(10):

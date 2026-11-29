@@ -1012,8 +1012,9 @@ _verdict_is_loading = still_loading
 
 # A list with nothing on it (or one item beside a page full of text) after a
 # short wait and a second read: say what is likely, so the model does not
-# keep scrolling and re-listing. Kinds, first match wins: blocked (a block or
-# bot-check page, config.blocked_page_reason), loading (the document or its
+# keep scrolling and re-listing. Kinds, first match wins: signin-blocked,
+# blocked (a block or bot-check page, config.blocked_page_reason),
+# unsupported, consent (config.page_problem), loading (the document or its
 # requests are still going), iframe (a frame covers much of the viewport and
 # could not be listed), text (text but nothing clickable), blank; "small" is
 # a small page with one link and little text (no message). The message
@@ -1038,8 +1039,13 @@ _EMPTY_DIAG_JS = r"""() => {
     try { same = !!f.contentDocument; } catch (e) {}
     return {share: vw * vh ? a / (vw * vh) : 0, src: String(f.src || '').slice(0, 200), same};
   });
+  // Visible images, video and drawing surfaces (a page of pictures is not blank).
+  const media = [...document.querySelectorAll('img,video,canvas,svg,picture,embed,object')]
+    .filter(e => { const r = e.getBoundingClientRect();
+                   return r.width >= 40 && r.height >= 40 && r.bottom > 0 && r.right > 0
+                          && r.top < vh && r.left < vw; }).length;
   return JSON.stringify({title: document.title, rs: document.readyState,
-                         text: body.slice(0, 2000), tl: body.length, frames});
+                         text: body.slice(0, 2000), tl: body.length, frames, media});
 }"""
 
 
@@ -1056,13 +1062,15 @@ def empty_list_kind(url, diag, unreadable=0, loading=False, pending=0, listed=0)
     """(kind, detail) for a sparse list (listed: items on screen, 0 or 1):
     see the section comment. detail is a fixed reason (blocked) or a frame
     address (iframe), else ""."""
-    from .config import blocked_page_reason
+    from .config import page_problem
 
     text = " ".join(str(diag.get("text") or "").split())
     total = int(diag.get("tl") or len(text))
-    reason = blocked_page_reason(url, diag.get("title") or "", text)
-    if reason:
-        return "blocked", reason
+    # A sign-in block, block page, unsupported-browser or consent page
+    # (config PAGE PROBLEMS; "blocked" is blocked_page_reason, as before).
+    problem = page_problem(url, diag.get("title") or "", text)
+    if problem:
+        return problem
     if loading or diag.get("rs") == "loading" or pending:
         return "loading", ""
     big = [f for f in diag.get("frames") or [] if float(f.get("share") or 0) >= BIG_FRAME_SHARE]
@@ -1080,9 +1088,10 @@ def empty_list_kind(url, diag, unreadable=0, loading=False, pending=0, listed=0)
 def empty_list_message(kind, diag, detail=""):
     """The lines appended to a sparse list: BROWSER_EMPTY_LIST_MARK (kind): what
     is likely; the page title; a short text excerpt; the next step."""
-    from .config import BROWSER_EMPTY_LIST_MARK
+    from .config import BROWSER_EMPTY_LIST_MARK, page_problem_parts
 
-    what, step = {
+    shared = {k: page_problem_parts(k, detail) for k in ("signin-blocked", "unsupported", "consent")}
+    what, step = shared.get(kind) or {
         "blocked": (f"this looks like a block or bot-check page ({detail}), not the site's "
                     "content",
                     "do not try to solve it; tell the user the site blocked MistAI's browser, "
@@ -1188,7 +1197,36 @@ def short_click_error(exc):
 
 
 class BrowserClosed(RuntimeError):
-    """The session's browser/context is gone; _call restarts it once."""
+    """The session's browser/context is gone; _call restarts it once.
+    ``reason`` is one of the CLOSED_* labels when known."""
+
+    def __init__(self, message="the browser has been closed", reason=""):
+        super().__init__(message)
+        self.reason = reason
+
+
+# ============================================================
+# BROWSER LIFECYCLE: WHY A BROWSER IS REOPENED
+# ============================================================
+# MistAI's Firefox stays open between tasks; it is restarted only when it is
+# really gone, and the log says why (fixed labels, never page content):
+#   window closed     Firefox reported its context closed and MistAI did not
+#                     close it (the user closed the window, or Firefox quit)
+#   no window left    the tab was closed and no new tab could be opened
+#   browser gone      a Playwright call says the browser is closed, with no
+#                     close event (the process died or was killed)
+#   worker stopped    the session's own thread is no longer running
+# A closed TAB alone never restarts the browser: another tab is used.
+# Each start is a "generation" with its own request queue and its own close
+# handler, so a late event or request from an older start never touches the
+# current one (the source of repeated reopens: an old context's close event
+# marking a new browser dead, and a request lost in a replaced queue).
+
+CLOSED_WINDOW = "window closed"
+CLOSED_NO_WINDOW = "no window left"
+CLOSED_GONE = "browser gone"
+CLOSED_WORKER = "worker stopped"
+PROBE_TIMEOUT_S = 3.0     # the "is the browser still there?" check after a closed error
 
 
 class FillError(RuntimeError):
@@ -1205,6 +1243,7 @@ class BrowserSession:
     start (chosen by the seeding setting, or ``profile_dir`` when given)."""
 
     REOPENED_NOTE = "the browser had been closed; reopened"
+    TAB_NOTE = "the browser tab had been closed; continued in another tab"
 
     def __init__(self, profile_dir=None, firefox_signins=None, headless=False):
         """profile_dir: an explicit profile folder (scripts and tests); else the
@@ -1223,6 +1262,12 @@ class BrowserSession:
         self._context = None
         self._thread = None
         self._dead = False
+        self._life = threading.RLock()   # start / close / reopen, one caller at a time
+        self._gen = 0                    # the current start's generation
+        self._closing_gen = None         # the generation MistAI itself is closing
+        self.closed_reason = ""          # CLOSED_* label of the last real close
+        self._closed_at = 0.0
+        self.reopen_count = 0
         self.note = ""               # one-shot note for the next result (reopened)
         self.last_url = ""           # mirrored for Workspace's context_block
         self.last_nav_still_loading = False
@@ -1271,27 +1316,32 @@ class BrowserSession:
                       "fresh profile instead")
 
     def ensure_started(self):
-        """Lazy start -- an app with no browser task pays zero cost."""
-        if self._thread is not None and self._start_error and PLAYWRIGHT_AVAILABLE:
-            self._retry_failed_start()
-        if self._thread is not None:
-            return
-        t_start = time.perf_counter()
-        self._seed_s = 0.0
-        if not PLAYWRIGHT_AVAILABLE:
-            self._start_error = "Playwright not installed (`pip install playwright` + `playwright install firefox`)"
-            self._ready.set()
-            return
-        self._choose_profile()
-        self._seed_s = time.perf_counter() - t_start
+        """Lazy start -- an app with no browser task pays zero cost. One
+        caller at a time (``_life``): two threads never start two browsers."""
+        with self._life:
+            if self._thread is not None and self._start_error and PLAYWRIGHT_AVAILABLE:
+                self._retry_failed_start()
+            if self._thread is not None:
+                return
+            t_start = time.perf_counter()
+            self._seed_s = 0.0
+            if not PLAYWRIGHT_AVAILABLE:
+                self._start_error = "Playwright not installed (`pip install playwright` + `playwright install firefox`)"
+                self._ready.set()
+                return
+            self._choose_profile()
+            self._seed_s = time.perf_counter() - t_start
 
-        self._thread = threading.Thread(
-            target=self._run, daemon=True, name="BrowserSession"
-        )
-        self._thread.start()
-        if not self._ready.wait(timeout=START_TIMEOUT):
-            self._start_error = f"Browser did not start within {START_TIMEOUT}s"
-            print(f"[Browser] start timed out after {time.perf_counter() - t_start:.2f}s")
+            self._gen += 1
+            gen, q = self._gen, queue.Queue()
+            self._req_q = q
+            self._thread = threading.Thread(
+                target=self._run, args=(gen, q), daemon=True, name="BrowserSession"
+            )
+            self._thread.start()
+            if not self._ready.wait(timeout=START_TIMEOUT):
+                self._start_error = f"Browser did not start within {START_TIMEOUT}s"
+                print(f"[Browser] start timed out after {time.perf_counter() - t_start:.2f}s")
 
     def _retry_failed_start(self):
         """A failed start never sticks: a start that timed out but is still
@@ -1340,54 +1390,83 @@ class BrowserSession:
         return sum(1 for p, t in list(self._pending.values())
                    if p is page and now - t < REQUEST_STALE_S)
 
-    def _on_new_page(self, page):
+    def _on_new_page(self, page, gen=None):
+        if gen is not None and gen != self._gen:
+            return                        # a tab of an older start
         self._new_pages.append(page)
         self._watch_page(page)
 
-    def _on_context_close(self, *_a):
+    def _on_context_close(self, gen=None, *_a):
+        """Firefox's context closed. Ignored for an older start's context and
+        for a close MistAI itself asked for (close(), a restart); otherwise
+        the browser really went away (the window was closed or Firefox
+        quit) and the next call reopens it."""
+        if gen is not None and (gen != self._gen or gen == self._closing_gen):
+            return
         self._dead = True
+        self._mark_closed(CLOSED_WINDOW)
 
-    def _run(self):
+    def _mark_closed(self, reason):
+        """Remember why and when the browser went away (first reason wins)."""
+        if not self.closed_reason:
+            self.closed_reason = reason
+            self._closed_at = time.monotonic()
+            print(f"[Browser] the browser went away ({reason}; not closed by MistAI)")
+
+    # Firefox preferences of MistAI's browser. None of them hides that the
+    # browser is automated (no navigator.webdriver or user-agent changes):
+    # sites such as Google may refuse sign-in in it, and that is said plainly
+    # (SIGNIN_BLOCKED in config) instead of worked around.
+    FIREFOX_PREFS = {
+        # MistAI's browser is often behind other windows: an occluded or
+        # minimized window otherwise runs about 1 animation frame a second,
+        # and Playwright's click (which waits for frames) times out.
+        # Measured: 2 frames in 0.5 s behind another window.
+        "widget.windows.window_occlusion_tracking.enabled": False,
+        "layout.throttled_frame_rate": 60,
+        # Closing the last tab (Ctrl+W, a site's window.close) keeps the
+        # window with a new tab instead of quitting Firefox: measured, the
+        # default ends the whole browser context, so the next task had to
+        # restart it.
+        "browser.tabs.closeWindowWithLastTab": False,
+    }
+
+    def _run(self, gen=None, q=None):
+        """The worker thread of one start (generation ``gen``, requests from
+        ``q``). Everything it owns is local, so an older worker still busy
+        after a restart never reads the new queue or closes the new context."""
+        if gen is None:
+            gen = self._gen
+        if q is None:
+            q = self._req_q
+        ctx = None
         try:
             t0 = time.perf_counter()
             os.makedirs(self.profile_dir, exist_ok=True)
             with sync_playwright() as p:
                 t1 = time.perf_counter()
-                self._context = p.firefox.launch_persistent_context(
+                ctx = p.firefox.launch_persistent_context(
                     self.profile_dir,
                     headless=self.headless,
                     viewport=None,  # use the OS window's natural size
                     accept_downloads=True,
                     color_scheme="dark",
-                    firefox_user_prefs={
-                        # Firefox's own switch for navigator.webdriver, which
-                        # Google's automation detection keys on.
-                        "dom.webdriver.enabled": False,
-                        "useAutomationExtension": False,
-                        # MistAI's browser is often behind other windows: an
-                        # occluded or minimized window otherwise runs about 1
-                        # animation frame a second, and Playwright's click
-                        # (which waits for frames) times out. Measured: 2
-                        # frames in 0.5 s behind another window.
-                        "widget.windows.window_occlusion_tracking.enabled": False,
-                        "layout.throttled_frame_rate": 60,
-                    },
+                    firefox_user_prefs=dict(self.FIREFOX_PREFS),
                 )
                 t2 = time.perf_counter()
-                self._page = (
-                    self._context.pages[0]
-                    if self._context.pages
-                    else self._context.new_page()
-                )
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 try:
-                    self._context.on("page", self._on_new_page)
-                    self._context.on("close", self._on_context_close)
-                    self._context.add_init_script(_MUTATION_INIT_JS)
+                    ctx.on("page", lambda pg: self._on_new_page(pg, gen))
+                    ctx.on("close", lambda *_a: self._on_context_close(gen))
+                    ctx.add_init_script(_MUTATION_INIT_JS)
                 except Exception:
                     pass
-                self._watch_page(self._page)
-                self._dead = False
-                self._ready.set()
+                if gen == self._gen:
+                    self._context, self._page = ctx, page
+                    self._watch_page(page)
+                    self._dead = False
+                    self.closed_reason = ""
+                    self._ready.set()
                 print("[Browser] Firefox started" + (f" (profile: {self.profile_dir})"
                                                      if verbose_logs() else ""))
                 # Numbers only: seed copy, Playwright driver, Firefox launch, first page.
@@ -1396,7 +1475,7 @@ class BrowserSession:
                       f"page {time.perf_counter() - t2:.2f}s")
 
                 while True:
-                    item = self._req_q.get()
+                    item = q.get()
                     if item is None:  # shutdown sentinel
                         break
                     fn, result_q = item
@@ -1406,20 +1485,36 @@ class BrowserSession:
                         result_q.put(("err", e))
 
                 try:
-                    self._context.close()
+                    ctx.close()
                 except Exception:
                     pass
         except Exception as e:
-            self._start_error = f"Browser thread crashed: {e}"
-            print(f"[Browser] {self._start_error}")
-            self._ready.set()
+            if gen == self._gen:
+                self._start_error = f"Browser thread crashed: {e}"
+                print(f"[Browser] {self._start_error}")
+                self._ready.set()
+        finally:
+            self._drain(q)
+
+    @staticmethod
+    def _drain(q):
+        """Answer requests left in a stopped worker's queue (a caller that
+        queued just before a restart) with BrowserClosed, so none waits out
+        its timeout; ``_call`` then retries them on the current browser."""
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                return
+            if item is not None:
+                item[1].put(("err", BrowserClosed("the browser was restarted", CLOSED_WORKER)))
 
     def _ensure_page(self):
         """Worker thread, before every action: a live page to act on. A closed
-        tab is replaced by another open tab or a new one; a closed browser
-        raises BrowserClosed (``_call`` restarts it)."""
+        tab is replaced by another open tab or a new one (the browser is
+        kept); a closed browser raises BrowserClosed (``_call`` restarts it)."""
         if self._dead or self._context is None:
-            raise BrowserClosed("the browser has been closed")
+            raise BrowserClosed("the browser has been closed", self.closed_reason or CLOSED_GONE)
         page = self._page
         if page is not None and not page.is_closed():
             return page
@@ -1427,16 +1522,20 @@ class BrowserSession:
             live = [p for p in self._context.pages if not p.is_closed()]
             self._page = live[-1] if live else self._context.new_page()
         except Exception as e:
-            raise BrowserClosed(str(e))
+            self._mark_closed(CLOSED_NO_WINDOW)
+            raise BrowserClosed(str(e), CLOSED_NO_WINDOW)
         self._new_pages = [p for p in self._new_pages if p is not self._page]
         self._watch_page(self._page)
         self._refs, self._entries = {}, []
-        self.note = self.REOPENED_NOTE
-        print("[Browser] the page had been closed -- using another tab")
+        self.note = self.TAB_NOTE
+        print("[Browser] the tab had been closed -- using another tab (browser kept)")
         return self._page
 
     def _dispatch(self, fn, timeout):
         result_q = queue.Queue()
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            raise BrowserClosed("the browser's worker is not running", CLOSED_WORKER)
 
         def run():
             self._ensure_page()
@@ -1454,9 +1553,34 @@ class BrowserSession:
             raise value
         return value
 
-    def _reopen(self):
-        """Restart a closed browser once (the next call's job)."""
-        print("[Browser] the browser had been closed -- reopening")
+    def _gone_reason(self, exc):
+        """After a closed error: the CLOSED_* reason when the browser is really
+        gone, or None when only the tab went away (one quick probe on the
+        worker, which also moves to another tab)."""
+        if self._dead:
+            return self.closed_reason or CLOSED_WINDOW
+        reason = getattr(exc, "reason", "") if isinstance(exc, BrowserClosed) else ""
+        if reason:
+            return reason
+        try:
+            self._dispatch(lambda: True, PROBE_TIMEOUT_S)
+            return None
+        except Exception as e:
+            if self._dead:
+                return self.closed_reason or CLOSED_WINDOW
+            r = getattr(e, "reason", "") if isinstance(e, BrowserClosed) else ""
+            if r or is_closed_error(e):
+                return r or CLOSED_GONE
+            return None                  # slow, not closed: let the retry say so
+
+    def _reopen(self, reason=""):
+        """Restart a browser that is really gone (the next call's job); logs
+        why, and how long ago it went away when known."""
+        ago = ""
+        if self._closed_at:
+            ago = f", {time.monotonic() - self._closed_at:.0f}s ago"
+        print(f"[Browser] the browser had been closed ({reason or CLOSED_GONE}{ago}) -- reopening")
+        self.reopen_count += 1
         self.close()
         self.ensure_started()
         if self._start_error:
@@ -1464,15 +1588,27 @@ class BrowserSession:
         self.note = self.REOPENED_NOTE
 
     def _call(self, fn, timeout=DEFAULT_ACTION_TIMEOUT):
-        self.ensure_started()
-        if self._start_error:
-            raise RuntimeError(self._start_error)
+        """Run fn on the worker. A closed error restarts the browser only when
+        it is really gone (``_gone_reason``), once per start: a second caller
+        that hit the same dead browser reuses the first one's restart."""
+        with self._life:
+            self.ensure_started()
+            if self._start_error:
+                raise RuntimeError(self._start_error)
+            gen = self._gen
         try:
             return self._dispatch(fn, timeout)
         except Exception as e:
             if not (isinstance(e, BrowserClosed) or is_closed_error(e)):
                 raise
-        self._reopen()
+            first = e
+        with self._life:
+            if self._gen == gen:
+                reason = self._gone_reason(first)
+                if reason is not None:          # None: the browser is fine, another tab
+                    self._reopen(reason)
+            elif self._start_error:
+                raise RuntimeError(self._start_error)
         return self._dispatch(fn, timeout)
 
     def take_note(self):
@@ -1653,6 +1789,44 @@ class BrowserSession:
             return json.loads(self._page.evaluate(self._MAIN_TEXT_JS, self.MAIN_TEXT_MAX))
 
         return self._call(_do, timeout=timeout + 0.5)
+
+    # ------------------------------------------------------------
+    # PAGE PROBLEM CHECK
+    # ------------------------------------------------------------
+    # One read of the loaded page (title, start of the text, ready state,
+    # clickable and media counts) judged by config.page_problem: a sign-in
+    # block, block page, unsupported-browser page, consent wall or a blank
+    # finished page. Never starts the browser; logs the kind only.
+
+    def page_problem_now(self, timeout=2.0):
+        """(kind, reason) for the loaded page, or None (no problem, a blank
+        tab, the browser not running, or a failed read)."""
+        from .config import page_problem
+
+        if not self.running:
+            return None
+
+        def _do():
+            page = self._page
+            url = page.url or ""
+            if not url or url == "about:blank":
+                return None
+            diag = json.loads(page.evaluate(_EMPTY_DIAG_JS))
+            try:
+                n = int((page.evaluate(_READY_JS) or {}).get("n") or 0)
+            except Exception:
+                n = None
+            return page_problem(url, diag.get("title") or "", diag.get("text") or "",
+                                interactive=n, ready_state=diag.get("rs") or "",
+                                media=diag.get("media"))
+
+        try:
+            got = self._call(_do, timeout=timeout + 0.5)
+        except Exception:
+            return None
+        if got:
+            print(f"[Browser] page problem: {got[0]}")
+        return got
 
     def current_url(self):
         def _do():
@@ -2370,18 +2544,25 @@ class BrowserSession:
     def close(self):
         """Closes the browser process. The profile on disk survives; the next
         action relaunches against the profile the setting then picks."""
-        if self._thread is None:
-            return
-        try:
-            self._req_q.put(None)
-            self._thread.join(timeout=10)
-        except Exception:
-            pass
-        self._thread = None
-        self._req_q = queue.Queue()
-        self._ready = threading.Event()
-        self._start_error = ""
-        self._page = None
-        self._context = None
-        self._dead = False
-        self._reset_page_state()
+        with self._life:
+            if self._thread is None:
+                return
+            # This generation's close event is MistAI's own, not "the window
+            # was closed": _on_context_close ignores it.
+            self._closing_gen = self._gen
+            try:
+                self._req_q.put(None)
+                self._thread.join(timeout=10)
+                if self._thread.is_alive():
+                    print("[Browser] the old browser was still busy at close -- left to finish")
+            except Exception:
+                pass
+            self._thread = None
+            self._req_q = queue.Queue()
+            self._ready = threading.Event()
+            self._start_error = ""
+            self._page = None
+            self._context = None
+            self._dead = False
+            self._closed_at = 0.0
+            self._reset_page_state()

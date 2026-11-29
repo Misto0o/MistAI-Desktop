@@ -71,17 +71,18 @@
 #   63. CREDENTIAL FAILURE HINT
 #   64. SEARCH ENGINES AND ROUTES
 #   65. BLOCKED SEARCH PAGES
-#   66. SECRET TEXT GUARD
-#   67. BUNDLED RESOURCE PATHS
-#   68. JAVASCRIPT STRING ESCAPING
-#   69. TESSERACT SETUP
-#   70. BACKEND SELECTION
-#   71. API ERROR REDACTION
-#   72. API ERROR WORDING
-#   73. BACKEND URL AND KEY
-#   74. CRASH LOG
-#   75. COMTYPES CACHE
-#   76. DESTRUCTIVE GUARD AND AUDIT TRAIL
+#   66. PAGE PROBLEMS: LOADED BUT EMPTY OR BLOCKED
+#   67. SECRET TEXT GUARD
+#   68. BUNDLED RESOURCE PATHS
+#   69. JAVASCRIPT STRING ESCAPING
+#   70. TESSERACT SETUP
+#   71. BACKEND SELECTION
+#   72. API ERROR REDACTION
+#   73. API ERROR WORDING
+#   74. BACKEND URL AND KEY
+#   75. CRASH LOG
+#   76. COMTYPES CACHE
+#   77. DESTRUCTIVE GUARD AND AUDIT TRAIL
 # ============================================================
 
 """
@@ -1198,9 +1199,9 @@ BROWSER_EMPTY_LIST_MARK = "NO ELEMENTS LISTED"
 BROWSER_NOTE = (
     "Browser tip: every browser_* result ends with a numbered element list. Click by number "
     "(browser_click 12), never by guessed text. For \"the first video/result/link\" take the "
-    "first matching Main content item not marked (ad). If a click says the page did not "
-    "change, call browser_elements instead of clicking again. open_url pages can't be "
-    "listed: browser_navigate them.")
+    "first matching Main content item not marked (ad); a YouTube video: resolve_video "
+    "gives its URL. If a click did not change the page, call "
+    "browser_elements, not the click again. open_url pages: browser_navigate.")
 
 
 def app_note(normalized_name):
@@ -1618,6 +1619,121 @@ def blocked_page_reason(url, title, text):
         if rx.search(page):
             return reason
     return None
+
+
+# ============================================================
+# PAGE PROBLEMS: LOADED BUT EMPTY OR BLOCKED
+# ============================================================
+# A page that loaded but is not the site's content, told to the agent as one
+# labeled line (PAGE_PROBLEM_MARK (kind): what. Next step: ...) instead of
+# leaving it to read the screen again and again. Generic wording only (no
+# per-site rules); kinds, first match wins:
+#   signin-blocked  the site refuses to sign in in this browser (Google's
+#                   "This browser or app may not be secure": it blocks
+#                   automated browsers). MistAI never works around it.
+#   blocked         a block / bot-check page (blocked_page_reason)
+#   unsupported     "this browser is not supported"
+#   consent         a cookie / consent wall shown before the site
+#   blank           finished loading, no text, nothing clickable, no images
+#                   or video (only when those counts are known)
+# Text checks run on short pages only: an article that merely quotes one of
+# these sentences is long.
+
+PAGE_PROBLEM_MARK = "PAGE PROBLEM"
+PAGE_PROBLEM_MAX_CHARS = 3000
+CONSENT_PAGE_MAX_CHARS = 2500
+BLANK_PAGE_CHARS = 40
+
+_SIGNIN_BLOCK_RX = (
+    re.compile(r"\bthis browser or app may not be secure\b", re.I),
+    re.compile(r"\bcouldn[’']?t sign you in\b", re.I),
+    re.compile(r"\b(?:sign[- ]?in|log[- ]?in|login)s? (?:is |are )?(?:not supported|not allowed|"
+               r"blocked|disabled) (?:in|on|for|from) this browser\b", re.I),
+)
+_UNSUPPORTED_RX = (
+    re.compile(r"\b(?:this|your) browser is (?:not|no longer) supported\b", re.I),
+    re.compile(r"\bswitch to a supported browser\b", re.I),
+    re.compile(r"\bunsupported browser\b", re.I),
+)
+_CONSENT_RX = (
+    re.compile(r"\bbefore you continue\b", re.I),
+    re.compile(r"\b(?:accept|allow) (?:all )?cookies to (?:continue|proceed)\b", re.I),
+    re.compile(r"\bwe use cookies\b.{0,400}\b(?:accept|reject) all\b", re.I | re.S),
+)
+
+SIGNIN_BLOCKED_STEP = (
+    "do NOT retry the sign-in in MistAI's browser: sites such as Google refuse sign-in in "
+    "automated browsers, and MistAI does not work around that. Do the signed-in part in the "
+    "user's own browser (open_url opens the page there for them to use) or ask_user how to "
+    "continue. The only other supported way is the opt-in Firefox copy in Settings > Browser "
+    "sign-ins, for a sign-in the user already has in Firefox")
+
+_PAGE_PROBLEM_TEXT = {
+    "signin-blocked": ("the site refused to sign in inside MistAI's browser ({reason})",
+                       SIGNIN_BLOCKED_STEP),
+    "blocked": ("this is a block or bot-check page ({reason}), not the site's content",
+                "do not try to solve it; tell the user the site blocked MistAI's browser, or "
+                "get the information another way"),
+    "unsupported": ("the site says this browser is not supported ({reason})",
+                    "do not retry here; use the user's own browser (open_url) or tell the user"),
+    "consent": ("a cookie or consent page is shown before the site ({reason})",
+                "click its accept or reject button by number from the element list once, "
+                "then continue; no screen read is needed for it"),
+    "blank": ("the page finished loading but shows nothing: no text, nothing clickable, "
+              "no images or video",
+              "browser_navigate to it once more; if it stays blank, tell the user (a screenshot "
+              "will not show more)"),
+}
+
+
+def page_problem(url, title, text, interactive=None, ready_state="complete", media=None):
+    """(kind, reason) when a loaded page is not the site's content (see the
+    section comment), else None. ``interactive`` / ``media``: counts of
+    clickable elements and visible images/video/canvas; "blank" needs both
+    known and zero, and a finished document. The reason is a fixed label,
+    never page text."""
+    text = " ".join(str(text or "").split())
+    page = f"{title or ''} {text}"
+    if len(text) <= PAGE_PROBLEM_MAX_CHARS:
+        if any(rx.search(page) for rx in _SIGNIN_BLOCK_RX):
+            return "signin-blocked", "it blocks sign-in in automated browsers"
+    reason = blocked_page_reason(url, title, text)
+    if reason:
+        return "blocked", reason
+    if len(text) <= PAGE_PROBLEM_MAX_CHARS and any(rx.search(page) for rx in _UNSUPPORTED_RX):
+        return "unsupported", "the page says the browser is not supported"
+    host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    if host.startswith("consent."):
+        return "consent", "the site sent the browser to its consent page"
+    if len(text) <= CONSENT_PAGE_MAX_CHARS and any(rx.search(page) for rx in _CONSENT_RX):
+        return "consent", "the page asks to accept cookies first"
+    if (interactive is not None and media is not None and not int(interactive)
+            and not int(media) and len(text) < BLANK_PAGE_CHARS
+            and str(ready_state or "") == "complete"):
+        return "blank", "nothing on the page"
+    return None
+
+
+def page_problem_parts(kind, reason=""):
+    """(what, next step) for a page problem kind, or None."""
+    if kind not in _PAGE_PROBLEM_TEXT:
+        return None
+    what, step = _PAGE_PROBLEM_TEXT[kind]
+    return what.format(reason=reason), step
+
+
+def page_problem_message(kind, reason=""):
+    """PAGE_PROBLEM_MARK (kind): what. Next step: step. ("" for no kind)."""
+    parts = page_problem_parts(kind, reason)
+    if not parts:
+        return ""
+    return f"{PAGE_PROBLEM_MARK} ({kind}): {parts[0]}. Next step: {parts[1]}."
+
+
+def page_problem_stops(kind):
+    """The kinds that end this route (the action reports failure): retrying
+    the same thing in MistAI's browser cannot work."""
+    return kind in ("signin-blocked", "blocked", "unsupported")
 
 
 # ============================================================

@@ -2037,6 +2037,11 @@ def _corner_position(size=None, win=None):
 # ORB CONTROLLER
 # ============================================================
 
+def _stamp():
+    """Wall-clock HH:MM:SS for the drift log lines (numbers only)."""
+    return time.strftime("%H:%M:%S")
+
+
 class FloatingOrb:
     """Creates the orb window on first show; hide() keeps it for the next show."""
 
@@ -2089,6 +2094,7 @@ class FloatingOrb:
         self._grab_at = 0.0
         self._released = False             # a grab ended: adopt the new spot as home
         self._drift = DriftPlanner()
+        self._drift_quiet_logged = False   # "drift quiet" printed, "drift resumed" not yet
         self._fs = FullscreenWatch(self._fullscreen_facts)
         self.fs_hidden = False             # hidden because a fullscreen app is in front
 
@@ -2230,6 +2236,7 @@ class FloatingOrb:
         if on:
             self._grabbed = True
             self._drift.reset()
+            self._drift.activity(self._grab_at, "grab")
             self._tour = None
             if self._tween is not None:
                 self._tween.cancel()
@@ -2245,6 +2252,16 @@ class FloatingOrb:
         return self._grabbed
 
     # -- idle drift -------------------------------------------------------------
+
+    def user_activity(self, label="message"):
+        """The app saw the user do something the orb's state does not show
+        (a typed message): restart the drift's idle clock, end a quiet spell.
+        Any thread; never raises."""
+        try:
+            self._drift.activity(self._clock(), label)
+            self._kick.set()
+        except Exception:
+            pass
 
     def _cursor_near(self):
         try:
@@ -2266,23 +2283,35 @@ class FloatingOrb:
         facts = DriftFacts(enabled=self._option("orb_idle_drift"), idle=state == "idle",
                            busy=busy, panels=panels, fullscreen=self._fs.active,
                            grabbed=self._grabbed, animations=self.animations_on())
-        act = self._drift.update(self._clock(), facts, self._cursor_near)
+        now = self._clock()
+        planner = self._drift
+        waited = 0.0 if planner.idle_since is None else now - planner.idle_since
+        act = planner.update(now, facts, self._cursor_near)
+        if self._drift_quiet_logged and not planner.quiet:   # woken here or by user_activity
+            self._drift_quiet_logged = False
+            print(f"[FloatingOrb] {_stamp()} drift resumed ({planner.woke_by or 'activity'})")
+        if act == "quiet":
+            self._drift_quiet_logged = True
+            print(f"[FloatingOrb] {_stamp()} drift quiet: idle {planner.idle_for(now):.0f}s, "
+                  f"no drifts until user activity")
+            return False
         if act == "go":
             if self.square != self.home or self._tween.running:
-                self._drift.reset()
+                planner.reset()
                 return False
             work, scale = self._win.monitor_for_rect(behavior.square_rect(*self.home))
             goal = drift_target(self.home, work, scale=scale or self.scale)
             if goal == tuple(self.home):
-                self._drift.reset()
+                planner.reset()
                 return False
             self.dock = "drift"
-            print("[FloatingOrb] drift out")
+            print(f"[FloatingOrb] {_stamp()} drift out (waited {waited:.1f}s of delay "
+                  f"{planner.delay or 0.0:.1f}s; idle {planner.idle_for(now):.0f}s)")
             self._tween.play([(self.square, goal, 1.0, 0.0)], on_frame=self._set_square,
                              motion="calm")
             return True
         if act == "home":
-            print("[FloatingOrb] drift home")
+            print(f"[FloatingOrb] {_stamp()} drift home")
             self.dock = None
             if busy or self.square[2] != self.home[2]:
                 return False                         # the normal goal takes over

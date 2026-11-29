@@ -324,6 +324,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
       <div class="card-note" id="signins-note" role="status"></div>
       <button class="btn-cancel set-btn" id="btn-signin-browser">Sign in inside Mist's browser</button>
       <div class="set-help" id="signins-help"></div>
+      <div class="set-help" id="signins-google"></div>
     </section>
     <div class="modal-buttons">
       <button class="btn-save" onclick="saveAPIKey()">Save</button>
@@ -785,6 +786,7 @@ function showSignins(s){
   if(s.source)selBrowser.value=String(s.source);
   showSigninsNote(s.supported===false?s.note:'',false);
   signinsHelp.textContent=String(s.explanation||'');
+  document.getElementById('signins-google').textContent=String(s.google_note||'');
 }
 async function loadSignins(){
   try{

@@ -289,6 +289,7 @@ DRIFT_DIST = (40, 100)           # logical px from home
 DRIFT_PAUSE_S = (3.0, 6.0)       # rest at the drift spot, then return
 DRIFT_FLIGHT_S = 1.2             # estimate of one calm drift flight
 HOVER_PX = 150                   # logical px: a cursor this near the orb stops a drift
+QUIET_AFTER_S = 600.0            # this long with no user activity: no more drifts until there is
 
 
 # ============================================================
@@ -345,31 +346,73 @@ class DriftPlanner:
     cursor is within HOVER_PX (``cursor_near()``, called only then), which
     restarts the wait. Away: it returns after a random DRIFT_PAUSE_S, or at
     once when anything stops being allowed or the cursor comes near.
-    ``cursor_near`` is only called when due or while away, so resting costs
-    nothing per tick."""
+    ``cursor_near`` is only called when due, while away or (at most every
+    QUIET_CURSOR_POLL_S) while quiet, so resting costs nothing per tick.
 
-    def __init__(self, rng=None, delay=DRIFT_DELAY_S, pause=DRIFT_PAUSE_S):
+    Quiet-down: user activity (a task, any non-idle orb state such as
+    push-to-talk or speech, a grab, the cursor near the orb, or
+    ``activity()`` from the app, e.g. a typed message) is remembered in
+    ``active_at``. When a drift is due QUIET_AFTER_S or more after it, the
+    planner goes ``quiet`` instead ("quiet" returned once) and drifts no
+    more until the next activity (``woke_by`` names it). Fullscreen, panels,
+    the setting and Windows animations are not user activity."""
+
+    QUIET_CURSOR_POLL_S = 1.0
+
+    def __init__(self, rng=None, delay=DRIFT_DELAY_S, pause=DRIFT_PAUSE_S,
+                 quiet_after=QUIET_AFTER_S):
         self._rng = rng or random.Random()
         self._delay_range, self._pause_range = delay, pause
+        self.quiet_after = quiet_after
         self.phase = "rest"
         self.idle_since = None
         self.delay = None
         self.away_until = 0.0
+        self.active_at = None          # the last user activity (None: not seen yet)
+        self.quiet = False
+        self.woke_by = None            # label of the activity that ended the last quiet
+        self._cursor_at = 0.0
 
     def reset(self):
         self.phase = "rest"
         self.idle_since = None
         self.delay = None
 
+    def activity(self, now, label="app"):
+        """The user did something: restart the idle clock, end a quiet spell
+        and (resting) restart the wait for the next drift."""
+        self.active_at = now
+        if self.quiet:
+            self.quiet, self.woke_by = False, label
+        if self.phase == "rest":
+            self.idle_since = None
+
+    def idle_for(self, now):
+        return 0.0 if self.active_at is None else max(0.0, now - self.active_at)
+
     def update(self, now, facts, cursor_near=lambda: False):
+        if self.active_at is None:
+            self.active_at = now
+        if facts.busy or not facts.idle or facts.grabbed:
+            self.activity(now, "task" if facts.busy else "grab" if facts.grabbed else "state")
         allowed = drift_allowed(facts)
         if self.phase == "away":
             if facts.grabbed:
                 self.reset()
                 return "stop"
-            if not allowed or now >= self.away_until or cursor_near():
+            if not allowed or now >= self.away_until:
                 self.reset()
                 return "home"
+            if cursor_near():
+                self.reset()
+                self.activity(now, "cursor")
+                return "home"
+            return None
+        if self.quiet:
+            if allowed and now - self._cursor_at >= self.QUIET_CURSOR_POLL_S:
+                self._cursor_at = now
+                if cursor_near():
+                    self.activity(now, "cursor")
             return None
         if not allowed:
             self.idle_since = None
@@ -381,9 +424,14 @@ class DriftPlanner:
         if now - self.idle_since < self.delay:
             return None
         if cursor_near():
-            self.idle_since = now                   # the user is near: wait again
+            self.activity(now, "cursor")            # the user is near: wait again
+            self.idle_since = now
             self.delay = self._rng.uniform(*self._delay_range)
             return None
+        if self.idle_for(now) >= self.quiet_after:
+            self.quiet, self.woke_by = True, None
+            self.idle_since = None
+            return "quiet"
         self.phase = "away"
         self.away_until = now + DRIFT_FLIGHT_S + self._rng.uniform(*self._pause_range)
         return "go"

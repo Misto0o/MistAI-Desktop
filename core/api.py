@@ -92,6 +92,8 @@ from .config import (
     announce_verbose_logs,
     ask_before_sending_choice,
     blocked_page_reason,
+    page_problem_message,
+    page_problem_stops,
     confirm_listen_profile,
     confirm_reminimize_enabled,
     esc,
@@ -360,6 +362,31 @@ class BrowserActionsMixin:
         print("[Browser] download saved to Downloads")
         return f" Saved it to the Downloads folder as {os.path.basename(path)}."
 
+    # ------------------------------------------------------------
+    # PAGE PROBLEM NOTE
+    # ------------------------------------------------------------
+    # After a navigate, a page-changing click or a key in the browser: a
+    # sign-in block, block page, unsupported-browser page, consent wall or a
+    # blank finished page (BrowserSession.page_problem_now, config
+    # page_problem) is told as one labeled line. The kinds that cannot work in
+    # MistAI's browser (page_problem_stops) make the action report failure, so
+    # the repeat-failure guard stops retries.
+
+    def _page_problem(self):
+        """(kind, message) for the loaded page, or None (a stand-in browser,
+        no problem, or a failed read). "blank" is left to the element list
+        here: it waits for a page still drawing itself before saying so."""
+        check = getattr(self.browser, "page_problem_now", None)
+        if not callable(check):
+            return None
+        try:
+            got = check()
+        except Exception:
+            return None
+        if not (isinstance(got, tuple) and len(got) == 2 and got[0]) or got[0] == "blank":
+            return None
+        return got[0], page_problem_message(*got)
+
     def _page_text(self):
         try:
             return " ".join((self.browser.get_text("") or "").split())
@@ -462,8 +489,16 @@ class BrowserActionsMixin:
                     f"browser_navigate: the page did not load within {NAV_LIMIT_S}s (the load "
                     "was stopped; nothing is shown yet). Try again later or use browser_search.")
                 return False
+            problem = self._page_problem()
+            if problem and page_problem_stops(problem[0]):
+                print(f"[Browser] browser_navigate: page problem ({problem[0]})")
+                self.last_result_text = self._browser_note(
+                    f"Navigated to {url} ({title}), but it is not usable here. {problem[1]}")
+                return False
             excerpt = self._page_excerpt(text=text)
             self.last_result_text = f"Navigated to {url} ({title})."
+            if problem:
+                self.last_result_text += " " + problem[1]
             if stopped:
                 self.last_result_text += (
                     f" The page was still loading after {NAV_LIMIT_S}s; the load was stopped. "
@@ -572,6 +607,13 @@ class BrowserActionsMixin:
         text = self._browser_note(str(res.get("message") or ""))
         if res.get("ok") and getattr(self.browser, "last_download", None) is not None:
             text += self._save_download_text()
+        problem = self._page_problem() if res.get("ok") and res.get("changed") else None
+        if problem:
+            print(f"[Browser] browser_click: page problem ({problem[0]})")
+            text += " " + problem[1]
+            if page_problem_stops(problem[0]):
+                self.last_result_text = text
+                return False
         if not res.get("ok") or res.get("changed"):
             text += self._elements_block()
         self.last_result_text = text
@@ -608,12 +650,47 @@ class BrowserActionsMixin:
             f"Filled {what} (not submitted: press Enter or click the button).")
         return True
 
+    # ------------------------------------------------------------
+    # RESOLVE VIDEO (NO CLICK)
+    # ------------------------------------------------------------
+    # resolve_video <search terms>: the first ordinary YouTube video's watch
+    # URL from core/video_resolve.py (an HTTPS read of the results page, then
+    # yt-dlp when installed). Nothing is opened or clicked; the agent then
+    # browser_navigates the URL. The title is site text (untrusted).
+
+    def _act_resolve_video(self, param):
+        query = " ".join(str(param or "").split())
+        if not query:
+            self.last_result_text = "resolve_video needs search terms, e.g. 'lofi hip hop'"
+            return False
+        from . import video_resolve
+
+        res = video_resolve.resolve_video(query)
+        if not res.get("ok"):
+            self.last_result_text = (
+                f"resolve_video found no video: {res.get('reason') or 'no route answered'}. "
+                "Nothing was opened. Use browser_navigate to "
+                "youtube.com/results?search_query=YOUR+TERMS and browser_click the first "
+                "Main content video by number instead.")
+            return False
+        title = f' (title "{res["title"]}")' if res.get("title") else ""
+        via = "YouTube's results page" if res.get("via") == "results page" else res.get("via")
+        self.last_result_text = (
+            f"First matching video: {res['url']}{title}, found via {via} without "
+            f"clicking. Next: browser_navigate {res['url']} to open it.")
+        return True
+
     def _act_browser_press_key(self, param):
         if not param:
             return False
         try:
             self.browser.press_key(param.strip())
             self.last_result_text = self._browser_note(f"Pressed '{param.strip()}' in the browser")
+            problem = self._page_problem()
+            if problem:
+                print(f"[Browser] browser_press_key: page problem ({problem[0]})")
+                self.last_result_text += ". " + problem[1]
+                return not page_problem_stops(problem[0])
             return True
         except Exception as e:
             self.last_result_text = f"browser_press_key failed: {self._browser_error(e)}"
@@ -2466,6 +2543,16 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             orb = self._orb = FloatingOrb(self)
         return orb
 
+    def _orb_activity(self, label="message"):
+        """A typed message is user activity for the orb's idle drift (it ends
+        a quiet spell); nothing when the orb was never created. Never raises."""
+        orb = getattr(self, "_orb", None)
+        if orb is not None:
+            try:
+                orb.user_activity(label)
+            except Exception:
+                pass
+
     def get_floating_orb(self):
         """The saved Floating orb setting (off unless turned on)."""
         try:
@@ -2637,14 +2724,16 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         return browser_signins.browser_choices(installed, default), default
 
     def get_browser_signins(self):
-        """For Settings: {enabled, source, supported, note, browsers, explanation}."""
+        """For Settings: {enabled, source, supported, note, browsers,
+        explanation, google_note}."""
         choices, default = self._signin_choices()
         on = self._signins_switch()
         source = browser_signins.resolve_source(self._signins_saved_source(), choices, on, default)
         supported = browser_signins.is_supported(source)
         return {"enabled": on, "source": source, "supported": supported,
                 "note": "" if supported else browser_signins.UNSUPPORTED_NOTE,
-                "browsers": choices, "explanation": browser_signins.SIGNINS_EXPLANATION}
+                "browsers": choices, "explanation": browser_signins.SIGNINS_EXPLANATION,
+                "google_note": browser_signins.GOOGLE_SIGNIN_NOTE}
 
     def set_browser_signins(self, enabled=None, source=None):
         """Save the switch and/or the browser (validated against the browsers
@@ -2695,7 +2784,8 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         threading.Thread(target=run, daemon=True, name="SigninBrowser").start()
         return {"success": True,
                 "message": "Opening Mist's browser. Sign in to your sites there; they stay "
-                           "signed in inside Mist's own browser."}
+                           "signed in inside Mist's own browser. Google and Gmail refuse "
+                           "sign-in there (it is an automated browser)."}
 
     def start_floating_orb_if_enabled(self):
         if self.get_floating_orb():
@@ -3166,6 +3256,7 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         model = self.current_model()
         if not gender:
             gender = self.memory.get_profile("user_gender", "none")
+        self._orb_activity()
         try:
             # A typed stop is an active control command, not conversational
             # filler, when another agent currently owns the desktop.
@@ -3559,6 +3650,8 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 return self._act_browser_get_text(param)
             elif action == "browser_press_key":
                 return self._act_browser_press_key(param)
+            elif action == "resolve_video":
+                return self._act_resolve_video(param)
             elif action == "brightness_get":
                 return self._act_brightness_get()
             elif action == "brightness_set":

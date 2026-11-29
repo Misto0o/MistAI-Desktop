@@ -637,6 +637,14 @@ SPECS = dict(
             base_confidence=0.9,
             categories=("browser", "type"),
         ),
+        # No window, no click: an HTTPS read of a results page (core/video_resolve.py).
+        _T(
+            "resolve_video",
+            expected_runtime=3.0,
+            settle=0.0,
+            base_confidence=0.9,
+            categories=("browser", "info"),
+        ),
         _T(
             "open_url",
             expected_runtime=3.0,
@@ -872,6 +880,13 @@ _PLAYBOOK = {
         "Re-copy the user's Firefox logins into MistAI's browser (rarely needed)", "",
         "Works only when Settings > Browser sign-ins is on with Firefox, and only if the user wants "
         "a login added since the first copy."),
+    "resolve_video": (
+        "Find the first YouTube video for a search WITHOUT clicking; returns its watch URL",
+        "search terms",
+        "Reads YouTube's results page over HTTPS (no browser window), skips Shorts and ads; "
+        "falls back to yt-dlp when it is installed. Then browser_navigate the URL it returns. "
+        "If it fails, search in MistAI's browser and browser_click the result by number.",
+        "lofi hip hop"),
     "open_url": ("Open a page in the user's own browser for them to view (no reading/clicking)",
                  "url",
                  "Only when the user just wants a page opened, or asks for their own browser. "

@@ -18,6 +18,9 @@ import requests
 
 from . import guard, planner
 from .config import (
+    page_problem,
+    page_problem_message,
+    page_problem_stops,
     describe_api_error,
     MODEL_LABELS,
     model_chain,
@@ -358,7 +361,9 @@ UNTRUSTED_TEXT_ACTIONS = frozenset(
     {"browser_get_text", "browser_search", "browser_navigate", "browser_open", "browser_click",
      "browser_elements", "browser_scroll", "read_screen_text", "inspect_file", "run_command",
      # the native control list (control names are app content)
-     "ui_elements", "open_app", "switch_app", "uia_click"})
+     "ui_elements", "open_app", "switch_app", "uia_click",
+     # a video title from YouTube's results page
+     "resolve_video"})
 
 
 # ============================================================
@@ -2615,13 +2620,14 @@ class AgentLoop:
         except Exception as e:
             return "", f"browser page text unreadable ({type(e).__name__})"
         if not got:
-            return "", "browser page blank"
+            return self._page_problem_context(browser, "browser page blank")
         title, raw = got
         lines = [" ".join(ln.split()) for ln in str(raw or "").splitlines()]
         text = " | ".join(ln for ln in lines if ln)
         if (len(text) < self.PAGE_TEXT_MIN
                 or not text_is_sufficient(text, title, cap=len(text) + 10)):
-            return "", f"browser page text too short ({len(text)} chars)"
+            return self._page_problem_context(
+                browser, f"browser page text too short ({len(text)} chars)")
         shown = text[:self.PAGE_TEXT_CHARS]
         more = len(text) - len(shown) + extra
         if more:
@@ -2631,14 +2637,41 @@ class AgentLoop:
         if kinds:
             print(f"  [Injection] instruction-like text: {', '.join(kinds)}")
             note = f" | {injection_note(kinds)}"
+        # A readable page that is a sign-in block / block / unsupported page:
+        # its label goes first (judged on the text already read, no extra call).
+        problem = page_problem("", title, text)
+        lead = ""
+        if problem and page_problem_stops(problem[0]):
+            print(f"  [Screen] browser page: page problem ({problem[0]})")
+            lead = page_problem_message(*problem) + " | "
         snap = self.api.live.snapshot
         fw = snap.get("foreground_window", "Unknown")
         apps = describe_open_apps(snap, limit=10) or "none"
         print(f"  [Screen] browser page: page text ({len(text) + extra} chars, "
               f"{len(shown)} sent), no vision")
-        return (f"Window: {fw} | Open apps: {apps} | PAGE TEXT (the browser page's {where}): "
+        return (f"Window: {fw} | Open apps: {apps} | {lead}PAGE TEXT (the browser page's {where}): "
                 f"{shown}{note} | (No screenshot was taken for this read -- call "
                 "analyze_screen if you need to see how the page looks.)"), ""
+
+    def _page_problem_context(self, browser, reason):
+        """A blank or too-short browser page: when the session can tell why
+        (BrowserSession.page_problem_now: sign-in block, block page,
+        unsupported browser, consent wall, a finished blank page), that
+        labeled line is the screen context and no vision call is made; else
+        ("", reason) and vision decides as before."""
+        check = getattr(browser, "page_problem_now", None)
+        try:
+            got = check(timeout=self.PAGE_TEXT_BUDGET) if callable(check) else None
+        except Exception:
+            got = None
+        if not (isinstance(got, tuple) and len(got) == 2 and got[0]):
+            return "", reason
+        snap = self.api.live.snapshot
+        fw = snap.get("foreground_window", "Unknown")
+        apps = describe_open_apps(snap, limit=10) or "none"
+        print(f"  [Screen] browser page: page problem ({got[0]}), no vision")
+        return (f"Window: {fw} | Open apps: {apps} | {page_problem_message(*got)} | (No "
+                "screenshot was taken: the page itself says what is wrong.)"), ""
 
     def _uia_summary_within(self, budget):
         """_uia_summary(), or None if it takes longer than ``budget`` seconds."""
@@ -2815,7 +2848,7 @@ OPERATING RULES:
 - Before uia_click or click_on_text, the app that owns the target must be in front; if a dialog belongs to another app, switch_app or window_activate to it first. NEVER interact with MistAI's own window: screen text echoing your task is your own interface.
 - minimize_all hides your target app too: only when the user asks to clear the desktop, never to focus an app. If switch_app fails, the app isn't running: use open_app, never force window activation via PowerShell.
 - BROWSER: for any web search or lookup use browser_search, then browser_get_text or browser_click/browser_navigate on a result; never open the user's browser app or type into an address bar to search (open one only when the user asks to open or use it, or for a specific signed-in site). For a known website use browser_navigate with its URL (e.g. "youtube.com"), not a search; get to content by URL, never by clicking through pages. browser_* results end with a numbered element list: click by number, never guessed text; "the first video/result/link" is the first matching Main content item not marked (ad); if a click reports no change, call browser_elements instead of clicking again.
-- The browser_* actions control ONLY MistAI's own Playwright browser (a SEPARATE window from the user's everyday Firefox; it may use their sign-ins); reading or clicking web content always goes through them. open_url opens a page in the user's own browser for them to view (at their explicit request, click_on_text/read_screen_text work in it); to read or click such a page, browser_navigate its URL.
+- The browser_* actions control ONLY MistAI's own Playwright browser (a SEPARATE window from the user's everyday browser; it has their sign-ins only through the opt-in Firefox copy in Settings); reading or clicking web content always goes through them. Never try a Google/Gmail sign-in there (Google refuses sign-in in automated browsers); for that, use the user's own browser (open_url) or ask_user. open_url opens a page in the user's own browser for them to view (at their explicit request, click_on_text/read_screen_text work in it); to read or click such a page, browser_navigate its URL.
 - PATHS AND FILES: For standard folders use the {{desktop}}, {{documents}}, {{downloads}}, {{home}} placeholders or the Known folders paths (OneDrive can redirect them). Never invent environment variables ($env:USERPROFILE and $env:TEMP are real). Move or copy files and folders with move_files / copy_files, not run_command. To save a document from an app, use save_file_as with the full path instead of typing into its dialog. To change text in an open editor, hotkey ctrl+a, then type_text replaces the selection; never press delete first. Before writing into a folder, make sure it exists (create it first); never add overwrite flags such as -Force unless the user asked to overwrite. After any other command that changes files or folders, list the source and destination with a separate read-only command and report only what that listing shows; if it contradicts what you meant to do, say so and fix it.
 - "done" is the ONLY way to end a task (there is no "none" action). Its speech is the only thing the user hears or sees: when the task asked for information it must contain the answer; leave it empty only for a pure action.
 

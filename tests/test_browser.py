@@ -35,6 +35,10 @@
 #   28. BROWSER FIXTURE TESTS
 #   29. PAGE READINESS, DOWNLOADS AND FILL
 #   30. BROWSER LIST SPEED AND EMPTY PAGES
+#   31. BROWSER LIFECYCLE
+#   32. PAGE PROBLEMS (LOADED BUT EMPTY OR BLOCKED)
+#   33. RESOLVE VIDEO (NO CLICK)
+#   34. GOOGLE SIGN-IN GUIDANCE
 # ============================================================
 
 """browser_search engines and fallback, search/process matching and timing."""
@@ -1019,15 +1023,23 @@ def _session(tmp_path, monkeypatch, alive, ready, page):
         s._ready.set()
     s._page = page
     s.started = []
+    s.fake_put = None       # a fake request handler, installed on whichever queue a start creates
+
+    def start():
+        s.started.append(1)
+        s._ready.set()
+        s._page = "page"
+        if s.fake_put:
+            s._req_q.put = s.fake_put
+
     monkeypatch.setattr(bs.threading, "Thread", lambda **k: SimpleNamespace(
-        start=lambda: s.started.append(1) or (s._ready.set(), setattr(s, "_page", "page")),
-        is_alive=lambda: True))
+        start=start, is_alive=lambda: True))
     return s
 
 
 def test_a_crashed_start_is_cleared_and_the_next_call_starts_again(tmp_path, monkeypatch, capsys):
     s = _session(tmp_path, monkeypatch, alive=False, ready=True, page=None)
-    s._req_q.put = lambda item: item[1].put(("ok", 42))
+    s.fake_put = lambda item: item[1].put(("ok", 42))
     assert s._call(lambda: 0) == 42
     assert s.started == [1] and s._start_error == ""
     assert "[Browser] previous start failed -- starting again" in capsys.readouterr().out
@@ -1993,9 +2005,11 @@ def test_live_a_page_with_nothing_to_list_is_stopped_at_the_nav_timeout(live, mo
 
 def test_live_a_closed_page_and_a_closed_browser_are_reopened_once(live):
     live.navigate(live.base + "/links.html")
-    live._call(lambda: live._page.close())
+    reopens = live.reopen_count
+    live._call(lambda: live._page.close())          # the only tab: Firefox keeps its window
     assert live.navigate(live.base + "/a.html")[1] == "Alpha"
-    assert live.take_note() == bs.BrowserSession.REOPENED_NOTE
+    assert live.take_note() == bs.BrowserSession.TAB_NOTE
+    assert live.reopen_count == reopens             # a closed tab never restarts the browser
     live._call(lambda: live._context.close())
     api = _live_api(live)
     assert Api._act_browser_navigate(api, live.base + "/b.html") is True
@@ -2444,3 +2458,472 @@ def test_the_step_context_prefers_the_main_content(monkeypatch):
     left = int(re.search(r"\[cut, (\d+) more characters; use browser_get_text to read more\]",
                          sent).group(1))
     assert 9000 - 1500 - 2 <= left <= 9000 - 1500           # the page's whole main text counts
+
+
+# ============================================================
+# BROWSER LIFECYCLE
+# ============================================================
+# One Firefox kept between tasks: a closed tab moves to another tab, a closed
+# browser restarts once with a logged reason, an older start's events and
+# queued requests never touch the current one (core/browser_session.py
+# BROWSER LIFECYCLE). Fakes only, except the two live tests.
+
+def _lifecycle_session(tmp_path):
+    s = bs.BrowserSession(profile_dir=str(tmp_path))
+    s._thread = SimpleNamespace(is_alive=lambda: True)
+    s._context = object()
+    s._gen = 1
+    s.reopened = []
+    s._reopen = lambda reason="": s.reopened.append(reason)
+    return s
+
+
+def test_an_older_starts_close_event_never_marks_the_new_browser_dead(tmp_path, capsys):
+    s = bs.BrowserSession(profile_dir=str(tmp_path))
+    s._gen = 2
+    s._on_context_close(1)                          # the previous start's context
+    assert s._dead is False and s.closed_reason == ""
+    s._closing_gen = 2
+    s._on_context_close(2)                          # MistAI's own close()
+    assert s._dead is False
+    s._closing_gen = None
+    s._on_context_close(2)                          # the user closed the window
+    assert s._dead is True and s.closed_reason == bs.CLOSED_WINDOW
+    assert "[Browser] the browser went away (window closed; not closed by MistAI)" in (
+        capsys.readouterr().out)
+
+
+def test_a_closed_tab_alone_does_not_restart_the_browser(tmp_path):
+    s = _lifecycle_session(tmp_path)
+    answers = [RuntimeError("Target page, context or browser has been closed"), True, "done"]
+
+    def dispatch(fn, timeout):
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    s._dispatch = dispatch
+    assert s._call(lambda: 0) == "done"
+    assert s.reopened == [] and answers == []       # the probe found the browser alive
+
+
+def test_a_really_closed_browser_restarts_once_with_its_reason(tmp_path):
+    s = _lifecycle_session(tmp_path)
+    s._dead, s.closed_reason = True, bs.CLOSED_WINDOW
+    calls = []
+
+    def dispatch(fn, timeout):
+        calls.append(1)
+        if len(calls) == 1:
+            raise bs.BrowserClosed("the browser has been closed", bs.CLOSED_WINDOW)
+        return "ok"
+
+    s._dispatch = dispatch
+    assert s._call(lambda: 0) == "ok"
+    assert s.reopened == [bs.CLOSED_WINDOW] and len(calls) == 2
+
+
+def test_a_second_caller_reuses_a_restart_that_already_happened(tmp_path):
+    s = _lifecycle_session(tmp_path)
+    calls = []
+
+    def dispatch(fn, timeout):
+        calls.append(1)
+        if len(calls) == 1:
+            s._gen += 1                             # another thread restarted meanwhile
+            raise bs.BrowserClosed("the browser was restarted", bs.CLOSED_WORKER)
+        return "ok"
+
+    s._dispatch = dispatch
+    assert s._call(lambda: 0) == "ok"
+    assert s.reopened == []                         # no second "reopening"
+
+
+def test_the_reopen_line_says_why_and_how_long_ago(tmp_path, capsys, monkeypatch):
+    import time as _time
+    s = bs.BrowserSession(profile_dir=str(tmp_path))
+    monkeypatch.setattr(s, "close", lambda: None)
+    monkeypatch.setattr(s, "ensure_started", lambda: None)
+    s._closed_at = _time.monotonic() - 5
+    s._reopen(bs.CLOSED_WINDOW)
+    out = capsys.readouterr().out
+    assert re.search(r"\[Browser\] the browser had been closed \(window closed, [56]s ago\) "
+                     r"-- reopening", out)
+    assert s.reopen_count == 1 and s.note == bs.BrowserSession.REOPENED_NOTE
+
+
+def test_requests_left_in_a_stopped_workers_queue_are_answered_at_once():
+    import queue
+    q, answer = queue.Queue(), queue.Queue()
+    q.put((lambda: 1, answer))
+    q.put(None)
+    bs.BrowserSession._drain(q)
+    status, err = answer.get_nowait()
+    assert status == "err" and isinstance(err, bs.BrowserClosed) and err.reason == bs.CLOSED_WORKER
+
+
+def test_a_dead_worker_is_reported_as_closed_not_as_a_timeout(tmp_path):
+    s = bs.BrowserSession(profile_dir=str(tmp_path))
+    s._thread = SimpleNamespace(is_alive=lambda: False)
+    with pytest.raises(bs.BrowserClosed) as e:
+        s._dispatch(lambda: 1, 5)
+    assert e.value.reason == bs.CLOSED_WORKER
+
+
+def test_two_threads_start_only_one_browser(tmp_path, monkeypatch):
+    import time as _time
+    monkeypatch.setattr(bs, "PLAYWRIGHT_AVAILABLE", True)
+    s = bs.BrowserSession(profile_dir=str(tmp_path))
+    monkeypatch.setattr(s, "_choose_profile", lambda: None)
+    starts = []
+
+    def fake_thread(**k):
+        def start():
+            starts.append(1)
+            _time.sleep(0.05)
+            s._ready.set()
+        return SimpleNamespace(start=start, is_alive=lambda: True)
+
+    real_thread = threading.Thread
+    monkeypatch.setattr(bs.threading, "Thread", fake_thread)
+    ts = [real_thread(target=s.ensure_started) for _ in range(3)]
+    [t.start() for t in ts]
+    [t.join(5) for t in ts]
+    assert starts == [1] and s._gen == 1
+
+
+def test_firefox_prefs_keep_the_window_and_hide_nothing():
+    prefs = bs.BrowserSession.FIREFOX_PREFS
+    assert prefs["browser.tabs.closeWindowWithLastTab"] is False
+    assert "dom.webdriver.enabled" not in prefs and "useAutomationExtension" not in prefs
+    src = inspect.getsource(bs.BrowserSession._run)
+    assert "user_agent" not in src and "webdriver" not in src.replace("navigator.webdriver", "")
+
+
+def test_live_two_callers_after_the_window_closed_reopen_once(live):
+    live.navigate(live.base + "/a.html")
+    before = live.reopen_count
+    live._call(lambda: live._context.close())        # the browser goes away
+    out = []
+
+    def worker():
+        try:
+            out.append(live._call(lambda: live._page.url, timeout=20) is not None)
+        except Exception as e:
+            out.append(type(e).__name__)
+
+    ts = [threading.Thread(target=worker) for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join(60) for t in ts]
+    assert out == [True, True] and live.reopen_count == before + 1
+
+
+# ============================================================
+# PAGE PROBLEMS (LOADED BUT EMPTY OR BLOCKED)
+# ============================================================
+
+GOOGLE_BLOCK_TEXT = ("Couldn't sign you in. This browser or app may not be secure. Learn more. "
+                     "Try using a different browser.")
+
+
+def test_the_google_signin_block_is_named_and_tells_the_agent_not_to_retry():
+    kind, reason = config.page_problem("https://accounts.google.com/v3/signin/rejected",
+                                       "Sign in - Google Accounts", GOOGLE_BLOCK_TEXT)
+    assert kind == "signin-blocked" and config.page_problem_stops(kind)
+    msg = config.page_problem_message(kind, reason)
+    assert msg.startswith("PAGE PROBLEM (signin-blocked): the site refused to sign in")
+    assert "do NOT retry the sign-in in MistAI's browser" in msg
+    assert "user's own browser (open_url" in msg and "ask_user" in msg
+    assert "Settings > Browser sign-ins" in msg
+    # An article that only quotes the sentence is long: not a block page.
+    assert config.page_problem("https://h/a", "Help", GOOGLE_BLOCK_TEXT + " word" * 800) is None
+
+
+@pytest.mark.parametrize("url, title, text, kind", [
+    ("https://h/x", "Just a moment...", "Checking your browser before accessing", "blocked"),
+    ("https://h/x", "Oops", "Your browser is not supported. Please update.", "unsupported"),
+    ("https://consent.example.com/m?continue=x", "Before you continue", "", "consent"),
+    ("https://h/x", "Cookies", "Before you continue to the site we use cookies. Accept all",
+     "consent"),
+])
+def test_block_unsupported_and_consent_pages_get_a_kind(url, title, text, kind):
+    assert config.page_problem(url, title, text)[0] == kind
+
+
+def test_blank_needs_known_zero_counts_and_a_finished_page():
+    pp = config.page_problem
+    assert pp("https://h", "", "", interactive=0, media=0)[0] == "blank"
+    assert pp("https://h", "", "", interactive=0, media=2) is None          # pictures, a canvas
+    assert pp("https://h", "", "", interactive=None, media=0) is None       # counts unknown
+    assert pp("https://h", "", "", interactive=0, media=0, ready_state="loading") is None
+    assert pp("https://h", "", "Plenty of text " * 10, interactive=0, media=0) is None
+    assert not config.page_problem_stops("blank") and not config.page_problem_stops("consent")
+
+
+def test_an_empty_list_on_a_signin_block_says_so():
+    diag = {"title": "Sign in", "text": GOOGLE_BLOCK_TEXT, "rs": "complete", "frames": []}
+    kind, detail = bs.empty_list_kind("https://accounts.google.com/x", diag)
+    assert kind == "signin-blocked"
+    msg = bs.empty_list_message(kind, diag, detail)
+    assert msg.startswith(config.BROWSER_EMPTY_LIST_MARK + " (signin-blocked)")
+    assert "do NOT retry the sign-in" in msg
+    # The old block-page wording is unchanged.
+    kind, detail = bs.empty_list_kind("https://h", {"title": "Just a moment...",
+                                                    "text": "Checking your browser"})
+    assert kind == "blocked" and "block or bot-check page" in bs.empty_list_message(kind, {}, detail)
+
+
+class _ProblemBrowser(_ListBrowser):
+    def __init__(self, problem=None, **k):
+        super().__init__(**k)
+        self.problem, self.checks = problem, 0
+
+    def page_problem_now(self, timeout=2.0):
+        self.checks += 1
+        return self.problem
+
+    def press_key(self, key):
+        return None
+
+
+def test_navigate_to_a_signin_block_fails_with_the_label():
+    b = _ProblemBrowser(("signin-blocked", "it blocks sign-in in automated browsers"))
+    api = _list_api(b)
+    assert Api._act_browser_navigate(api, "https://accounts.google.com") is False
+    assert "PAGE PROBLEM (signin-blocked)" in api.last_result_text
+    assert "do NOT retry the sign-in" in api.last_result_text
+
+
+def test_a_consent_page_is_said_but_the_navigate_succeeds_and_blank_is_left_to_the_list():
+    b = _ProblemBrowser(("consent", "the page asks to accept cookies first"))
+    api = _list_api(b)
+    assert Api._act_browser_navigate(api, "https://h/a") is True
+    assert "PAGE PROBLEM (consent)" in api.last_result_text and "\nPAGE ELEMENTS" in (
+        api.last_result_text)
+    b.problem = ("blank", "nothing on the page")
+    assert Api._act_browser_navigate(api, "https://h/a") is True
+    assert "PAGE PROBLEM" not in api.last_result_text
+
+
+def test_a_click_onto_a_signin_block_fails_and_an_unchanged_click_is_not_checked():
+    b = _ProblemBrowser(("signin-blocked", "it blocks sign-in in automated browsers"))
+    api = _list_api(b)
+    assert Api._act_browser_click(api, "3") is False
+    assert "PAGE PROBLEM (signin-blocked)" in api.last_result_text
+    b.click_result = {"ok": True, "changed": False, "message": "Clicked [3] x but the page did not change."}
+    b.checks = 0
+    assert Api._act_browser_click(api, "3") is True and b.checks == 0
+
+
+def test_enter_onto_a_signin_block_fails_and_odd_answers_are_ignored():
+    b = _ProblemBrowser(("signin-blocked", "it blocks sign-in in automated browsers"))
+    api = _list_api(b)
+    assert Api._act_browser_press_key(api, "Enter") is False
+    assert "PAGE PROBLEM (signin-blocked)" in api.last_result_text
+    b.problem = SimpleNamespace()                    # a stand-in's odd answer
+    assert Api._act_browser_press_key(api, "Enter") is True
+    assert api.last_result_text == "Pressed 'Enter' in the browser"
+
+
+def _page_loop(monkeypatch, browser):
+    from core import live_state
+    loop = AgentLoop(SimpleNamespace(live=SimpleNamespace(
+        snapshot={"open_apps": [], "foreground_window": "YouTube - Nightly"})), None)
+    loop.api.browser = browser
+    monkeypatch.setattr(live_state, "foreground_for_reading", lambda: (77, "YouTube", False))
+    monkeypatch.setattr(live_state, "playwright_window", lambda: 77)
+    monkeypatch.delenv("MISTAI_UIA_FIRST", raising=False)
+    loop._phase_task = "open the first video"
+    return loop
+
+
+def test_a_blank_browser_page_is_labeled_instead_of_read_by_vision(monkeypatch, capsys):
+    browser = SimpleNamespace(
+        running=True, main_text=lambda timeout=2.0: {"title": "YouTube", "src": "body",
+                                                     "text": "", "total": 0, "body": 0},
+        page_problem_now=lambda timeout=2.0: ("blank", "nothing on the page"))
+    ctx, why = _page_loop(monkeypatch, browser)._browser_page_context()
+    assert why == "" and "PAGE PROBLEM (blank)" in ctx and "No screenshot was taken" in ctx
+    assert "[Screen] browser page: page problem (blank), no vision" in capsys.readouterr().out
+    browser.page_problem_now = lambda timeout=2.0: None    # nothing known: vision decides
+    ctx, why = _page_loop(monkeypatch, browser)._browser_page_context()
+    assert ctx == "" and why.startswith("browser page text too short")
+
+
+def test_a_readable_signin_block_page_leads_with_its_label(monkeypatch):
+    browser = SimpleNamespace(running=True, main_text=lambda timeout=2.0: {
+        "title": "Sign in - Google Accounts", "src": "body", "text": GOOGLE_BLOCK_TEXT * 2,
+        "total": 200, "body": 200})
+    ctx, why = _page_loop(monkeypatch, browser)._browser_page_context()
+    assert why == "" and "PAGE PROBLEM (signin-blocked)" in ctx
+    assert ctx.index("PAGE PROBLEM") < ctx.index("PAGE TEXT")
+
+
+FIXTURE_PAGES.update({
+    "/signin-block.html": "<title>Sign in - Accounts</title><main><h1>Couldn't sign you in</h1>"
+                          "<p>This browser or app may not be secure.</p><a href='/a.html'>Learn more"
+                          "</a><button>Try again</button></main>",
+    "/consent-wall.html": "<title>Before you continue</title><main><p>We use cookies and data to "
+                          "deliver our services.</p><button>Reject all</button><button>Accept all"
+                          "</button></main>",
+})
+
+
+def test_live_page_problems_are_found_on_real_pages(live):
+    live.navigate(live.base + "/signin-block.html")
+    assert live.page_problem_now()[0] == "signin-blocked"
+    live.navigate(live.base + "/consent-wall.html")
+    assert live.page_problem_now()[0] == "consent"
+    live.navigate(live.base + "/blank.html")
+    assert live.page_problem_now()[0] == "blank"
+    live.navigate(live.base + "/links.html")
+    assert live.page_problem_now() is None
+
+
+# ============================================================
+# RESOLVE VIDEO (NO CLICK)
+# ============================================================
+
+from core import video_resolve as vr  # noqa: E402
+
+
+def _vrender(vid, title, url=None, badges=None):
+    r = {"videoId": vid, "title": {"runs": [{"text": title}]},
+         "navigationEndpoint": {"commandMetadata": {"webCommandMetadata": {
+             "url": url or f"/watch?v={vid}"}}}}
+    if badges:
+        r["badges"] = badges
+    return {"videoRenderer": r}
+
+
+def _results_page(items, quoted=False):
+    data = {"contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {
+        "sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": items}}]}}}}}
+    blob = json.dumps(data)
+    if quoted:
+        blob = json.dumps(blob)
+    return f"<html><script>var ytInitialData = {blob};</script></html>"
+
+
+def test_the_first_ordinary_video_wins_over_ads_and_shorts():
+    page = _results_page([
+        {"adSlotRenderer": {"content": _vrender("AAAAAAAAAAA", "An ad")}},
+        {"reelShelfRenderer": {"items": [_vrender("BBBBBBBBBBB", "A short")]}},
+        _vrender("CCCCCCCCCCC", "Shorts link", url="/shorts/CCCCCCCCCCC"),
+        _vrender("DDDDDDDDDDD", "Badged ad", badges=[{"metadataBadgeRenderer": {
+            "style": "BADGE_STYLE_TYPE_AD", "label": "Ad"}}]),
+        {"lockupViewModel": {"contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                             "contentId": "PLxxxxxxxxx"}},
+        _vrender("EEEEEEEEEEE", "lofi hip hop radio"),
+        {"lockupViewModel": {"contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                             "contentId": "FFFFFFFFFFF", "metadata": {"lockupMetadataViewModel": {
+                                 "title": {"content": "Newer shape"}}}}},
+    ])
+    assert vr.parse_results(page) == [("EEEEEEEEEEE", "lofi hip hop radio"),
+                                      ("FFFFFFFFFFF", "Newer shape")]
+    assert vr.parse_results(_results_page([_vrender("EEEEEEEEEEE", "x")], quoted=True))[0][0] == (
+        "EEEEEEEEEEE")
+    flat = '"videoRenderer":{"videoId":"GGGGGGGGGGG","x":1}'        # no parsable JSON
+    assert vr.parse_results(flat) == [("GGGGGGGGGGG", "")]
+    assert vr.parse_results("<html>nothing</html>") == []
+
+
+def test_results_page_failures_say_why():
+    import requests
+    page = _results_page([_vrender("EEEEEEEEEEE", "ok")])
+    assert vr.from_results_page("q", fetch=lambda q, t: ("https://www.youtube.com/results", page))[0] == (
+        "EEEEEEEEEEE")
+    got = vr.from_results_page("q", fetch=lambda q, t: ("https://consent.youtube.com/m", ""))
+    assert got == (None, None, "YouTube asked for cookie consent first")
+
+    def raises(exc):
+        def f(q, t):
+            raise exc
+        return f
+    assert vr.from_results_page("q", fetch=raises(requests.exceptions.SSLError("bad cert")))[2] == (
+        "a TLS certificate error (not bypassed)")
+    assert vr.from_results_page("q", fetch=raises(requests.exceptions.ReadTimeout()))[2] == (
+        "the results page timed out")
+    assert vr.from_results_page("q", fetch=lambda q, t: ("https://www.youtube.com/r", "x"))[2] == (
+        "the results page had no ordinary video")
+
+
+def test_ytdlp_is_the_fallback_and_both_failing_is_said_plainly(capsys):
+    empty = lambda q, t: ("https://www.youtube.com/results", "<html></html>")  # noqa: E731
+    res = vr.resolve_video("lofi", fetch=empty, ytdlp=lambda q: ("HHHHHHHHHHH", "From yt-dlp", ""))
+    assert res["ok"] and res["via"] == "yt-dlp" and res["url"] == vr.WATCH_URL + "HHHHHHHHHHH"
+    res = vr.resolve_video("lofi", fetch=empty, ytdlp=lambda q: (None, None, "yt-dlp is not installed"))
+    assert not res["ok"] and res["reason"] == ("the results page had no ordinary video; "
+                                               "yt-dlp is not installed")
+    assert vr.resolve_video("  ")["reason"] == "no search terms were given"
+    out = capsys.readouterr().out
+    assert "[ResolveVideo] found via yt-dlp in" in out and "lofi" not in out
+
+
+def test_ytdlp_missing_hanging_or_empty(monkeypatch):
+    import time as _time
+    assert vr.from_ytdlp("q", kind="") == (None, None, "yt-dlp is not installed")
+    got = vr.from_ytdlp("q", timeout=0.05, kind="module", runner=lambda q, t: _time.sleep(3))
+    assert got[2] == "yt-dlp did not answer within 0s"
+    assert vr.from_ytdlp("q", kind="module", runner=lambda q, t: (None, None))[2] == (
+        "yt-dlp found no video")
+    assert vr.from_ytdlp("q", kind="module", runner=lambda q, t: ("JJJJJJJJJJJ", " A  title "))[:2] == (
+        "JJJJJJJJJJJ", "A title")
+
+
+def test_the_http_route_is_honest_and_verified():
+    src = inspect.getsource(vr.fetch_results_page)
+    assert "verify" not in src and "CLIENT_UA" in src
+    assert vr.CLIENT_UA.startswith("MistAI/") and "Mozilla" not in vr.CLIENT_UA
+    assert vr.HTTP_TIMEOUT_S <= 10 and vr.YTDLP_TIMEOUT_S <= 15
+
+
+def test_the_resolve_video_action_returns_the_url_to_navigate(monkeypatch):
+    api = _list_api(_ListBrowser())
+    monkeypatch.setattr(vr, "resolve_video", lambda q: {
+        "ok": True, "id": "EEEEEEEEEEE", "url": vr.WATCH_URL + "EEEEEEEEEEE",
+        "title": "lofi radio", "via": "results page"})
+    assert Api._act_resolve_video(api, "lofi hip hop") is True
+    assert api.last_result_text == (
+        f'First matching video: {vr.WATCH_URL}EEEEEEEEEEE (title "lofi radio"), found via '
+        f"YouTube's results page without clicking. Next: browser_navigate {vr.WATCH_URL}EEEEEEEEEEE "
+        "to open it.")
+    monkeypatch.setattr(vr, "resolve_video", lambda q: {"ok": False, "reason": "the results page timed out"})
+    assert Api._act_resolve_video(api, "lofi") is False
+    assert api.last_result_text.startswith("resolve_video found no video: the results page timed out.")
+    assert "browser_click the first Main content video by number" in api.last_result_text
+    assert Api._act_resolve_video(api, " ") is False
+
+
+def test_resolve_video_is_a_menu_action_with_an_untrusted_result():
+    from core.agent import UNTRUSTED_TEXT_ACTIONS
+    from core.tools import action_menu
+    assert "resolve_video" in SPECS and "resolve_video" in UNTRUSTED_TEXT_ACTIONS
+    assert "resolve_video" in action_menu()
+    assert 'action == "resolve_video"' in inspect.getsource(Api._exec_sync)
+    assert "resolve_video" in config.BROWSER_NOTE
+
+
+# ============================================================
+# GOOGLE SIGN-IN GUIDANCE
+# ============================================================
+
+def test_settings_say_google_blocks_signin_in_mists_browser(monkeypatch):
+    monkeypatch.delenv("MISTAI_BROWSER_SEED_PROFILE", raising=False)
+    _fake_detection(monkeypatch)
+    from ui.html import HTML
+    s = _signins_api().get_browser_signins()
+    assert s["google_note"] == bsi.GOOGLE_SIGNIN_NOTE
+    assert s["google_note"].startswith("Google and Gmail block signing in inside Mist's browser")
+    assert "Firefox copy" in s["google_note"] and "your own browser" in s["google_note"]
+    assert 'id="signins-google"' in HTML and "s.google_note" in HTML
+    assert bsi.GOOGLE_SIGNIN_NOTE not in HTML                    # the sentence comes from Python
+
+
+def test_the_signin_button_and_the_agent_rule_say_the_same():
+    msg = inspect.getsource(Api.open_signin_browser)
+    assert "Google and Gmail refuse" in msg
+    rule = inspect.getsource(AgentLoop._build_system)
+    assert "Never try a Google/Gmail sign-in there (Google refuses sign-in in automated browsers)" in rule
+    assert "use the user's own browser (open_url) or ask_user" in rule
