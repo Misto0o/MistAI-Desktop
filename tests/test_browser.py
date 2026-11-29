@@ -235,7 +235,9 @@ class TestDuckduckgoSearch:
         assert "for any web search or lookup use browser_search" in rule
         assert "browser_get_text" in rule
         assert "never open the user's browser app or type into an address bar to search" in rule
-        assert "only when the user asks to open or use it" in rule
+        assert "only when the user explicitly asks for their own browser" in rule
+        assert "To open, play or go to a page or a known website use browser_navigate" in rule
+        assert "signed-in site" not in rule          # it steered "play X on YouTube" to open_url
         assert len(re.findall(r"^- BROWSER", text, re.M)) == 1          # merged, not a new section
         assert "- browser_search <search query>: Web search (DuckDuckGo)" in text
         assert "Google search" not in text
@@ -2888,7 +2890,10 @@ def test_the_resolve_video_action_returns_the_url_to_navigate(monkeypatch):
     assert api.last_result_text == (
         f'First matching video: {vr.WATCH_URL}EEEEEEEEEEE (title "lofi radio"), found via '
         f"YouTube's results page without clicking. Next: browser_navigate {vr.WATCH_URL}EEEEEEEEEEE "
-        "to open it.")
+        "to open and play it in MistAI's browser (it reports the page it reached); open_url only "
+        "if the user asked for their own browser.")
+    # open_url's shown check can look for that title in a window title.
+    assert api._resolved_titles[vr.WATCH_URL + "EEEEEEEEEEE"] == "lofi radio"
     monkeypatch.setattr(vr, "resolve_video", lambda q: {"ok": False, "reason": "the results page timed out"})
     assert Api._act_resolve_video(api, "lofi") is False
     assert api.last_result_text.startswith("resolve_video found no video: the results page timed out.")

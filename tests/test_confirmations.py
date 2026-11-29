@@ -3107,6 +3107,18 @@ def test_audit_records_executed_and_blocked_actions(monkeypatch, tmp_path):
     assert typed["guard"]["decision"] == "allow" and typed["control"] == "Search"
 
 
+def test_audit_records_an_unconfirmed_open_url_as_unverified(monkeypatch, tmp_path):
+    from core.executor import Executor
+    path = tmp_path / "audit.jsonl"
+    monkeypatch.setenv("MISTAI_AUDIT_PATH", str(path))
+    owner = SimpleNamespace(api=SimpleNamespace(live=SimpleNamespace(snapshot={})))
+    for detail in ("UNVERIFIED: handed https://x.org to the user's own browser", "Opened it."):
+        res = SimpleNamespace(action="open_url", parameter="https://x.org", success=True,
+                              detail=detail, duration=0.1)
+        Executor._audit(owner, res, SimpleNamespace(), "allow")
+    assert [r["result"] for r in audit_mod.tail(10, str(path))] == ["unverified", "ok"]
+
+
 def test_audit_never_keeps_password_text_or_tokens(monkeypatch, tmp_path):
     path = tmp_path / "audit.jsonl"
     monkeypatch.setenv("MISTAI_AUDIT_PATH", str(path))

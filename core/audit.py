@@ -40,7 +40,8 @@ _lock = threading.Lock()
 # ENTRY FORMAT
 # ============================================================
 # {"ts", "tool", "args", "window", "control", "result", "detail", "guard",
-# "ms"}: ts is local ISO time; result is ok | failed | blocked | refused;
+# "ms"}: ts is local ISO time; result is ok | unverified (ran, effect not
+# confirmed: open_url) | failed | blocked | refused;
 # guard is {"decision", "reason", "what", "protected"} (decision: allow,
 # approved, denied, refused, unattended, no-prompt, stopped). Text fields are
 # cut (MAX_FIELD_CHARS) so one line stays small; args keep MAX_ARGS_CHARS.

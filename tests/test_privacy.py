@@ -1460,8 +1460,10 @@ def _injection_flags_run(monkeypatch, action, detail=PAGE):
                                     get_fallback_url=lambda: "https://example.invalid/b"),
         tools=SimpleNamespace(specs=SPECS, get=lambda n: SPECS[n],
                               requires_confirmation=lambda *_a, **_k: False),
+        # open_url verified: an unverified one adds the done-time open reminder.
         executor=SimpleNamespace(run=lambda a, p: SimpleNamespace(
-            action=a, parameter=p, success=True, detail=detail, verified=None,
+            action=a, parameter=p, success=True, detail=detail,
+            verified=True if a == "open_url" else None,
             escalate_to_user=False, reliability_note=lambda: "", escalated_from="")),
         memory=SimpleNamespace(add_action=lambda *a: None),
         _resolve_path_placeholders=lambda p: p, speak=lambda t, **_k: None,

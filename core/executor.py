@@ -282,7 +282,22 @@ def _click_landed(api, action, param, arg):
 # VERIFIER REGISTRY
 # ============================================================
 
+# ============================================================
+# PAGE SHOWN CHECK
+# ============================================================
+
+def _page_shown(api, action, param, arg):
+    """open_url: the handler's own shown check (Api.last_open_check). Only
+    True or None: a page that could not be confirmed is UNVERIFIED (its
+    result says so), never contradicted, since the handoff itself ran."""
+    got = getattr(api, "last_open_check", None)
+    if not (isinstance(got, tuple) and len(got) == 2):
+        return None, "no shown check"
+    return (True if got[0] is True else None), str(got[1] or "")
+
+
 VERIFIERS = {
+    "page_shown": _page_shown,
     "file_written": _file_written,
     "file_exists": _file_exists,
     "folder_exists": _folder_exists,
@@ -626,6 +641,9 @@ class Executor:
                     window = ""
             if outcome in ("allow", "approved"):
                 result = "ok" if res.success else "failed"
+                # It ran, but its own check could not confirm the effect (open_url).
+                if res.success and str(res.detail or "").startswith("UNVERIFIED"):
+                    result = "unverified"
             else:
                 result = "refused" if outcome == "refused" else "blocked"
             audit.record(

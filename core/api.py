@@ -674,10 +674,18 @@ class BrowserActionsMixin:
                 "Main content video by number instead.")
             return False
         title = f' (title "{res["title"]}")' if res.get("title") else ""
+        if res.get("title"):
+            # open_url's shown check looks for this title in a window title.
+            known = getattr(self, "_resolved_titles", None)
+            if not isinstance(known, dict):
+                known = self._resolved_titles = {}
+            known[res["url"]] = res["title"]
         via = "YouTube's results page" if res.get("via") == "results page" else res.get("via")
         self.last_result_text = (
             f"First matching video: {res['url']}{title}, found via {via} without "
-            f"clicking. Next: browser_navigate {res['url']} to open it.")
+            f"clicking. Next: browser_navigate {res['url']} to open and play it in MistAI's "
+            f"browser (it reports the page it reached); open_url only if the user asked for "
+            f"their own browser.")
         return True
 
     def _act_browser_press_key(self, param):
@@ -5938,22 +5946,152 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         except Exception as e:
             return f"Could not open Gmail: {str(e)}"
 
-    def open_url(self, url):
+    # ------------------------------------------------------------
+    # OPEN URL (USER'S OWN BROWSER) + SHOWN CHECK
+    # ------------------------------------------------------------
+    # explorer.exe <url> hands the URL to the registered https handler (the
+    # user's default browser). A running browser gets it through its own
+    # remote channel and opens a tab in its last-used window; Windows'
+    # foreground lock usually stops that window from coming to the front
+    # (MistAI is minimized, so the browser is not allowed to take focus) and
+    # the tab can open behind whatever was in front. So the handoff is never
+    # reported as ok on its own: the window in front is polled for the page,
+    # then a window showing it behind others is looked for (and raised once);
+    # anything else is UNVERIFIED. last_open_check feeds the page_shown
+    # verifier: (True | None, label).
+
+    OPEN_URL_POLLS = 20          # x OPEN_URL_POLL_S = up to ~4 s
+    OPEN_URL_POLL_S = 0.2
+    _HOST_NOISE = frozenset({"www", "m", "web", "app", "com", "org", "net", "edu", "gov",
+                             "co", "io", "uk", "de", "html", "htm", "php"})
+
+    def _url_title_hints(self, url):
+        """Lower-case words a window title showing `url` would contain: the
+        host's name labels (not www/TLDs) and, when resolve_video found this
+        URL, the start of the video's title."""
+        host = re.sub(r"^[a-z]+://", "", str(url).strip().lower()).split("/", 1)[0]
+        host = host.split("@")[-1].split(":", 1)[0]
+        labels = host.split(".")
+        hints = [l for l in labels[:-1]
+                 if len(l) >= 3 and l not in self._HOST_NOISE and not l.isdigit()]
+        if host.endswith(("youtu.be",)):
+            hints.append("youtube")
+        known = getattr(self, "_resolved_titles", None) or {}
+        title = known.get(str(url).strip())
+        if title:
+            hints.insert(0, " ".join(title.lower().split())[:30])
+        return list(dict.fromkeys(h for h in hints if h))
+
+    @staticmethod
+    def _title_shows(title, hints):
+        low = " ".join(str(title or "").lower().split())
+        return bool(low) and any(h in low for h in hints)
+
+    def _titled_windows(self):
+        """(hwnd, title) of visible, titled top-level windows of other
+        processes ([] when they can't be listed)."""
         try:
-            if not url.startswith("http"):
-                url = "https://" + url
-            subprocess.Popen(["explorer.exe", url])
-            time.sleep(2.5)
-            # The user's own browser: no browser_* action reaches it. Say so,
-            # so a task that needs the page's content switches to MistAI's.
-            self.last_result_text = (
-                f"Opened {url} in the user's own browser for them to look at. MistAI cannot "
-                f"read or click inside that window: if the task needs this page's content, "
-                f"use browser_navigate {url} (MistAI's browser), not screen reads or ask_user.")
+            import win32gui
+            import win32process
+        except Exception:
+            return []
+        own, found = os.getpid(), []
+
+        def visit(h, _):
+            try:
+                if not win32gui.IsWindowVisible(h):
+                    return True
+                if win32process.GetWindowThreadProcessId(h)[1] == own:
+                    return True
+                t = win32gui.GetWindowText(h)
+                if t.strip():
+                    found.append((h, t))
+            except Exception:
+                pass
             return True
+
+        try:
+            win32gui.EnumWindows(visit, None)
+        except Exception:
+            return []
+        return found
+
+    def _confirm_url_shown(self, url, before):
+        """(state, hwnd, title): state 'front' (the window in front shows the
+        page), 'raised' (found behind others and brought forward), 'behind'
+        (found, could not be raised) or 'unconfirmed'. `before` is the
+        (hwnd, title) in front before the launch; a title that did not
+        change never counts, so a tab that was already showing does not."""
+        hints = self._url_title_hints(url)
+        if not hints:
+            return "unconfirmed", 0, ""
+        before_titles = {t for _, t in self._titled_windows()}
+        for _ in range(self.OPEN_URL_POLLS):
+            time.sleep(self.OPEN_URL_POLL_S)
+            hwnd, title, _own = clip.foreground_for_reading()
+            if hwnd and (hwnd, title) != tuple(before) and self._title_shows(title, hints):
+                return "front", hwnd, title
+        for hwnd, title in self._titled_windows():
+            if title in before_titles or not self._title_shows(title, hints):
+                continue
+            try:
+                ok, _why = self._focus_hwnd(hwnd)
+            except Exception:
+                ok = False
+            return ("raised" if ok else "behind"), hwnd, title
+        return "unconfirmed", 0, ""
+
+    def open_url(self, url):
+        url = str(url or "").strip()
+        if not url:
+            self.last_open_check = (None, "no url")
+            self.last_result_text = "open_url needs a URL."
+            return False
+        if not url.startswith("http"):
+            url = "https://" + url
+        try:
+            fg, fg_title, _own = clip.foreground_for_reading()
+        except Exception:
+            fg, fg_title = 0, ""
+        try:
+            subprocess.Popen(["explorer.exe", url])
         except Exception as e:
             print(f"[URL] Error: {e if verbose_logs() else type(e).__name__}")
+            self.last_open_check = (None, "launch failed")
             return False
+        try:
+            state, _hwnd, title = self._confirm_url_shown(url, (fg, fg_title))
+        except Exception as e:
+            print(f"[URL] shown check failed: {type(e).__name__}")
+            state, title = "unconfirmed", ""
+        print(f"[URL] open_url handed off; shown check: {state}")
+        shown = f'"{" ".join(title.split())[:80]}"'
+        # The user's own browser: no browser_* action reaches it. Say so,
+        # so a task that needs the page's content switches to MistAI's.
+        tail = (f" MistAI cannot read or click inside that window: if the task needs this "
+                f"page's content, use browser_navigate {url} (MistAI's browser), not screen "
+                f"reads or ask_user.")
+        if state in ("front", "raised"):
+            self.last_open_check = (True, f"page shown in front ({state})")
+            how = "is in front" if state == "front" else "was brought to the front"
+            self.last_result_text = (f"Opened {url} in the user's own browser; a window "
+                                     f"titled {shown} {how}." + tail)
+        elif state == "behind":
+            self.last_open_check = (None, "page opened behind other windows")
+            self.last_result_text = (
+                f"UNVERIFIED: handed {url} to the user's own browser; a window titled {shown} "
+                f"opened BEHIND other windows and could not be brought to the front, so the "
+                f"user may not see it. Do not say it is showing." + tail)
+        else:
+            self.last_open_check = (None, "could not confirm the page is showing")
+            self.last_result_text = (
+                f"UNVERIFIED: handed {url} to the user's own browser, but couldn't confirm it "
+                f"is showing (no window in front changed to this page within "
+                f"{self.OPEN_URL_POLLS * self.OPEN_URL_POLL_S:.0f}s). Do not say it is open or "
+                f"playing: unless the user asked for their own browser, browser_navigate the URL "
+                f"(MistAI's browser reports the page it reached), or say you couldn't confirm "
+                f"it." + tail)
+        return True
 
     def screenshot_to_file(self, filename="screenshot.png"):
         try:

@@ -647,10 +647,11 @@ SPECS = dict(
         ),
         _T(
             "open_url",
-            expected_runtime=3.0,
-            settle=1.5,
+            expected_runtime=4.5,
+            settle=0.2,           # the handler itself waits (up to ~4 s) for the page
             base_confidence=0.85,
             categories=("browser",),
+            verifier="page_shown",
         ),
         _T(
             "check_email",
@@ -884,14 +885,19 @@ _PLAYBOOK = {
         "Find the first YouTube video for a search WITHOUT clicking; returns its watch URL",
         "search terms",
         "Reads YouTube's results page over HTTPS (no browser window), skips Shorts and ads; "
-        "falls back to yt-dlp when it is installed. Then browser_navigate the URL it returns. "
-        "If it fails, search in MistAI's browser and browser_click the result by number.",
+        "falls back to yt-dlp when it is installed. Then browser_navigate the URL it returns "
+        "(MistAI's browser, which reports the page it reached), not open_url, unless the user "
+        "asked for their own browser. If it fails, search in MistAI's browser and "
+        "browser_click the result by number.",
         "lofi hip hop"),
-    "open_url": ("Open a page in the user's own browser for them to view (no reading/clicking)",
+    "open_url": ("Hand a URL to the user's own browser, only when they ask for their own "
+                 "browser (no reading/clicking)",
                  "url",
-                 "Only when the user just wants a page opened, or asks for their own browser. "
-                 "To read, search or click web content use browser_search/browser_navigate "
-                 "instead; after an open_url, browser_navigate the same URL for that."),
+                 "Only when the user explicitly asks for their own/default browser. To open, "
+                 "play or show a page (videos too), or to read, search or click web content, "
+                 "use browser_search/browser_navigate instead (it reports the page it reached). "
+                 "A result starting UNVERIFIED means the page may not be showing: do not claim "
+                 "it is; after an open_url, browser_navigate the same URL to work with it."),
     "check_email": ("Check unread emails", ""),
     "analyze_screen": ("General visual description of the screen", ""),
     "read_screen_text": ("Answer a SPECIFIC question about content VISIBLE on screen",

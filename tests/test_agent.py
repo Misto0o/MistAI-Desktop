@@ -487,6 +487,112 @@ def test_the_run4_script_block_move_now_gets_the_reminder(monkeypatch, capsys):
     assert "[DoneCheck] reminder sent (unobserved command)" in capsys.readouterr().out
 
 
+# -- play / open / go to: done needs evidence the page is showing ---------------------
+
+PLAY_TASK = "Mist, play lofi hip hop on YouTube"
+VIDEO_URL = "https://www.youtube.com/watch?v=EEEEEEEEEEE"
+RESOLVED = {"action": "resolve_video", "parameter": "lofi hip hop"}
+OPENED = {"action": "open_url", "parameter": VIDEO_URL}
+
+
+def _open_result(verified=None):
+    r = _result("open_url", "UNVERIFIED: handed it to the user's own browser, but couldn't "
+                "confirm it is showing" if verified is None else "Opened; a window is in front.")
+    r.verified = verified
+    return r
+
+
+def test_the_reported_bug_an_unverified_open_never_ends_in_a_plain_done(monkeypatch, capsys):
+    """resolve_video -> open_url (tab opened out of sight) -> "Playing it." The
+    one reminder fires; a done that still claims it gets the honest sentence."""
+    from core.agent import OPEN_UNCONFIRMED_SPEECH
+    out, _, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        RESOLVED, OPENED,
+        {"action": "done", "speech": "Playing lofi radio."},
+        {"action": "done", "speech": "Playing lofi radio now."},
+    ], results={"open_url": _open_result()}, task=PLAY_TASK)
+    assert [c[0] for c in calls] == ["resolve_video", "open_url"]
+    check = next(o for o in obs if "Before finishing" in o)
+    assert sum("Before finishing" in o for o in obs) == 1
+    assert "Nothing confirms the page or video is showing" in check
+    assert "browser_navigate the URL in MistAI's browser" in check
+    assert out["success"] and spoken == [f"Playing lofi radio now. {OPEN_UNCONFIRMED_SPEECH}"]
+    assert out["speech"] == spoken[0]
+    log = capsys.readouterr().out
+    assert "[DoneCheck] reminder sent (open not shown)" in log
+    assert "[DoneCheck] open not confirmed; the speech says so" in log
+    assert "lofi" not in log                                          # content-free
+
+
+def test_after_the_reminder_browser_navigate_is_the_evidence(monkeypatch):
+    out, _, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        RESOLVED, OPENED,
+        {"action": "done", "speech": "Playing it."},
+        {"action": "browser_navigate", "parameter": VIDEO_URL},
+        {"action": "done", "speech": "Playing lofi radio in my browser."},
+    ], results={"open_url": _open_result()}, task=PLAY_TASK)
+    assert calls[-1] == ("browser_navigate", VIDEO_URL)
+    assert spoken == ["Playing lofi radio in my browser."]
+
+
+@pytest.mark.parametrize("steps,results", [
+    # the intended route: MistAI's browser reports the page it reached
+    ([RESOLVED, {"action": "browser_navigate", "parameter": VIDEO_URL}], {}),
+    # open_url whose shown check confirmed the page in front
+    ([RESOLVED, OPENED], {"open_url": _open_result(verified=True)}),
+])
+def test_a_shown_page_costs_no_extra_call(monkeypatch, steps, results):
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(
+        monkeypatch, steps + [{"action": "done", "speech": "Playing it."}],
+        results=results, task=PLAY_TASK)
+    assert out["success"] and spoken == ["Playing it."]
+    assert not any("Before finishing" in o for o in obs)
+
+
+def test_an_honest_unconfirmed_done_is_left_alone(monkeypatch):
+    honest = "I sent it to your browser but couldn't confirm it is showing."
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        RESOLVED, OPENED, {"action": "done", "speech": honest},
+    ], results={"open_url": _open_result()}, task=PLAY_TASK)
+    assert spoken == [honest] and not any("Before finishing" in o for o in obs)
+
+
+def test_play_with_no_page_reached_gets_the_reminder(monkeypatch):
+    # resolve_video only found the URL; nothing was opened.
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        RESOLVED, {"action": "done", "speech": "Playing it."},
+        {"action": "done", "speech": "Playing it."},
+    ], task=PLAY_TASK)
+    assert sum("Nothing confirms the page or video is showing" in o for o in obs) == 1
+    assert spoken[0].endswith("couldn't confirm it's showing.")
+
+
+def test_an_unverified_open_needs_honesty_whatever_the_task_wording(monkeypatch):
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        OPENED, {"action": "done", "speech": "Done."}, {"action": "done", "speech": "Done."},
+    ], results={"open_url": _open_result()}, task="the lofi video in my browser please")
+    assert sum("Nothing confirms" in o for o in obs) == 1
+    assert "couldn't confirm" in spoken[0]
+
+
+def test_open_goals_are_recognized_after_a_lead_in():
+    from core.agent import is_open_goal
+    for t in ("Mist, play lofi hip hop", "can you open youtube.com", "go to python.org",
+              "please pull up the weather site", "watch the latest video from X"):
+        assert is_open_goal(t), t
+    for t in ("what is playing on YouTube?", "summarize the page", "is youtube open",
+              "playground rules"):
+        assert not is_open_goal(t), t
+
+
+def test_open_app_tasks_are_not_affected(monkeypatch):
+    # No web route: the open/play rule does not apply to native apps.
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "open_app", "parameter": "notepad"}, {"action": "done", "speech": "Opened."},
+    ], task="open notepad")
+    assert spoken == ["Opened."] and not any("Before finishing" in o for o in obs)
+
+
 def test_only_a_successful_check_after_the_last_change_counts(monkeypatch):
     listing = {"action": "run_command", "parameter": "Get-ChildItem 'C:\\t\\mess'"}
     # A listing before the change does not observe it.
@@ -2218,12 +2324,12 @@ STATES = {
 # selection, no delete), paid for by dropping the move/copy parenthetical that only
 # repeated the move_files / copy_files menu lines.
 PROMPT_HASHES = {
-    "plain": "d820de0dcfc7685834102a12c8def814feda00fa099c6ff7062c0d87d86c52b3",
-    "project": "27edccddc8ca7391135f85e41b77d3c58485b642998aeea1f469e552e57489ff",
-    "long-screen": "b6678e35f6824f024870956dcac6f5368a5bccbab2a090bf16569369bb577c13",
-    "hints-and-conversation": "08338c47a0464f84a9292ce42e525050e9631e26e76c36289c5e960f5ad9a3c7",
+    "plain": "6811413b2c04f5664d71a21f5d3640efbcf2141ecc51208e805c2bbcc0e723f6",
+    "project": "d38af6af5a518336c27c50acbaa46c5f86673f26baca9d320b7c0008efb9eb63",
+    "long-screen": "6fab6b6d2f05de84de581693452171660f9b82969837b3666736f5ab96027d86",
+    "hints-and-conversation": "eedaf02da728d5e1a7a2613684ae46efccf554b3f7d578b5084c6ccfcfc439d6",
 }
-PLAIN_LENGTH = 16016            # 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16071            # 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================
@@ -2951,15 +3057,93 @@ def test_a_list_with_elements_ends_the_empty_run(monkeypatch):
     assert "2 times in a row" in obs[1] and "times in a row" not in obs[3]
 
 
-def test_open_url_says_mistai_cannot_read_that_window_and_how_to(monkeypatch):
+def _open_url_api(monkeypatch, windows=(), fronts=(), focus_ok=False):
+    """Api for open_url with the desktop faked: `fronts` = successive
+    (hwnd, title) in front (the first is the one before the launch; the
+    last repeats), `windows` = the titled windows listed after the launch."""
     import core.api as api_mod
     api = Api.__new__(Api)
     api.last_result_text = ""
-    monkeypatch.setattr(api_mod.subprocess, "Popen", lambda *a, **k: None)
+    launched, focused = [], []
+    seq = list(fronts) or [(1, "Docs - Firefox")]
+    monkeypatch.setattr(api_mod.subprocess, "Popen", lambda args, **k: launched.append(args))
     monkeypatch.setattr(api_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(api_mod.clip, "foreground_for_reading",
+                        lambda: (seq.pop(0) if len(seq) > 1 else seq[0]) + (False,))
+    lists = [[], list(windows)]          # before the launch, then after it
+    monkeypatch.setattr(api, "_titled_windows", lambda: lists.pop(0) if len(lists) > 1 else lists[0],
+                        raising=False)
+    monkeypatch.setattr(api, "_focus_hwnd", lambda h: (focused.append(h), (focus_ok, ""))[1],
+                        raising=False)
+    return api, launched, focused
+
+
+def test_open_url_says_mistai_cannot_read_that_window_and_how_to(monkeypatch):
+    api, launched, _ = _open_url_api(monkeypatch)
     assert Api.open_url(api, "youtube.com") is True
+    assert launched == [["explorer.exe", "https://youtube.com"]]
     assert "user's own browser" in api.last_result_text
     assert "use browser_navigate https://youtube.com" in api.last_result_text
+
+
+def test_open_url_that_never_shows_the_page_is_unverified_not_ok(monkeypatch):
+    # The reported bug: Firefox already running, the tab opened out of sight,
+    # a Docs page stayed in front. The handoff ran, but nothing confirms it.
+    api, _, focused = _open_url_api(monkeypatch, fronts=[(1, "Untitled document - Google Docs")])
+    assert Api.open_url(api, "https://www.youtube.com/watch?v=EEEEEEEEEEE") is True
+    text = api.last_result_text
+    assert text.startswith("UNVERIFIED: handed https://www.youtube.com/watch?v=EEEEEEEEEEE "
+                           "to the user's own browser, but couldn't confirm it is showing")
+    assert "Do not say it is open or playing" in text and "browser_navigate" in text
+    assert api.last_open_check == (None, "could not confirm the page is showing")
+    assert focused == []
+    from core import executor as verify
+    assert verify.run("page_shown", api, "open_url", "x") == (
+        None, "could not confirm the page is showing")
+
+
+def test_open_url_confirmed_when_the_window_in_front_changes_to_the_page(monkeypatch):
+    api, _, _ = _open_url_api(monkeypatch, fronts=[
+        (1, "Docs - Mozilla Firefox"), (1, "Docs - Mozilla Firefox"),
+        (1, "lofi radio - YouTube - Mozilla Firefox")])
+    assert Api.open_url(api, "https://www.youtube.com/watch?v=EEEEEEEEEEE") is True
+    assert not api.last_result_text.startswith("UNVERIFIED")
+    assert 'a window titled "lofi radio - YouTube - Mozilla Firefox" is in front' in api.last_result_text
+    from core import executor as verify
+    assert verify.run("page_shown", api, "open_url", "x")[0] is True
+
+
+def test_open_url_a_page_already_in_front_before_the_launch_does_not_count(monkeypatch):
+    # Same window, same title as before: the new tab did not come forward.
+    api, _, _ = _open_url_api(monkeypatch, fronts=[(5, "Old video - YouTube - Mozilla Firefox")])
+    Api.open_url(api, "youtube.com/watch?v=EEEEEEEEEEE")
+    assert api.last_result_text.startswith("UNVERIFIED")
+
+
+def test_open_url_finds_the_tab_behind_other_windows_and_raises_it_once(monkeypatch):
+    win = (9, "lofi radio - YouTube - Mozilla Firefox")
+    api, _, focused = _open_url_api(monkeypatch, windows=[(3, "Docs"), win], focus_ok=True)
+    Api.open_url(api, "https://youtube.com/watch?v=EEEEEEEEEEE")
+    assert focused == [9] and "was brought to the front" in api.last_result_text
+    assert api.last_open_check[0] is True
+    api, _, focused = _open_url_api(monkeypatch, windows=[win], focus_ok=False)
+    Api.open_url(api, "https://youtube.com/watch?v=EEEEEEEEEEE")
+    assert focused == [9]
+    assert api.last_result_text.startswith("UNVERIFIED") and "opened BEHIND other windows" \
+        in api.last_result_text
+    assert api.last_open_check == (None, "page opened behind other windows")
+
+
+def test_open_url_title_hints_use_the_host_and_a_resolved_video_title():
+    api = Api.__new__(Api)
+    assert Api._url_title_hints(api, "https://www.youtube.com/watch?v=x") == ["youtube"]
+    assert Api._url_title_hints(api, "https://docs.python.org/3/") == ["docs", "python"]
+    assert "youtube" in Api._url_title_hints(api, "https://youtu.be/x")
+    api._resolved_titles = {"https://www.youtube.com/watch?v=x": "Lofi  Radio 24/7"}
+    assert Api._url_title_hints(api, "https://www.youtube.com/watch?v=x")[0] == "lofi radio 24/7"
+    # No usable name (localhost, a bare IP): nothing can confirm it -> UNVERIFIED.
+    assert Api._url_title_hints(api, "http://localhost:8000/") == []
+    assert Api._url_title_hints(api, "http://127.0.0.1:8000/x") == []
 
 
 def test_web_tasks_are_routed_to_mistais_browser_not_open_url():
@@ -2972,9 +3156,15 @@ def test_web_tasks_are_routed_to_mistais_browser_not_open_url():
     assert "open_url opens a page in the user's own browser for them to view" in rule
     assert "browser_navigate its URL" in rule
     menu = action_menu()
-    assert "open_url <url>: Open a page in the user's own browser for them to view" in menu
+    # "for them to view" read as fitting "play X": the menu line now names the condition.
+    assert ("open_url <url>: Hand a URL to the user's own browser, only when they ask for "
+            "their own browser") in menu
     from core.tools import describe_action
-    assert "browser_search/browser_navigate" in describe_action("open_url")
+    entry = describe_action("open_url")
+    assert "browser_search/browser_navigate" in entry and "play or show a page" in entry
+    assert "UNVERIFIED" in entry
+    assert "not open_url, unless the user asked for their own browser" in describe_action(
+        "resolve_video")
 
 
 def _nav_browser():
