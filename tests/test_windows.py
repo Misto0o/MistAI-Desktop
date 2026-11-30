@@ -2396,9 +2396,19 @@ def test_nothing_hands_a_str_to_pywin32s_set_clipboard_data():
 from core import click_handler as ch
 
 
+# Fake runtime ids: one unique number per name (the same name always gets the
+# same id, two names never share one). hash(name) & 0xffff collided now and
+# then: str hashes are randomized per process.
+_RIDS = {}
+
+
+def _rid_for(name):
+    return _RIDS.setdefault(name, len(_RIDS) + 1)
+
+
 def _ctl(name, ctype="Button", **kw):
     row = {"type": ctype, "name": name, "enabled": True, "offscreen": False, "accel": "",
-           "access": "", "rect": (0, 0, 10, 10), "rid": (len(name), hash(name) & 0xffff, ctype),
+           "access": "", "rect": (0, 0, 10, 10), "rid": (len(name), _rid_for(name), ctype),
            "toggle": None, "selected": False, "expanded": False, "value": "", "popup": False,
            "el": None}
     row.update(kw)
@@ -2754,8 +2764,114 @@ def test_a_firefox_page_that_could_not_be_read_says_so():
     counts["no_page"] = True
     text = ch.format_control_list(ch.ControlNumbers().stamp(1, listed), counts, "Firefox")
     assert ch.FIREFOX_NO_PAGE in text and "LOW INFORMATION" not in text
-    counts["no_page"] = False
-    assert "browser_navigate its URL in MistAI's browser" in ch.format_control_list([], counts, "x")
+    assert text.count("PAGE NOT READ") == 1 and "do not describe it" in text
+    # The page was found but no control is on screen (all at minimized-window
+    # coordinates, flagged off-screen): said plainly, never a silent empty list.
+    rows = [_ff_row(f"Link {i}", "Hyperlink", offscreen=True) for i in range(36)]
+    listed, counts = ch.order_controls(rows + [_ff_row("Back", "Button", "chrome")])
+    text = ch.format_control_list(ch.ControlNumbers().stamp(1, listed), counts, "Firefox")
+    assert ("PAGE NOT READ: Firefox is in front but its page content could not be read yet "
+            "(no page control is on screen; 36 reported off-screen") in text
+    assert "LOW INFORMATION" not in text and counts["page_listed"] == 0
+    # One page control listed: the low-information note, not PAGE NOT READ.
+    listed, counts = ch.order_controls([_ff_row("Only link", "Hyperlink")])
+    text = ch.format_control_list(ch.ControlNumbers().stamp(2, listed), counts, "x")
+    assert "browser_navigate its URL in MistAI's browser" in text and "PAGE NOT READ" not in text
+
+
+def _ff_got(rows):
+    return {"rows": list(rows), "elements": len(rows), "ms": 5.0, "timed_out": False,
+            "error": "", "browser": "firefox", "page": "selected-tab"}
+
+
+def _ff_reads(monkeypatch, seq):
+    """read_controls returns the next of seq (the last one repeats); a fake
+    clock advances by each sleep."""
+    seq, now, sleeps = list(seq), [0.0], []
+    monkeypatch.setattr(ch, "read_controls", lambda h, budget=1.0: seq.pop(0) if len(seq) > 1
+                        else seq[0])
+    return dict(sleep=lambda s: sleeps.append(s) or now.__setitem__(0, now[0] + s),
+                clock=lambda: now[0]), sleeps
+
+
+def test_firefox_page_read_waits_for_a_loading_page_until_it_settles(monkeypatch):
+    empty = _ff_got([_ff_row("Back", "Button", "chrome")])
+    half = _ff_got([_ff_row("Link 1", "Hyperlink")])
+    full = _ff_got([_ff_row("Link 1", "Hyperlink"), _ff_row("Link 2", "Hyperlink")])
+    fake, sleeps = _ff_reads(monkeypatch, [empty, empty, half, full, full])
+    got, waited, reads = ch.read_firefox_page(1, **fake)
+    assert reads == 5 and got is full and abs(waited - 0.8) < 1e-9      # stopped once it settled
+    # Read fine the first time: no wait at all.
+    fake, sleeps = _ff_reads(monkeypatch, [full])
+    assert ch.read_firefox_page(1, **fake)[1:] == (0.0, 1) and sleeps == []
+
+
+def test_firefox_page_read_gives_up_after_the_wait(monkeypatch):
+    minimized = _ff_got([_ff_row(f"Link {i}", "Hyperlink", offscreen=True) for i in range(5)])
+    fake, sleeps = _ff_reads(monkeypatch, [minimized])
+    got, waited, reads = ch.read_firefox_page(1, wait_s=2.0, poll_s=0.2, **fake)
+    assert reads == 11 and abs(waited - 2.0) < 1e-9 and ch.page_controls_listed(got) == 0
+    # Not the user's Firefox: one read, no wait.
+    fake, sleeps = _ff_reads(monkeypatch, [{"rows": [], "elements": 0, "ms": 1.0,
+                                            "timed_out": False, "error": ""}])
+    assert ch.read_firefox_page(1, **fake)[1:] == (0.0, 1) and sleeps == []
+
+
+def test_an_unread_firefox_page_is_waited_for_once_per_title(monkeypatch, capsys):
+    api = _ff_list_api(monkeypatch, [_ff_row("Back", "Button", "chrome")])
+    waits, now = [], [0.0]
+    real = ch.read_firefox_page
+
+    def spy(hwnd, title="", wait_s=2.0, **kw):
+        waits.append(wait_s)
+        return real(hwnd, title, wait_s=wait_s, clock=lambda: now[0],
+                    sleep=lambda s: now.__setitem__(0, now[0] + s), **kw)
+
+    monkeypatch.setattr(ch, "read_firefox_page", spy)
+    assert Api._act_ui_elements(api) is True
+    assert "PAGE NOT READ" in api.last_result_text
+    Api._act_ui_elements(api)                                          # same title: no new wait
+    assert waits == [2.0, 0.0]
+    out = capsys.readouterr().out
+    assert "[UIA] Firefox page: still not read after" in out and "News" not in out
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        GetWindowText=lambda h: "Loaded — Mozilla Firefox"))           # the title changed
+    Api._act_ui_elements(api)
+    assert waits == [2.0, 0.0, 2.0]
+
+
+def _open_url_api(monkeypatch, state, list_text):
+    api = Api.__new__(Api)
+    api.last_result_text = ""
+    monkeypatch.setattr(api_mod.clip, "foreground_for_reading", lambda: (5, "Code", False))
+    monkeypatch.setattr(api_mod.subprocess, "Popen", lambda *a, **k: None)
+    api._confirm_url_shown = lambda url, before: (state, 77, "Page — Mozilla Firefox")
+    api._open_url_page_list = lambda hwnd: list_text if hwnd == 77 else ""
+    return api
+
+
+def test_open_url_into_the_users_firefox_lists_its_page(monkeypatch):
+    listing = 'PAGE CONTROLS in the user\'s OWN Firefox (...):\nThe page:\n[1] link "Code"'
+    api = _open_url_api(monkeypatch, "raised", listing)
+    assert Api.open_url(api, "https://example.test/x") is True
+    text = api.last_result_text
+    assert text.startswith("Opened https://example.test/x in the user's own browser")
+    assert "cannot read or click" not in text and text.endswith(listing)
+    assert "browser_navigate https://example.test/x" in text
+    assert api.last_open_check[0] is True
+    # Not Firefox (Chrome, Edge): no list, the old tail.
+    api = _open_url_api(monkeypatch, "front", "")
+    Api.open_url(api, "https://example.test/x")
+    assert "MistAI cannot read or click inside that window" in api.last_result_text
+
+
+def test_open_url_page_list_only_for_the_users_firefox_in_front(monkeypatch):
+    api = _ff_list_api(monkeypatch, [_ff_row("Read more", "Hyperlink")])
+    monkeypatch.setattr(api_mod.clip, "foreground_for_reading", lambda: (77, "News", False))
+    assert Api._open_url_page_list(api, 77).startswith("PAGE CONTROLS in the user's OWN Firefox")
+    assert Api._open_url_page_list(api, 78) == ""                     # not the window in front
+    monkeypatch.setattr(ch, "is_user_firefox", lambda h: False)
+    assert Api._open_url_page_list(api, 77) == ""
 
 
 def _ff_el(ctype, cls="", off=True, parent=None, name="", rect=(0, 0, 0, 0)):

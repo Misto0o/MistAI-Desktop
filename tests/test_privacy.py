@@ -64,6 +64,7 @@
 #   57. RESULT SIZE AND SECRETS TESTS (2)
 #   58. RESULT SIZE AND SECRETS HELPERS (2)
 #   59. RESULT SIZE AND SECRETS TESTS (3)
+#   60. RUN LOG FILE
 # ============================================================
 
 """Content-free logs, verbose logs, privacy canaries, outbound scrub, injection notes, credential hints and the secret guard."""
@@ -2110,3 +2111,192 @@ def test_system_prompt_lists_known_folders_and_path_rule():
     assert "{downloads}" in system
     assert "Never invent environment variables" in system
     assert system.count("\n- brightness_get:") == 1
+
+
+# ============================================================
+# RUN LOG FILE
+# ============================================================
+
+# core/run_log.py: the console, copied as-is into ~/MistAI/logs/run_<time>.log
+# and last_run.log; a header without secrets; rotation that only ever deletes
+# MistAI's own run_*.log files. Temp folders only.
+
+from core import run_log  # noqa: E402
+
+
+class _Console:
+    def __init__(self):
+        self.text = ""
+
+    def write(self, t):
+        self.text += t
+
+    def flush(self):
+        pass
+
+
+def _clock(ts):
+    return lambda: ts
+
+
+def test_run_log_copies_exactly_what_the_console_shows(tmp_path):
+    log = run_log.RunLog(str(tmp_path), "2.0", clock=_clock(1_800_000_000), echo=lambda l: None)
+    assert log.open() is True
+    console = _Console()
+    out = run_log.Tee(console, log)
+    print("[Agent] Open apps: 3", file=out)
+    out.write("Traceback (most recent call last):\n  ValueError: x\n")
+    log.end()
+    saved = open(log.path, encoding="utf-8").read()
+    assert console.text in saved                           # the console text, unchanged
+    lines = saved.splitlines()
+    assert lines[0].startswith("=== MistAI run started ") and "| v2.0 | Python " in lines[0]
+    assert lines[1:4] == ["[Agent] Open apps: 3", "Traceback (most recent call last):",
+                          "  ValueError: x"]
+    assert lines[-1].startswith("=== MistAI run ended ") and lines[-1].endswith("(normal exit) ===")
+    assert open(tmp_path / "last_run.log", encoding="utf-8").read() == saved
+    assert os.path.basename(log.path).startswith("run_") and log.path.endswith(".log")
+
+
+def test_run_log_saves_only_what_the_stderr_filter_shows(tmp_path):
+    class Filter(_Console):
+        def shows(self, t):
+            return "pywebview" not in t
+
+        def write(self, t):
+            if self.shows(t):
+                self.text += t
+
+    log = run_log.RunLog(str(tmp_path), clock=_clock(1_800_000_000), echo=lambda l: None)
+    log.open()
+    err = run_log.Tee(Filter(), log)
+    err.write("pywebview chatter\n")
+    err.write("real error\n")
+    log.flush()
+    saved = open(log.path, encoding="utf-8").read()
+    assert "real error" in saved and "pywebview" not in saved
+
+
+def test_run_log_header_names_flags_but_never_secrets_or_paths(monkeypatch):
+    monkeypatch.setenv("MISTAI_API_KEY", "mistai_SECRET123")
+    monkeypatch.setenv("COHERE_API_KEY", "cohere_SECRET456")
+    monkeypatch.setenv("MISTAI_LAZY_VISION", "2")
+    monkeypatch.setenv("MISTAI_SEARCH_ENGINE", r"C:\Users\someone\odd value")
+    monkeypatch.setenv("MISTAI_PROTECTED_PATHS", r"D:\private")
+    line = run_log.header_line("2.0")
+    assert "SECRET" not in line and "API_KEY" not in line and "private" not in line
+    assert "MISTAI_LAZY_VISION=2" in line and "MISTAI_SEARCH_ENGINE=set" in line
+    assert "someone" not in line and "\n" not in line
+
+
+def test_run_log_rotation_keeps_ten_runs_and_deletes_only_its_own_files(tmp_path):
+    for i in range(14):
+        (tmp_path / f"run_20261101_0000{i:02d}.log").write_text("x" * 10)
+    keep = ["crash.log", "last_run.log", "run_notes.log", "run_2026.log", "audit.jsonl",
+            "scenarios-20261101"]
+    for name in keep[:-1]:
+        (tmp_path / name).write_text("mine")
+    (tmp_path / keep[-1]).mkdir()
+    current = tmp_path / "run_20261130_120000.log"
+    current.write_text("now")
+    deleted = run_log.prune(str(tmp_path), keep_path=str(current))
+    runs = sorted(p.name for p in tmp_path.iterdir() if run_log.RUN_NAME_RX.match(p.name))
+    assert deleted == 5 and len(runs) == 10 and current.name in runs
+    assert "run_20261101_000000.log" not in runs and "run_20261101_000013.log" in runs
+    assert all((tmp_path / n).exists() for n in keep)           # never anything else
+
+
+def test_run_log_rotation_caps_the_total_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_log, "FILE_MAX_BYTES", 100)
+    for i in range(4):
+        (tmp_path / f"run_20261101_00000{i}.log").write_text("x" * 100)
+    deleted = run_log.prune(str(tmp_path), keep_path=str(tmp_path / "run_20261130_000000.log"),
+                            total=350)
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert deleted == 2 and left == ["run_20261101_000002.log", "run_20261101_000003.log"]
+
+
+def test_run_log_caps_one_run_and_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_log, "FILE_MAX_BYTES", 400)
+    log = run_log.RunLog(str(tmp_path), clock=_clock(1_800_000_000), echo=lambda l: None)
+    log.open()
+    for _ in range(50):
+        log.write("0123456789" * 3 + "\n")
+    log.end()
+    saved = open(log.path, encoding="utf-8").read()
+    assert "[RunLog] size cap reached" in saved and saved.count("size cap") == 1
+    assert saved.rstrip().endswith("(normal exit) ===")
+
+
+def test_run_log_unwritable_folder_prints_one_line_and_never_breaks_the_console(tmp_path):
+    blocker = tmp_path / "logs"
+    blocker.write_text("a file, not a folder")
+    said = []
+    log = run_log.RunLog(str(blocker / "sub"), echo=said.append)
+    assert log.open() is False and len(said) == 1
+    assert said[0].startswith("[RunLog] run log not saved")
+    console = _Console()
+    out = run_log.Tee(console, log)
+    out.write("still shown\n")
+    assert console.text == "still shown\n"
+
+
+def test_run_log_switch_env_override_and_saved_setting(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "m.db"
+    monkeypatch.delenv("MISTAI_RUN_LOG", raising=False)
+    assert run_log.enabled_at_start(str(db)) is True                 # nothing saved: on
+    assert not db.exists()                                           # never created
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE user_profile (key TEXT PRIMARY KEY, value TEXT, updated TEXT)")
+    conn.execute("INSERT INTO user_profile VALUES ('run_log', 'off', '')")
+    conn.commit()
+    conn.close()
+    assert run_log.enabled_at_start(str(db)) is False
+    monkeypatch.setenv("MISTAI_RUN_LOG", "1")
+    assert run_log.enabled_at_start(str(db)) is True
+    monkeypatch.setenv("MISTAI_RUN_LOG", "0")
+    assert run_log.enabled_at_start(str(db)) is False
+
+
+def test_run_log_settings_methods(monkeypatch):
+    saved = {}
+    api = SimpleNamespace(memory=SimpleNamespace(
+        get_profile=lambda k, d=None: saved.get(k, d),
+        set_profile=lambda k, v: saved.__setitem__(k, v)))
+    api.get_run_log_setting = lambda: Api.get_run_log_setting(api)
+    calls = []
+    monkeypatch.setattr(run_log, "set_enabled", lambda on: calls.append(on) or True)
+    monkeypatch.delenv("MISTAI_RUN_LOG", raising=False)
+    assert Api.get_run_log_setting(api) == {"on": True, "note": ""}
+    r = Api.set_run_log(api, False)
+    assert r["success"] and r["on"] is False and saved["run_log"] == "off" and calls == [False]
+    monkeypatch.setenv("MISTAI_RUN_LOG", "1")
+    r = Api.set_run_log(api, False)
+    assert r["on"] is True and "MISTAI_RUN_LOG=1" in r["note"] and calls == [False]
+    assert Api.set_run_log(api, "yes")["success"] is False
+
+
+def test_run_log_install_tees_the_real_streams_and_ends_cleanly(tmp_path, monkeypatch):
+    out, err = _Console(), _Console()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(run_log, "_state", dict(run_log._state, log=None, out=None, err=None,
+                                                hooked=True, flusher=None, folder=None))
+    monkeypatch.setattr(run_log.threading, "Thread", lambda **kw: SimpleNamespace(
+        start=lambda: None, is_alive=lambda: True))
+    path = run_log.install("2.0", folder=str(tmp_path), enabled=True)
+    try:
+        print("hello console")
+        sys.stderr.write("an error line\n")
+        assert out.text == "hello console\n" and err.text == "an error line\n"
+        assert run_log.set_enabled(False) is True and run_log.current() is None
+        print("not saved")
+    finally:
+        run_log.shutdown()
+    saved = open(path, encoding="utf-8").read()
+    assert "hello console\nan error line\n" in saved and "not saved" not in saved
+    assert "(run log turned off in Settings)" in saved

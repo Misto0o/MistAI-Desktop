@@ -32,8 +32,12 @@ class FilteredStderr:
         "AllowExternalDrop", "CanGoBack", "CanGoForward", "ZoomFactor",
     ]
 
+    def shows(self, message):
+        """Whether the console shows this text (the run log saves only that)."""
+        return not any(b in message for b in self._BLOCKED)
+
     def write(self, message):
-        if not any(b in message for b in self._BLOCKED):
+        if self.shows(message) and sys.__stderr__ is not None:
             sys.__stderr__.write(message)
 
     def flush(self):
@@ -44,6 +48,7 @@ sys.stderr = FilteredStderr()
 
 import webview  # noqa: E402  (must come after stderr filtering / env setup)
 
+from core import run_log  # noqa: E402
 from core.api import Api  # noqa: E402
 from core.caption import show_splash, start_tk_root  # noqa: E402
 from ui.html import HTML  # noqa: E402
@@ -56,6 +61,9 @@ def main():
     # A native crash leaves every thread's stack in ~/MistAI/logs/crash.log
     # (frames only, no content); works frozen, where there is no stderr.
     enable_crash_log()
+    # The console, also saved to ~/MistAI/logs/run_<time>.log + last_run.log
+    # (core/run_log.py; Settings "Save run logs", MISTAI_RUN_LOG=0 = off).
+    run_log.install(VERSION)
     # comtypes' generated COM modules (the Windows voice, UI Automation) go to
     # a user-writable cache, never site-packages or the frozen unpack folder.
     configure_comtypes_cache()

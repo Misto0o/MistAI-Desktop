@@ -1011,14 +1011,17 @@ def test_orb_options_say_they_need_the_orb_and_dim_without_it():
     assert "beside the floating orb: current step" not in HTML
 
 
-def test_settings_has_the_four_sections_in_order_with_save_and_close():
-    order = [HTML.index(f'id="{s}"') for s in ("sec-api", "sec-about", "sec-messages", "sec-signins")]
+def test_settings_has_the_five_sections_in_order_with_save_and_close():
+    order = [HTML.index(f'id="{s}"')
+             for s in ("sec-api", "sec-about", "sec-messages", "sec-signins", "sec-logs")]
     assert order == sorted(order)
     titles = re.findall(r'<div class="card-title" id="sec-\w+">([^<]+)</div>', HTML)
-    assert titles == ["API key", "About me", "Messages", "Browser sign-ins"]
+    assert titles == ["API key", "About me", "Messages", "Browser sign-ins", "Run logs"]
     assert order[0] < HTML.index('id="apiKeyInput"') < HTML.index('id="backend-row"') < order[1]
     assert "Your MistAI key lets Mist reach its AI service." in HTML
-    assert HTML.index('id="sec-signins"') < HTML.index('onclick="saveAPIKey()"')
+    assert HTML.index('id="sec-logs"') < HTML.index('onclick="saveAPIKey()"')
+    assert order[4] < HTML.index('id="sw-runlog"') < HTML.index('id="btn-open-logs"')
+    assert "runStep('runlog',loadRunLog)" in HTML
     assert '<button class="btn-cancel" onclick="closeAPIModal()">Close</button>' in HTML
 
 

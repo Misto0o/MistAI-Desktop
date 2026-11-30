@@ -652,6 +652,7 @@ SPECS = dict(
             base_confidence=0.85,
             categories=("browser",),
             verifier="page_shown",
+            result_chars=APP_RESULT_CHARS,   # the user's Firefox: its page list follows
         ),
         _T(
             "check_email",
@@ -893,7 +894,7 @@ _PLAYBOOK = {
         "browser_click the result by number.",
         "lofi hip hop"),
     "open_url": ("Hand a URL to the user's own browser, only when they ask for their own "
-                 "browser (no reading/clicking)",
+                 "browser (their Firefox: also lists its page)",
                  "url",
                  "Only when the user explicitly asks for their own/default browser. To open, "
                  "play or show a page (videos too), or to read, search or click web content, "

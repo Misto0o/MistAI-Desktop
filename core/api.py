@@ -2914,6 +2914,54 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                         error=r.get("error") or "Could not save this setting")
         return dict(self.get_send_confirmation(), success=True)
 
+    # -- Run logs (Settings > Run logs; core/run_log.py) ------------------------
+
+    def get_run_log_setting(self):
+        """{"on", "note"}: the "Save run logs" switch (saved row run_log,
+        default on); note says when MISTAI_RUN_LOG overrides it."""
+        from . import run_log
+
+        env = run_log.env_override()
+        try:
+            saved = str(self.memory.get_profile(run_log.PROFILE_KEY, "on")) != "off"
+        except Exception:
+            saved = True
+        on = saved if env is None else env
+        note = "" if env is None else (
+            f"{run_log.ENV_FLAG}={'1' if env else '0'} is set, so this switch is ignored.")
+        return {"on": on, "note": note}
+
+    def set_run_log(self, on):
+        """Save the switch and start (a new file from now) or stop saving."""
+        from . import run_log
+
+        if not isinstance(on, bool):
+            return dict(self.get_run_log_setting(), success=False,
+                        error="Could not save this setting")
+        try:
+            self.memory.set_profile(run_log.PROFILE_KEY, "on" if on else "off")
+        except Exception as e:
+            print(f"[RunLog] setting not saved ({type(e).__name__})")
+            return dict(self.get_run_log_setting(), success=False,
+                        error="Could not save this setting")
+        if run_log.env_override() is None:
+            run_log.set_enabled(on)
+        print(f"[RunLog] save run logs: {'on' if on else 'off'}")
+        return dict(self.get_run_log_setting(), success=True)
+
+    def open_logs_folder(self):
+        """Open ~/MistAI/logs in File Explorer (created when missing)."""
+        from . import run_log
+
+        try:
+            folder = run_log.logs_dir()
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+            return {"success": True}
+        except Exception as e:
+            print(f"[RunLog] logs folder not opened ({type(e).__name__})")
+            return {"success": False, "error": "Could not open the logs folder"}
+
     # -- Remembered send approvals ("Always for this person") ------------------
 
     def _approval_id(self, app, recipient, create=False):
@@ -4493,10 +4541,25 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
     def _read_control_list(self, hwnd, title, reader=None):
         """(list text, read dict, signature): one read, numbered and
         formatted; the window's signature is remembered for list_after."""
-        from .click_handler import (control_signature, format_control_list, order_controls,
-                                    read_controls)
+        from .click_handler import (FIREFOX_PAGE_WAIT_S, control_signature, format_control_list,
+                                    order_controls, read_firefox_page)
 
-        got = (reader or read_controls)(hwnd)
+        if reader is not None:
+            got = reader(hwnd)
+        else:
+            # The user's Firefox: a page that lists nothing yet is re-read for
+            # up to FIREFOX_PAGE_WAIT_S, once per window title (a page that
+            # stays unread is not waited for again at every step).
+            key = (hwnd, title)
+            again = self.__dict__.get("_ff_unread_key") == key
+            got, waited, reads = read_firefox_page(
+                hwnd, title, wait_s=0.0 if again else FIREFOX_PAGE_WAIT_S)
+            if got.get("browser"):
+                n = order_controls(got["rows"], title=title)[1].get("page_listed", 0)
+                self.__dict__["_ff_unread_key"] = None if n else key
+                if reads > 1:
+                    print(f"[UIA] Firefox page: " + (f"{n} controls" if n else "still not read")
+                          + f" after {waited:.2f}s ({reads} reads)")
         listed, counts = order_controls(got["rows"], title=title)
         if got.get("browser"):
             counts.setdefault("browser", got["browser"])
@@ -6139,6 +6202,24 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             return ("raised" if ok else "behind"), hwnd, title
         return "unconfirmed", 0, ""
 
+    def _open_url_page_list(self, hwnd):
+        """The numbered page list of the window open_url showed, when it is the
+        user's own Firefox and in front (read_firefox_page waits for the page;
+        a page with nothing on screen says PAGE NOT READ); else ""."""
+        from .click_handler import is_user_firefox
+
+        try:
+            if not hwnd or not is_user_firefox(hwnd):
+                return ""
+            target = self._native_list_window(need_target=False)
+            if not target or target[0] != hwnd:
+                return ""                     # not the window in front any more
+            text, _got, _sig = self._read_control_list(*target)
+            return text
+        except Exception as e:
+            print(f"[URL] page list not added ({type(e).__name__})")
+            return ""
+
     def open_url(self, url):
         url = str(url or "").strip()
         if not url:
@@ -6161,7 +6242,7 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             state, _hwnd, title = self._confirm_url_shown(url, (fg, fg_title))
         except Exception as e:
             print(f"[URL] shown check failed: {type(e).__name__}")
-            state, title = "unconfirmed", ""
+            state, _hwnd, title = "unconfirmed", 0, ""
         print(f"[URL] open_url handed off; shown check: {state}")
         shown = f'"{" ".join(title.split())[:80]}"'
         # The user's own browser: no browser_* action reaches it. Say so,
@@ -6169,6 +6250,13 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         tail = (f" MistAI cannot read or click inside that window: if the task needs this "
                 f"page's content, use browser_navigate {url} (MistAI's browser), not screen "
                 f"reads or ask_user.")
+        page_list = self._open_url_page_list(_hwnd) if state in ("front", "raised") else ""
+        if page_list:
+            # The user's own Firefox: its page is listed (after the page wait).
+            tail = (f" This is the user's own Firefox; its page controls are listed below. "
+                    f"Act on them (uia_click N) only if the user asked to act in their own "
+                    f"browser; otherwise read or click this page with browser_navigate {url} "
+                    f"(MistAI's browser).\n{page_list}")
         if state in ("front", "raised"):
             self.last_open_check = (True, f"page shown in front ({state})")
             how = "is in front" if state == "front" else "was brought to the front"

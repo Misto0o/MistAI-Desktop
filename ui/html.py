@@ -289,8 +289,8 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
   </div>
 </div>
 
-<!-- SETTINGS (gear) PANEL: four sections, API KEY, ABOUT ME, MESSAGES and
-     BROWSER SIGN-INS. Every explanation that depends on a setting's state
+<!-- SETTINGS (gear) PANEL: five sections, API KEY, ABOUT ME, MESSAGES,
+     BROWSER SIGN-INS and RUN LOGS. Every explanation that depends on a setting's state
      comes from Python (Api.get_send_confirmation, Api.get_browser_signins). -->
 <div class="modal" id="apiModal">
   <div class="modal-content settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title">
@@ -326,6 +326,13 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
       <button class="btn-cancel set-btn" id="btn-signin-browser">Sign in inside Mist's browser</button>
       <div class="set-help" id="signins-help"></div>
       <div class="set-help" id="signins-google"></div>
+    </section>
+    <section class="set-section" aria-labelledby="sec-logs">
+      <div class="card-title" id="sec-logs">Run logs</div>
+      <div class="toggle-row set-toggle"><span>Save run logs</span><div class="sw" id="sw-runlog"></div></div>
+      <div class="set-help">Saves what Mist's console shows to a file on this PC (the last 10 runs), so you can share it when something goes wrong.</div>
+      <div class="card-note" id="runlog-note" role="status"></div>
+      <button class="btn-cancel set-btn" id="btn-open-logs">Open logs folder</button>
     </section>
     <div class="modal-buttons">
       <button class="btn-save" onclick="saveAPIKey()">Save</button>
@@ -673,7 +680,7 @@ async function answerConfirm(answer,label){
 function openAPIModal(){
   apiModal.classList.add('open');
   document.getElementById('apiKeyInput').focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('runlog',loadRunLog);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
@@ -762,6 +769,33 @@ btnForget.onclick=async()=>{
     if(!(r&&r.success))addMsg((r&&r.error)||'Could not forget the approvals','error');
   }catch(err){console.error('[approvals] forget failed:',err);}
   await loadApprovals();
+};
+
+// RUN LOGS: "Save run logs" (Api.get_run_log_setting / set_run_log; the note
+// says when MISTAI_RUN_LOG overrides it) and "Open logs folder".
+const swRunLog=document.getElementById('sw-runlog'),runLogNote=document.getElementById('runlog-note');
+function showRunLog(s,err){
+  if(s&&typeof s.on==='boolean')setSw(swRunLog,s.on);
+  runLogNote.textContent=String(err||(s&&s.note)||'');
+  runLogNote.className='card-note'+(err?' error':'');
+}
+async function loadRunLog(){
+  try{showRunLog(await pywebview.api.get_run_log_setting());}
+  catch(e){console.error('[runlog] could not load the setting:',e);showRunLog(null,'Could not load this setting');}
+}
+swRunLog.onclick=async()=>{
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_run_log(!swRunLog.classList.contains('on'));
+    showRunLog(r,(r&&!r.success)?(r.error||'Could not save this setting'):'');
+  }catch(err){console.error('[runlog] save failed:',err);await loadRunLog();}
+};
+document.getElementById('btn-open-logs').onclick=async()=>{
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.open_logs_folder();
+    if(!(r&&r.success))showRunLog(null,(r&&r.error)||'Could not open the logs folder');
+  }catch(err){console.error('[runlog] open folder failed:',err);}
 };
 
 // BROWSER SIGN-INS: the switch, the browser dropdown (browsers found on this

@@ -696,6 +696,68 @@ def test_a_page_that_loads_afterwards_clears_the_incomplete_mark(monkeypatch):
     assert spoken == ["It's open."] and not any("Before finishing" in o for o in obs)
 
 
+# -- the user's Firefox page listed as PAGE NOT READ: the done must say so ----------
+
+FF_UNREAD = ("PAGE CONTROLS in the user's OWN Firefox (their everyday browser, not MistAI's; ...). "
+             "Window 'Page not found · GitHub — Mozilla Firefox':\nThe page:\nPAGE NOT READ: "
+             "Firefox is in front but its page content could not be read yet ...")
+FF_READ = ("PAGE CONTROLS in the user's OWN Firefox (...). Window 'Repo':\nThe page:\n"
+           '[3] link "Code"')
+
+
+def test_a_done_after_an_unread_firefox_page_says_it_could_not_read_it(monkeypatch, capsys):
+    """The reported run: open_url into the user's Firefox listed 0 page controls,
+    then a done described the page as if it had been seen."""
+    from core.agent import PAGE_UNREAD_SPEECH
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "ui_elements", "parameter": ""},
+        {"action": "done", "speech": "Your repo page lists three folders."},
+        {"action": "done", "speech": "Your repo page lists three folders."},
+    ], results={"ui_elements": _result("ui_elements", FF_UNREAD)},
+        task="what does my repo page in Firefox show?")
+    check = next(o for o in obs if "Before finishing" in o)
+    assert "never read" in check and "PAGE NOT READ" in check and "a window title is not" in check
+    assert spoken == [f"Your repo page lists three folders. {PAGE_UNREAD_SPEECH}"]
+    log = capsys.readouterr().out
+    assert "[DoneCheck] reminder sent (page not read)" in log and "folders" not in log
+
+
+def test_reading_the_firefox_page_afterwards_clears_page_not_read(monkeypatch):
+    seq = [_result("ui_elements", FF_UNREAD), _result("ui_elements", FF_READ)]
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "ui_elements", "parameter": ""},
+        {"action": "ui_elements", "parameter": ""},
+        {"action": "done", "speech": "It shows the Code link."},
+    ], results={"ui_elements": lambda _p: seq.pop(0)}, task="what does my Firefox page show?")
+    assert spoken == ["It shows the Code link."] and not any("Before finishing" in o for o in obs)
+
+
+def test_an_honest_could_not_read_done_needs_no_page_reminder(monkeypatch):
+    honest = "Firefox opened it, but I couldn't read the page."
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "ui_elements", "parameter": ""},
+        {"action": "done", "speech": honest},
+    ], results={"ui_elements": _result("ui_elements", FF_UNREAD)}, task="what's on my Firefox page?")
+    assert spoken == [honest] and not any("Before finishing" in o for o in obs)
+
+
+def test_page_unread_state_rules():
+    from core.agent import AgentLoop
+    f = AgentLoop._page_unread_after
+    assert f(False, FF_UNREAD) is True
+    assert f(True, "Clicked [3]; nothing else") is True                 # unrelated: unchanged
+    assert f(True, FF_READ) is False                                    # a list that read it
+    assert f(True, "EXACT UI TEXT ...", read=True) is False             # any page/screen read
+
+
+def test_the_evidence_rule_names_page_not_read():
+    import inspect
+    import core.agent as agent_mod
+    src = inspect.getsource(agent_mod)
+    assert ("the answer must come from an observation of that window (a PAGE NOT READ list or "
+            "a window title is not one: say you couldn't read it)") in src
+
+
 def test_an_honest_unconfirmed_done_is_left_alone(monkeypatch):
     honest = "I sent it to your browser but couldn't confirm it is showing."
     out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
@@ -2473,12 +2535,12 @@ STATES = {
 # selection, no delete), paid for by dropping the move/copy parenthetical that only
 # repeated the move_files / copy_files menu lines.
 PROMPT_HASHES = {
-    "plain": "3e447a6a910f9e545bfc2ca632ba0d49e86da97aa578d00ba9f969c6ae956ab3",
-    "project": "16290b6341f6cb8c109d91163306d4f6dbaad7f6a10d869dc70c2a07b1807ced",
-    "long-screen": "5110ef8029890166325b7a6a05fd3d5258ddd8263e056f5146797bc1d0361619",
-    "hints-and-conversation": "4e375788c4bf0606afbeef738871ab98e5e7df714d61d03a5a395471734df3e2",
+    "plain": "a5051297934c65e559588f9de9a20112a73f976794b9052effb948aee3bc0555",
+    "project": "6b9e4657a1524e44bf51b2226a0739c16cd2b5ceb4d24435a67ca8461c9edd29",
+    "long-screen": "386b8b351617ebbfa9f44515b45d410c40a5abdd97dbeef7b21e6c98fa25d2ea",
+    "hints-and-conversation": "4f0b041abfe9cfc8ffe60c8c67b3ccdbbfecf2495d12a66d786efed993fbf123",
 }
-PLAIN_LENGTH = 16240            # 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16333            # 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================
