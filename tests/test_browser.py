@@ -1491,14 +1491,17 @@ def test_off_uses_the_clean_profile_and_never_reads_the_firefox_profile(tmp_path
             refused()
 
 
-def test_on_seeds_a_missing_profile_once_like_before(tmp_path, monkeypatch, capsys):
+def test_on_runs_the_seed_check_at_each_start_and_logs_a_real_seed_once(tmp_path, monkeypatch, capsys):
+    """clone_daily_profile decides at each start (seed, or reuse at once)."""
     monkeypatch.setattr(os.path, "expanduser", lambda p: str(tmp_path) if p == "~" else p)
     copies = []
 
     def clone(dest):
         copies.append(dest)
+        if os.path.isdir(dest):
+            return r"C:\secret\profile", []                # reused
         os.makedirs(dest)
-        return "C:\\secret\\profile", ["cookies.sqlite", "storage"]
+        return r"C:\secret\profile", ["cookies.sqlite", "permissions.sqlite"]
 
     monkeypatch.setattr(bs, "clone_daily_profile", clone)
     seeded = os.path.join(str(tmp_path), "MistAI", "browser_profile_from_daily")
@@ -1506,11 +1509,11 @@ def test_on_seeds_a_missing_profile_once_like_before(tmp_path, monkeypatch, caps
     _start_without_launching(monkeypatch, s)
     assert s.profile_dir == seeded and copies == [seeded]
     s2 = bs.BrowserSession(firefox_signins=lambda: True)
-    _start_without_launching(monkeypatch, s2)             # the folder exists now: reused
-    assert copies == [seeded]
+    _start_without_launching(monkeypatch, s2)
+    assert copies == [seeded, seeded]
     out = capsys.readouterr().out
     assert out.count("[Browser] profile: seeded from Firefox (opt-in)") == 2
-    assert "secret" not in out and "[Browser] Auto-seeded profile (2 item(s))" in out
+    assert "secret" not in out and out.count("[Browser] Auto-seeded profile (2 item(s))") == 1
 
 
 def test_an_explicit_profile_folder_is_never_seeded(tmp_path, monkeypatch):
@@ -1673,19 +1676,155 @@ def test_sign_in_inside_mists_browser_opens_its_own_browser(monkeypatch):
     assert api.open_signin_browser()["success"] is False
 
 
-def test_firefox_seeding_copies_sign_ins_but_no_saved_passwords(tmp_path, monkeypatch):
-    assert bs._PROFILE_ESSENTIAL_FILES == ("cookies.sqlite", "permissions.sqlite")
-    assert bs._PROFILE_ESSENTIAL_DIRS == ("storage",)
+# ============================================================
+# BROWSER SEEDING: NARROW, CONSISTENT, REUSED
+# ============================================================
+# 2026-11-30 A/B (Playwright Firefox 151, daily Firefox 161): the copied
+# storage/ broke localStorage/IndexedDB on every site; cookies and
+# permissions alone did not. Real sqlite3 files in tmp folders below.
+
+def _cookie_db(path, rows, wal_rows=()):
+    """A Firefox-like cookies.sqlite; ``wal_rows`` stay in its -wal (an open
+    connection is returned so the WAL is not checkpointed away)."""
+    import sqlite3
+    con = sqlite3.connect(str(path))
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    con.execute("CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL "
+                "DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, "
+                "CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes))")
+    with con:
+        con.executemany("INSERT INTO moz_cookies (name, value, host, path, expiry) VALUES "
+                        "(?, ?, ?, '/', 9)", rows)
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    with con:
+        con.executemany("INSERT INTO moz_cookies (name, value, host, path, expiry) VALUES "
+                        "(?, ?, ?, '/', 9)", wal_rows)
+    return con
+
+
+def _rows(db, sql="SELECT name, value, host FROM moz_cookies ORDER BY name"):
+    import sqlite3
+    con = sqlite3.connect(str(db))
+    try:
+        return con.execute(sql).fetchall()
+    finally:
+        con.close()
+
+
+def _daily(tmp_path, monkeypatch, wal_rows=(("SID", "s3cr3t-value", ".google.com"),)):
     src = tmp_path / "daily"
     (src / "storage" / "default").mkdir(parents=True)
-    for name in ("cookies.sqlite", "permissions.sqlite", "logins.json", "key4.db", "cert9.db",
-                 "places.sqlite"):
+    keep = _cookie_db(src / "cookies.sqlite", [("PREF", "p", ".youtube.com"),
+                                               ("other", "o", "example.org")], wal_rows)
+    import sqlite3
+    perms = sqlite3.connect(str(src / "permissions.sqlite"))
+    perms.execute("CREATE TABLE moz_perms (id INTEGER PRIMARY KEY, origin TEXT, type TEXT)")
+    perms.commit()
+    perms.close()
+    for name in ("logins.json", "key4.db", "cert9.db", "places.sqlite", "storage.sqlite"):
         (src / name).write_text("x", encoding="utf-8")
     monkeypatch.setattr(bs, "find_default_firefox_profile", lambda: str(src))
+    return src, keep
+
+
+def test_seeding_copies_cookies_and_permissions_only_never_storage(tmp_path, monkeypatch, capsys):
+    assert bs._PROFILE_ESSENTIAL_DIRS == () and "storage" not in bs._SEED_DATABASES
+    src, keep = _daily(tmp_path, monkeypatch)
     dest = tmp_path / "mist"
     _source, copied = bs.clone_daily_profile(str(dest))
-    assert sorted(copied) == ["cookies.sqlite", "permissions.sqlite", "storage"]
-    assert sorted(os.listdir(dest)) == ["cookies.sqlite", "permissions.sqlite", "storage"]
+    keep.close()
+    assert sorted(copied) == ["cookies.sqlite", "permissions.sqlite"]
+    assert sorted(os.listdir(dest)) == ["cookies.sqlite", "mist_seed.json", "permissions.sqlite"]
+    # The -wal's row was folded in: one consistent database, no -wal/-shm copied.
+    assert [r[0] for r in _rows(dest / "cookies.sqlite")] == ["PREF", "SID", "other"]
+    out = capsys.readouterr().out
+    assert "[Browser] seed: refreshed (first), 2 google/youtube cookies, " in out
+    assert "s3cr3t" not in out and "SID" not in out and str(src) not in out   # counts only
+    assert os.listdir(src / "storage") == ["default"]                       # source untouched
+
+
+def test_a_current_seed_is_reused_and_a_newer_source_is_merged(tmp_path, monkeypatch, capsys):
+    src, keep = _daily(tmp_path, monkeypatch)
+    dest = tmp_path / "mist"
+    bs.clone_daily_profile(str(dest))
+    # MistAI's own browser added a cookie: a refresh keeps it.
+    import sqlite3
+    con = sqlite3.connect(str(dest / "cookies.sqlite"))
+    with con:
+        con.execute("INSERT INTO moz_cookies (name, value, host, path, expiry) "
+                    "VALUES ('mine', 'm', 'site.test', '/', 9)")
+    con.close()
+    capsys.readouterr()
+    assert bs.clone_daily_profile(str(dest))[1] == []                       # reused
+    assert "[Browser] seed: reused, 2 google/youtube cookies, " in capsys.readouterr().out
+    with keep:                                                              # the user signs in again
+        keep.execute("UPDATE moz_cookies SET value='new' WHERE name='SID'")
+    keep.close()
+    stamp = bs.read_seed_stamp(str(dest))
+    stamp["source_mtime"] = 0                                               # older than the source
+    (dest / "mist_seed.json").write_text(json.dumps(stamp), encoding="utf-8")
+    assert bs.clone_daily_profile(str(dest))[1] == ["cookies.sqlite"]       # permissions kept
+    assert "[Browser] seed: refreshed (source newer)" in capsys.readouterr().out
+    rows = {r[0]: r[1] for r in _rows(dest / "cookies.sqlite")}
+    assert rows["SID"] == "new" and rows["mine"] == "m"
+
+
+def test_refresh_forces_a_seed_and_an_old_seed_has_its_storage_moved_out(tmp_path, monkeypatch, capsys):
+    src, keep = _daily(tmp_path, monkeypatch)
+    keep.close()
+    dest = tmp_path / "MistAI" / "browser_profile_from_daily"
+    (dest / "storage" / "default" / "https+++site").mkdir(parents=True)  # an old seed, no stamp
+    assert bs.seed_reason(str(dest), str(src)) == "upgrade"
+    bs.clone_daily_profile(str(dest))
+    assert not (dest / "storage").exists()
+    moved = os.listdir(tmp_path / "MistAI" / "browser_profile_quarantine")
+    assert len(moved) == 1 and moved[0].startswith("storage-")              # moved, never deleted
+    out = capsys.readouterr().out
+    assert "moved the old seed's copied site storage" in out and "refreshed (upgrade)" in out
+    assert bs.seed_reason(str(dest), str(src)) is None
+    assert bs.seed_reason(str(dest), str(src), force=True) == "refresh"
+    # A storage/ made by MistAI's own browser after a v2 seed is left alone.
+    (dest / "storage").mkdir()
+    bs.clone_daily_profile(str(dest), force=True)
+    assert (dest / "storage").is_dir()
+    assert "refreshed (refresh)" in capsys.readouterr().out
+
+
+def test_use_daily_profile_copy_closes_then_forces_the_seed(tmp_path, monkeypatch):
+    calls = []
+    s = bs.BrowserSession(profile_dir=str(tmp_path / "p"), firefox_signins=lambda: True)
+    monkeypatch.setattr(s, "close", lambda: calls.append("close"))
+    monkeypatch.setattr(bs, "clone_daily_profile",
+                        lambda d, force=False: calls.append(("seed", force)) or ("src", ["cookies.sqlite"]))
+    assert s.use_daily_profile_copy() == ("src", ["cookies.sqlite"])
+    assert calls == ["close", ("seed", True)]
+
+
+def test_refresh_sign_ins_in_settings(monkeypatch):
+    from ui.html import HTML
+    assert 'id="btn-refresh-signins"' in HTML and "refresh_browser_signins" in HTML
+    api = Api.__new__(Api)
+    api._agent_lock = threading.Lock()
+    calls = []
+    api.browser = SimpleNamespace(use_daily_profile_copy=lambda: calls.append(1) or ("s", ["cookies.sqlite"]))
+    monkeypatch.setattr(api, "get_firefox_signins", lambda: False, raising=False)
+    assert api.refresh_browser_signins()["success"] is False and calls == []
+    monkeypatch.setattr(api, "get_firefox_signins", lambda: True, raising=False)
+    api._agent_lock.acquire()                                            # a task is running
+    assert api.refresh_browser_signins()["success"] is False and calls == []
+    api._agent_lock.release()
+    r = api.refresh_browser_signins()
+    assert r["success"] is True and calls == [1] and "refreshed" in r["message"]
+    api.browser = SimpleNamespace(use_daily_profile_copy=lambda: 1 / 0)
+    assert api.refresh_browser_signins()["success"] is False
+
+
+def test_live_a_fresh_profile_keeps_site_storage_working(live):
+    """The regression of the broken seed: localStorage, a cookie and IndexedDB."""
+    live.navigate(live.base + "/storage.html")
+    got = live._call(lambda: live._page.evaluate("window.res"), timeout=10)
+    assert got == {"ls": True, "cookie": True, "idb": True}
 
 
 # ============================================================
@@ -2781,6 +2920,87 @@ def test_live_page_problems_are_found_on_real_pages(live):
     assert live.page_problem_now()[0] == "blank"
     live.navigate(live.base + "/links.html")
     assert live.page_problem_now() is None
+
+
+# -- storage, skeleton pages, media state, signed-in check (2026-11-30) ------
+
+_SKELETON_BOX = ("<div class='skeleton-bg' style='height:30vh;margin:8px;background:#ddd'></div>")
+FIXTURE_PAGES.update({
+    "/storage.html": "<title>Storage</title><main><p>storage check</p></main><script>"
+                     "window.res=(async()=>{const r={};try{localStorage.setItem('k','v');"
+                     "r.ls=localStorage.getItem('k')==='v';}catch(e){r.ls=false;}"
+                     "document.cookie='c=1; path=/';r.cookie=document.cookie.includes('c=1');"
+                     "r.idb=await new Promise(res=>{try{const q=indexedDB.open('t',1);"
+                     "q.onsuccess=()=>{q.result.close();res(true);};q.onerror=()=>res(false);}"
+                     "catch(e){res(false);}});return r;})();</script>",
+    # Stays a skeleton: grey placeholder boxes, a player shell, a title only.
+    "/skeleton.html": "<title>Some video - Site</title><div id='player' style='height:20vh;"
+                      "background:#000'></div>" + _SKELETON_BOX * 3,
+    # Placeholders that are replaced by content after 0.3 s.
+    "/skeleton-late.html": "<title>Late</title><main id='m'>" + _SKELETON_BOX * 3 + "</main>"
+                           "<script>setTimeout(()=>{document.getElementById('m').innerHTML="
+                           "'<h1>Loaded</h1><p>'+'Real text. '.repeat(200)+'</p>';},300)</script>",
+    "/video.html": "<title>Video</title><main><video width='320' height='180'></video></main>",
+})
+
+
+def test_live_a_skeleton_page_is_incomplete_after_the_wait_and_a_late_one_is_not(live, monkeypatch):
+    monkeypatch.setattr(live, "INCOMPLETE_WAIT_S", 1.0)
+    live.navigate(live.base + "/skeleton.html")
+    got = live.page_problem_now()
+    assert got and got[0] == "incomplete" and "placeholders" in got[1]
+    assert "did not finish loading" in config.page_problem_message(*got)
+    live.navigate(live.base + "/skeleton-late.html")
+    assert live.page_problem_now() is None                  # the re-read saw it load
+
+
+def test_live_media_state_reports_a_video_that_is_not_playing(live, capsys):
+    live.navigate(live.base + "/video.html")
+    got = live.media_state(sample_s=0.2)
+    assert got["videos"] == 1 and got["playing"] is False and got["paused"] is True
+    assert got["advanced"] == 0
+    live.navigate(live.base + "/links.html")
+    assert live.media_state(sample_s=0.2) == {"videos": 0}
+    out = capsys.readouterr().out
+    assert "[Browser] media: not playing (paused=true, readyState 0, advanced 0.00s)" in out
+    assert "[Browser] media: no video" in out
+
+
+def test_live_signed_in_check_is_only_for_youtube(live):
+    live.navigate(live.base + "/links.html")
+    assert live.signed_in_check() is None                   # another site: nothing checked
+
+
+def test_the_signed_in_check_reads_avatar_and_sign_in_button():
+    js = bs._SIGNED_IN_JS
+    assert "#avatar-btn" in js and "sign in" in js.lower() and "ServiceLogin" in js
+    assert "cookie" not in js.lower()                        # never reads cookies
+
+
+def test_a_skeleton_page_is_the_incomplete_page_problem():
+    assert config.page_problem("https://x.test/w", "Video", "Home Shorts", 10, "complete", 3,
+                               skeleton=0.6, skeleton_n=5)[0] == "incomplete"
+    # Too few placeholders, too small a share, or a page with its text: not incomplete.
+    for share, n, text in ((0.6, 1, "Home"), (0.1, 5, "Home"), (0.6, 5, "word " * 400)):
+        assert config.page_problem("https://x.test/w", "V", text, 10, "complete", 3,
+                                   skeleton=share, skeleton_n=n) is None
+    assert not config.page_problem_stops("incomplete")      # a note, not a failed action
+
+
+def test_navigate_logs_the_signed_in_check_and_tells_an_incomplete_page():
+    calls = []
+    api = Api.__new__(Api)
+    api.browser = SimpleNamespace(
+        navigate=lambda u: (u, "Video"), last_nav_download=None, last_nav_still_loading=False,
+        last_nav_stopped=False, get_text=lambda s: "Home Shorts", note="",
+        page_problem_now=lambda: ("incomplete", "placeholders cover about 60% of the view"),
+        signed_in_check=lambda: calls.append("checked") or "no")
+    api.speak = lambda *_a: None
+    api._browser_note = lambda t: t
+    api._elements_block = lambda: ""
+    assert api._act_browser_navigate("https://www.youtube.com/watch?v=x") is True
+    assert calls == ["checked"]
+    assert "PAGE PROBLEM (incomplete)" in api.last_result_text
 
 
 # ============================================================

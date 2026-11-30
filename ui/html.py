@@ -322,6 +322,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
       <div class="toggle-row set-toggle"><span>Let Mist use sign-ins from my browser</span><div class="sw" id="sw-signins"></div></div>
       <select id="sel-signins-browser" aria-label="Browser to use sign-ins from"></select>
       <div class="card-note" id="signins-note" role="status"></div>
+      <button class="btn-cancel set-btn" id="btn-refresh-signins" hidden title="Copy your current Firefox sign-ins into Mist's browser again">Refresh sign-ins</button>
       <button class="btn-cancel set-btn" id="btn-signin-browser">Sign in inside Mist's browser</button>
       <div class="set-help" id="signins-help"></div>
       <div class="set-help" id="signins-google"></div>
@@ -769,6 +770,7 @@ btnForget.onclick=async()=>{
 const swSignins=document.getElementById('sw-signins'),selBrowser=document.getElementById('sel-signins-browser');
 const signinsNote=document.getElementById('signins-note'),signinsHelp=document.getElementById('signins-help');
 const btnSigninBrowser=document.getElementById('btn-signin-browser');
+const btnRefreshSignins=document.getElementById('btn-refresh-signins');
 function showSigninsNote(text,isError){
   signinsNote.textContent=String(text||'');
   signinsNote.className='card-note'+(isError?' error':'');
@@ -784,6 +786,7 @@ function showSignins(s){
     selBrowser.appendChild(opt);
   }
   if(s.source)selBrowser.value=String(s.source);
+  btnRefreshSignins.hidden=!(s.enabled&&s.supported);   // only the Firefox copy can refresh
   showSigninsNote(s.supported===false?s.note:'',false);
   signinsHelp.textContent=String(s.explanation||'');
   document.getElementById('signins-google').textContent=String(s.google_note||'');
@@ -823,6 +826,17 @@ btnSigninBrowser.onclick=async()=>{
     console.error('[signins] could not open the browser:',e);
     showSigninsNote("Could not open Mist's browser",true);
   }finally{btnSigninBrowser.disabled=false;}
+};
+btnRefreshSignins.onclick=async()=>{
+  if(!ready)return;
+  btnRefreshSignins.disabled=true;
+  try{
+    const r=await pywebview.api.refresh_browser_signins();
+    showSigninsNote((r&&r.message)||'',!(r&&r.success));
+  }catch(e){
+    console.error('[signins] refresh failed:',e);
+    showSigninsNote('Could not refresh the sign-ins',true);
+  }finally{btnRefreshSignins.disabled=false;}
 };
 async function saveAPIKey(){
   if(!ready)return;

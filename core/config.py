@@ -1634,7 +1634,9 @@ def blocked_page_reason(url, title, text):
 #   blocked         a block / bot-check page (blocked_page_reason)
 #   unsupported     "this browser is not supported"
 #   consent         a cookie / consent wall shown before the site
-#   blank           finished loading, no text, nothing clickable, no images
+#   incomplete      still mostly loading placeholders (a skeleton) after
+#                   the re-read window: the page never finished loading
+#   blank          finished loading, no text, nothing clickable, no images
 #                   or video (only when those counts are known)
 # Text checks run on short pages only: an article that merely quotes one of
 # these sentences is long.
@@ -1643,6 +1645,13 @@ PAGE_PROBLEM_MARK = "PAGE PROBLEM"
 PAGE_PROBLEM_MAX_CHARS = 3000
 CONSENT_PAGE_MAX_CHARS = 2500
 BLANK_PAGE_CHARS = 40
+# "incomplete": loading placeholders (skeleton/shimmer/placeholder boxes,
+# aria-busy) still covering this share of the viewport, at least this many,
+# on a page with less text than a loaded one (BrowserSession re-reads it for
+# INCOMPLETE_WAIT_S first).
+SKELETON_MIN_SHARE = 0.25
+SKELETON_MIN_COUNT = 2
+SKELETON_MAX_TEXT = 1500
 
 _SIGNIN_BLOCK_RX = (
     re.compile(r"\bthis browser or app may not be secure\b", re.I),
@@ -1679,6 +1688,11 @@ _PAGE_PROBLEM_TEXT = {
     "consent": ("a cookie or consent page is shown before the site ({reason})",
                 "click its accept or reject button by number from the element list once, "
                 "then continue; no screen read is needed for it"),
+    "incomplete": ("the page did not finish loading: after waiting it still shows mostly "
+                   "grey loading placeholders ({reason})",
+                   "do not treat it as loaded and do not report what it was meant to show "
+                   "(a video is not playing on such a page). browser_navigate to it once more; "
+                   "if it stays like this, tell the user the page didn't finish loading"),
     "blank": ("the page finished loading but shows nothing: no text, nothing clickable, "
               "no images or video",
               "browser_navigate to it once more; if it stays blank, tell the user (a screenshot "
@@ -1686,12 +1700,16 @@ _PAGE_PROBLEM_TEXT = {
 }
 
 
-def page_problem(url, title, text, interactive=None, ready_state="complete", media=None):
+def page_problem(url, title, text, interactive=None, ready_state="complete", media=None,
+                 skeleton=None, skeleton_n=None):
     """(kind, reason) when a loaded page is not the site's content (see the
     section comment), else None. ``interactive`` / ``media``: counts of
     clickable elements and visible images/video/canvas; "blank" needs both
-    known and zero, and a finished document. The reason is a fixed label,
-    never page text."""
+    known and zero, and a finished document. ``skeleton`` / ``skeleton_n``:
+    the viewport share (0..1) and count of loading placeholders still shown;
+    "incomplete" needs SKELETON_MIN_SHARE+, SKELETON_MIN_COUNT+ and a short
+    page (a loaded page has its text). The reason is a fixed label, never
+    page text."""
     text = " ".join(str(text or "").split())
     page = f"{title or ''} {text}"
     if len(text) <= PAGE_PROBLEM_MAX_CHARS:
@@ -1707,6 +1725,13 @@ def page_problem(url, title, text, interactive=None, ready_state="complete", med
         return "consent", "the site sent the browser to its consent page"
     if len(text) <= CONSENT_PAGE_MAX_CHARS and any(rx.search(page) for rx in _CONSENT_RX):
         return "consent", "the page asks to accept cookies first"
+    try:
+        share, count = float(skeleton or 0), int(skeleton_n or 0)
+    except (TypeError, ValueError):
+        share, count = 0.0, 0
+    if (share >= SKELETON_MIN_SHARE and count >= SKELETON_MIN_COUNT
+            and len(text) < SKELETON_MAX_TEXT):
+        return "incomplete", f"placeholders cover about {round(share * 100)}% of the view"
     if (interactive is not None and media is not None and not int(interactive)
             and not int(media) and len(text) < BLANK_PAGE_CHARS
             and str(ready_state or "") == "complete"):

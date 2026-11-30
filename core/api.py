@@ -387,6 +387,17 @@ class BrowserActionsMixin:
             return None
         return got[0], page_problem_message(*got)
 
+    def _signed_in_log(self):
+        """After a page loads: BrowserSession.signed_in_check logs "[Browser]
+        signed-in check: yes|no|unknown" on YouTube (nothing elsewhere, nothing
+        for a stand-in browser). Diagnostic only; the result is not used."""
+        check = getattr(self.browser, "signed_in_check", None)
+        if callable(check):
+            try:
+                check()
+            except Exception:
+                pass
+
     def _page_text(self):
         try:
             return " ".join((self.browser.get_text("") or "").split())
@@ -496,6 +507,7 @@ class BrowserActionsMixin:
                     f"Navigated to {url} ({title}), but it is not usable here. {problem[1]}")
                 return False
             excerpt = self._page_excerpt(text=text)
+            self._signed_in_log()
             self.last_result_text = f"Navigated to {url} ({title})."
             if problem:
                 self.last_result_text += " " + problem[1]
@@ -608,6 +620,8 @@ class BrowserActionsMixin:
         if res.get("ok") and getattr(self.browser, "last_download", None) is not None:
             text += self._save_download_text()
         problem = self._page_problem() if res.get("ok") and res.get("changed") else None
+        if res.get("ok") and res.get("changed"):
+            self._signed_in_log()
         if problem:
             print(f"[Browser] browser_click: page problem ({problem[0]})")
             text += " " + problem[1]
@@ -2794,6 +2808,33 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 "message": "Opening Mist's browser. Sign in to your sites there; they stay "
                            "signed in inside Mist's own browser. Google and Gmail refuse "
                            "sign-in there (it is an automated browser)."}
+
+    def refresh_browser_signins(self):
+        """Settings "Refresh sign-ins": copy the user's current Firefox cookies
+        into Mist's browser profile now (BrowserSession.use_daily_profile_copy:
+        closes Mist's browser, merges, the next browser action uses them). Only
+        with sign-ins on and Firefox chosen; not while a task runs. Logs counts
+        only (the seed line)."""
+        lock = getattr(self, "_agent_lock", None)
+        if lock is not None and lock.locked():
+            return {"success": False,
+                    "message": "Mist is working on a task. Try again when it is done."}
+        if not self.get_firefox_signins():
+            return {"success": False,
+                    "message": "Turn on \"Let Mist use sign-ins from my browser\" with Firefox chosen first."}
+        browser = getattr(self, "browser", None)
+        if browser is None or not callable(getattr(browser, "use_daily_profile_copy", None)):
+            return {"success": False, "message": "Mist's browser is not available."}
+        try:
+            _source, copied = browser.use_daily_profile_copy()
+        except Exception as e:
+            print(f"[Browser] refresh sign-ins failed ({type(e).__name__})")
+            return {"success": False,
+                    "message": "Could not read your Firefox sign-ins. Is Firefox installed "
+                               "with a profile you use?"}
+        return {"success": True,
+                "message": "Sign-ins refreshed from Firefox. Mist's browser uses them the next "
+                           "time it opens." if copied else "Nothing new to copy."}
 
     def start_floating_orb_if_enabled(self):
         if self.get_floating_orb():

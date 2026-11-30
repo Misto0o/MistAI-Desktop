@@ -101,13 +101,63 @@ _UNCONFIRMED_RX = re.compile(
     r"\b(?:couldn'?t|could\s+not|can'?t|cannot|unable|wasn'?t\s+able|not\s+able|failed|"
     r"didn'?t|did\s+not|unverified|not\s+sure|may\s+not|might\s+not)\b", re.I)
 OPEN_UNCONFIRMED_SPEECH = "I handed it to your browser but couldn't confirm it's showing."
+# A task that asks MistAI to DO something (open, play, search, click, type...).
+# A done on such a task before any action ran gets one ZERO-ACTION reminder;
+# a second one that still does not say nothing was done ends as not done.
+_DO_GOAL_RX = re.compile(
+    r"(?:search|look\s+up|google|click|press|type|write|send|message|email|text|reply|"
+    r"create|make|delete|remove|move|copy|paste|rename|save|download|upload|install|"
+    r"uninstall|close|quit|exit|turn|set|change|mute|unmute|increase|decrease|raise|lower|"
+    r"minimize|maximize|restore|fill|submit|pause|resume|skip|switch|scroll|select|"
+    r"subscribe|like|bookmark|print|record|organize|run|listen\s+to)\b", re.I)
+# "done" without any action ran (the second time, after its reminder).
+ZERO_ACTION_SPEECH = "I haven't actually done that: no action ran, so I'm not reporting it as done."
+ZERO_ACTION_NOTE = (
+    "ZERO-ACTION CHECK: you called done, but no action has run in this task and the task asks "
+    "you to do something, so nothing has been done yet. The screen context, an earlier reply "
+    "or the conversation is not proof it happened now. Do it now (the next action), or call "
+    "done saying plainly that you did nothing and why.")
+_NOTHING_DONE_RX = re.compile(
+    r"\b(?:nothing|haven'?t|have\s+not|not\s+yet|no\s+action|didn'?t|did\s+not|couldn'?t|"
+    r"could\s+not|can'?t|cannot|unable)\b", re.I)
+# "Play / watch / listen to X": done needs MistAI's browser to measure the
+# video playing (BrowserSession.media_state). A screen read never proves it.
+_PLAY_GOAL_RX = re.compile(r"(?:play|watch|listen\s+to|put\s+on|start\s+playing|resume)\b", re.I)
+_NOT_PLAYING_RX = re.compile(
+    r"\b(?:not\s+playing|isn'?t\s+playing|paused|loaded\s+but|couldn'?t|could\s+not|"
+    r"can'?t|cannot|unable|didn'?t|did\s+not|not\s+sure|unverified|may\s+not|might\s+not|"
+    r"couldn'?t\s+confirm)\b", re.I)
+MEDIA_NOT_PLAYING_SPEECH = "The video loaded but isn't playing."
+MEDIA_UNCONFIRMED_SPEECH = "I couldn't confirm it's actually playing."
+# A page reported PAGE PROBLEM (incomplete) and nothing loaded since.
+_NOT_LOADED_RX = re.compile(
+    r"\b(?:(?:didn'?t|did\s+not)\s+(?:finish\s+|fully\s+)?load|never\s+(?:finished\s+)?"
+    r"load|still\s+loading|incomplete|(?:wasn'?t|isn'?t|not)\s+(?:fully\s+)?loaded|"
+    r"not\s+finish(?:ed)?\s+loading)", re.I)
+INCOMPLETE_PAGE_SPEECH = "The page didn't finish loading."
+INCOMPLETE_MARK = "PAGE PROBLEM (incomplete)"
+
+
+def _goal_rest(task):
+    return planner._LEAD_IN_RX.sub("", " ".join(str(task or "").split()), count=1)
 
 
 def is_open_goal(task):
     """Does the task ask to play / open / go to something (after a "Mist," /
     "please" / "can you" lead-in)?"""
-    rest = planner._LEAD_IN_RX.sub("", " ".join(str(task or "").split()), count=1)
-    return bool(_OPEN_GOAL_RX.match(rest))
+    return bool(_OPEN_GOAL_RX.match(_goal_rest(task)))
+
+
+def is_play_goal(task):
+    """Does the task ask to play / watch / listen to something?"""
+    return bool(_PLAY_GOAL_RX.match(_goal_rest(task)))
+
+
+def is_do_goal(task):
+    """Does the task ask MistAI to do something on the computer (open, play,
+    go to, search, click, type, send...), as opposed to a question?"""
+    rest = _goal_rest(task)
+    return bool(_OPEN_GOAL_RX.match(rest) or _DO_GOAL_RX.match(rest))
 
 
 # The agent call failed at the network level (error and speech of the result).
@@ -1093,7 +1143,7 @@ class AgentLoop:
 
     def _done_reminder(self, route_notes, last_read, unseen=(), unsubmitted=False,
                        empty_answer=False, is_question=True, unobserved_command=False,
-                       open_unproven=False):
+                       open_unproven=False, media_note="", incomplete=False):
         """The one observation shown at the first 'done' of a phase whose
         draft speech states values its last read does not show, whose last
         read followed unsubmitted typing, whose route did not go as asked,
@@ -1107,6 +1157,12 @@ class AgentLoop:
                          "their own browser, browser_navigate the URL in MistAI's browser (its "
                          "result names the page it reached); otherwise say in the speech that "
                          "you couldn't confirm it is showing.")
+        if media_note:
+            parts.append(media_note)
+        if incomplete:
+            parts.append("The page never finished loading (PAGE PROBLEM incomplete: it still "
+                         "showed mostly loading placeholders). Say plainly that it didn't finish "
+                         "loading; do not report what it was meant to show.")
         if unobserved_command:
             parts.append("A command that changes state ran and nothing since has checked its "
                          "effect: check it with a read-only command (for files, list the source "
@@ -1145,6 +1201,53 @@ class AgentLoop:
         parts.append("Then call done again with the corrected (or unchanged) speech, or with "
                      "an honest report of what you could not do.")
         return " ".join(parts)
+
+    def _media_check(self):
+        """MistAI's browser's video, measured (BrowserSession.media_state:
+        read-only, never starts the browser), or None when it is not running,
+        has no such check (a stand-in) or the read failed."""
+        browser = getattr(self.api, "browser", None)
+        probe = getattr(browser, "media_state", None)
+        if not callable(probe) or getattr(browser, "running", False) is not True:
+            return None
+        try:
+            got = probe()
+        except Exception:
+            return None
+        return got if isinstance(got, dict) else None
+
+    @staticmethod
+    def _media_note(media):
+        """The MEDIA CHECK part of the done reminder (numbers only)."""
+        tail = (" A screen read or a title cannot prove playback. Start it (browser_click the "
+                "player's play button by number, or browser_press_key k) and check again, or "
+                "say in the speech that it loaded but isn't playing.")
+        if media is None:
+            return ("MEDIA CHECK: nothing measured playback (MistAI's browser is not showing a "
+                    "video). A screen read cannot prove it is playing: say you couldn't confirm "
+                    "it is playing, unless you can show it in MistAI's browser.")
+        if not media.get("videos"):
+            return "MEDIA CHECK: the page in MistAI's browser has no video element." + tail
+        return (f"MEDIA CHECK: MistAI's browser measured its video: paused="
+                f"{str(bool(media.get('paused'))).lower()}, readyState {media.get('rs')} (3-4 = "
+                f"can play), position moved {float(media.get('advanced') or 0):.2f}s -- it is "
+                "NOT playing." + tail)
+
+    def _log_zero_action_evidence(self, context_src, convo_block, speech):
+        """Why a done came before any action: what it could have relied on, as
+        fixed labels and counts (never the speech or the conversation)."""
+        import difflib
+
+        said = " ".join(str(speech or "").lower().split())
+        earlier = [ln.split("Mist: ", 1)[1].lower() for ln in str(convo_block or "").splitlines()
+                   if ln.strip().startswith("Mist: ")]
+        similar = bool(said) and any(
+            difflib.SequenceMatcher(None, said, m).ratio() >= 0.6 for m in earlier)
+        running = getattr(getattr(self.api, "browser", None), "running", False) is True
+        print(f"  [DoneCheck] zero-action done (evidence: context={context_src}, "
+              f"earlier replies={len(earlier)}, similar earlier reply={'yes' if similar else 'no'}, "
+              f"MistAI browser={'running' if running else 'off'}, "
+              f"speech {len(said.split())} words)")
 
     @staticmethod
     def _clip_result(text, limit):
@@ -1433,6 +1536,17 @@ class AgentLoop:
         # something showed the page, an open_url is still unconfirmed.
         open_goal = is_open_goal(task)
         web_open_used = page_evidence = unverified_open = False
+        # ZERO-ACTION done: a task that asks to do something, finished before
+        # anything ran (one reminder; the evidence it relied on is logged).
+        do_goal = is_do_goal(task) and not (planner._is_question_goal(task)
+                                            or str(task).rstrip().endswith("?"))
+        acted = False           # an action ran, or the user answered a question
+        zero_reminded = False
+        context_src = "none"    # what the last screen context was (a fixed label)
+        # MEDIA CHECK: "play X" needs MistAI's browser to measure playback.
+        play_goal = is_play_goal(task)
+        # A page reported PAGE PROBLEM (incomplete) and no page loaded since.
+        incomplete_page = False
         route_notes = []  # off-target input, cross-category fallbacks (for the done check)
         last_read = None  # result of the phase's last read_screen_text
         unconfirmed_click = None  # a vision-resolved click no screen read followed yet
@@ -1523,14 +1637,20 @@ class AgentLoop:
                         if lazy_first == 1:                   # a UIA summary: the orb reads
                             with signal_scope(self.api, "reading"):
                                 screen_context = self._get_screen_context(lazy=1)
+                            context_src = "title+apps+uia"
                         else:                                 # title + Open apps only
                             screen_context = self._get_screen_context(lazy=lazy_first)
+                            context_src = "title+apps"
                     elif skip_now:
                         print("  [Screen] after a verified launch: title + Open apps, no vision")
                         screen_context = self._get_screen_context(lazy=2)
+                        context_src = "title+apps"
                     else:
                         with signal_scope(self.api, "reading"):   # vision or UIA
                             screen_context = self._get_screen_context()
+                        context_src = "screen read"
+                    if INCOMPLETE_MARK in str(screen_context or ""):
+                        incomplete_page = True
                     first_read = False
                     self.record_time("screen", time.monotonic() - t0, step_times)
                     screen_cache = screen_context
@@ -1962,6 +2082,26 @@ class AgentLoop:
             if self.api._stop_requested.is_set():
                 return {"success": False, "error": "Stopped by user"}
 
+            # --- ZERO-ACTION DONE ----------------------------------------------
+            # A task that asks to do something, finished before any action ran
+            # (and no question was answered or declined): one reminder; a second
+            # such done that does not say nothing was done ends as not done.
+            if (action == "done" and do_goal and not acted and not declined_once
+                    and not _NOTHING_DONE_RX.search(str(speech or ""))):
+                if not zero_reminded and steps_taken < self.MAX_STEPS:
+                    zero_reminded = True
+                    self._log_zero_action_evidence(context_src, convo_block, speech)
+                    history.append({"role": "assistant", "content": json.dumps(cmd)})
+                    history.append({"role": "user", "content": f"[OBSERVATION] {ZERO_ACTION_NOTE}"})
+                    continue
+                print("  [DoneCheck] zero-action done again; not reported as done")
+                self.api.speak(ZERO_ACTION_SPEECH)
+                if self.api.caption_window and self.api.captions_enabled:
+                    self.api.caption_window.show_speech(ZERO_ACTION_SPEECH, 6)
+                self._print_step_times(steps_taken, step_times)
+                return {"success": False, "error": "no action taken",
+                        "speech": ZERO_ACTION_SPEECH, "steps": steps_taken}
+
             # --- DONE-TIME FILE CHECK -------------------------------------------
             # A path this phase saved to (save_file_as / write_file) that holds
             # no file: one reminder, then the phase ends as not done.
@@ -2007,11 +2147,19 @@ class AgentLoop:
             open_unproven = bool(
                 (unverified_open or (open_goal and web_open_used and not page_evidence))
                 and not _UNCONFIRMED_RX.search(str(speech or "")))
+            # Play tasks: measured playback in MistAI's browser, never a read.
+            media = self._media_check() if action == "done" and play_goal and acted else None
+            media_unproven = bool(
+                action == "done" and play_goal and acted and not open_unproven
+                and not (media and media.get("playing"))
+                and not _NOT_PLAYING_RX.search(str(speech or "")))
+            incomplete_unsaid = bool(action == "done" and incomplete_page
+                                     and not _NOT_LOADED_RX.search(str(speech or "")))
             if (
                 action == "done"
                 and not done_reminded
                 and (done_notes or unseen or empty_answer or unobserved_command
-                     or open_unproven
+                     or open_unproven or media_unproven or incomplete_unsaid
                      or (last_read is not None and read_after_unsubmitted))
                 and steps_taken < self.MAX_STEPS
             ):
@@ -2019,7 +2167,10 @@ class AgentLoop:
                 reminder = self._done_reminder(done_notes, last_read, unseen,
                                                read_after_unsubmitted, empty_answer,
                                                is_question, unobserved_command,
-                                               open_unproven)
+                                               open_unproven,
+                                               media_note=(self._media_note(media)
+                                                           if media_unproven else ""),
+                                               incomplete=incomplete_unsaid)
                 if verbose_logs():
                     print(f"  [DoneCheck] {reminder}")
                 else:  # the reminder quotes the read and the draft speech
@@ -2028,7 +2179,9 @@ class AgentLoop:
                         ("unsubmitted read", last_read is not None and read_after_unsubmitted),
                         ("empty answer", empty_answer),
                         ("unobserved command", unobserved_command),
-                        ("open not shown", open_unproven)) if hit]
+                        ("open not shown", open_unproven),
+                        ("media not playing", media_unproven),
+                        ("page incomplete", incomplete_unsaid)) if hit]
                     print(f"  [DoneCheck] reminder sent ({', '.join(fired)})")
                 history.append({"role": "assistant", "content": json.dumps(cmd)})
                 history.append({"role": "user", "content": f"[OBSERVATION] {reminder}"})
@@ -2090,6 +2243,7 @@ class AgentLoop:
                     }
 
                 print(f"  [AskUser] answered ({len(str(answer).split())} words)")
+                acted = True   # the user's answer may itself settle the task
                 # A user can supply the missing project path in response to
                 # this question.  Re-run only the evidence-based discovery
                 # path on that user answer; never derive a workspace from a
@@ -2151,6 +2305,17 @@ class AgentLoop:
                     # Its reminder is used: never a plain "it's playing" claim.
                     print("  [DoneCheck] open not confirmed; the speech says so")
                     speech = f"{str(speech or '').strip()} {OPEN_UNCONFIRMED_SPEECH}".strip()
+                if media_unproven and media and media.get("videos"):
+                    # Measured: a video is there and not playing. Its reminder
+                    # is used: never a "now playing" claim.
+                    print("  [DoneCheck] media not playing; the speech says so")
+                    speech = MEDIA_NOT_PLAYING_SPEECH
+                elif media_unproven:
+                    print("  [DoneCheck] playback not measured; the speech says so")
+                    speech = f"{str(speech or '').strip()} {MEDIA_UNCONFIRMED_SPEECH}".strip()
+                if incomplete_unsaid:
+                    print("  [DoneCheck] page incomplete; the speech says so")
+                    speech = f"{str(speech or '').strip()} {INCOMPLETE_PAGE_SPEECH}".strip()
                 if speech:
                     self._publish_step("done", speech)
                     self.api.speak(speech)
@@ -2220,6 +2385,11 @@ class AgentLoop:
             executed_action = getattr(res, "action", action)
             executed_param = getattr(res, "parameter", param)
             last_executed = executed_action
+            acted = True
+            if INCOMPLETE_MARK in str(result_text or ""):
+                incomplete_page = True
+            elif success and executed_action in PAGE_EVIDENCE_ACTIONS:
+                incomplete_page = False     # another page loaded since
 
             # The breathing room after every step (0.2 s): with window events
             # it may end after STEP_SETTLE_FLOOR once the desktop is quiet.

@@ -524,29 +524,176 @@ def test_the_reported_bug_an_unverified_open_never_ends_in_a_plain_done(monkeypa
     assert "lofi" not in log                                          # content-free
 
 
+PLAYING = {"videos": 1, "paused": False, "ended": False, "rs": 4, "t0": 1.0, "t1": 1.8,
+           "advanced": 0.8, "playing": True}
+PAUSED = dict(PLAYING, paused=True, rs=1, t1=1.0, advanced=0.0, playing=False)
+
+
+def _mist_browser(*states):
+    """MistAI's browser stand-in whose media_state returns ``states`` in turn."""
+    seq = list(states)
+    return {"browser": SimpleNamespace(running=True,
+                                       media_state=lambda: seq.pop(0) if len(seq) > 1 else seq[0])}
+
+
 def test_after_the_reminder_browser_navigate_is_the_evidence(monkeypatch):
     out, _, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
         RESOLVED, OPENED,
         {"action": "done", "speech": "Playing it."},
         {"action": "browser_navigate", "parameter": VIDEO_URL},
         {"action": "done", "speech": "Playing lofi radio in my browser."},
-    ], results={"open_url": _open_result()}, task=PLAY_TASK)
+    ], results={"open_url": _open_result()}, task=PLAY_TASK, extra=_mist_browser(PLAYING))
     assert calls[-1] == ("browser_navigate", VIDEO_URL)
     assert spoken == ["Playing lofi radio in my browser."]
 
 
-@pytest.mark.parametrize("steps,results", [
-    # the intended route: MistAI's browser reports the page it reached
-    ([RESOLVED, {"action": "browser_navigate", "parameter": VIDEO_URL}], {}),
-    # open_url whose shown check confirmed the page in front
-    ([RESOLVED, OPENED], {"open_url": _open_result(verified=True)}),
-])
-def test_a_shown_page_costs_no_extra_call(monkeypatch, steps, results):
+def test_a_measured_playing_video_costs_no_extra_call(monkeypatch):
     out, _, _, obs, spoken = _input_repeat_and_done_check_run(
-        monkeypatch, steps + [{"action": "done", "speech": "Playing it."}],
-        results=results, task=PLAY_TASK)
+        monkeypatch, [RESOLVED, {"action": "browser_navigate", "parameter": VIDEO_URL},
+                      {"action": "done", "speech": "Playing it."}],
+        task=PLAY_TASK, extra=_mist_browser(PLAYING))
     assert out["success"] and spoken == ["Playing it."]
     assert not any("Before finishing" in o for o in obs)
+
+
+def test_the_reported_bug_a_skeleton_page_is_never_called_playing(monkeypatch, capsys):
+    """Task 2: navigate reached a page whose video never played; a vision read
+    said "now playing". The media check measures it; the claim is replaced."""
+    from core.agent import MEDIA_NOT_PLAYING_SPEECH
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        RESOLVED, {"action": "browser_navigate", "parameter": VIDEO_URL},
+        {"action": "analyze_screen", "parameter": "is the video playing?"},
+        {"action": "done", "speech": "Now playing lofi radio."},
+        {"action": "done", "speech": "Now playing lofi radio."},
+    ], task=PLAY_TASK, extra=_mist_browser(PAUSED))
+    check = next(o for o in obs if "Before finishing" in o)
+    assert "MEDIA CHECK" in check and "NOT playing" in check and "paused=true" in check
+    assert "A screen read or a title cannot prove playback" in check
+    assert spoken == [MEDIA_NOT_PLAYING_SPEECH] and out["speech"] == MEDIA_NOT_PLAYING_SPEECH
+    log = capsys.readouterr().out
+    assert "[DoneCheck] reminder sent (media not playing)" in log
+    assert "[DoneCheck] media not playing; the speech says so" in log and "lofi" not in log
+
+
+def test_after_the_media_reminder_starting_playback_is_accepted(monkeypatch):
+    out, _, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": VIDEO_URL},
+        {"action": "done", "speech": "Playing it."},
+        {"action": "browser_press_key", "parameter": "k"},
+        {"action": "done", "speech": "Playing it now."},
+    ], task=PLAY_TASK, extra=_mist_browser(PAUSED, PLAYING))
+    assert calls[-1] == ("browser_press_key", "k") and spoken == ["Playing it now."]
+    assert sum("MEDIA CHECK" in o for o in obs) == 1
+
+
+def test_an_honest_loaded_but_not_playing_done_is_left_alone(monkeypatch):
+    honest = "The video loaded but isn't playing."
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": VIDEO_URL},
+        {"action": "done", "speech": honest},
+    ], task=PLAY_TASK, extra=_mist_browser(PAUSED))
+    assert spoken == [honest] and not any("Before finishing" in o for o in obs)
+
+
+def test_playback_in_the_users_own_browser_is_never_claimed_unmeasured(monkeypatch):
+    """open_url confirmed the page window, but nothing measured playback."""
+    from core.agent import MEDIA_UNCONFIRMED_SPEECH
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        RESOLVED, OPENED,
+        {"action": "done", "speech": "Playing it."},
+        {"action": "done", "speech": "Playing it."},
+    ], results={"open_url": _open_result(verified=True)}, task=PLAY_TASK)
+    check = next(o for o in obs if "Before finishing" in o)
+    assert "MEDIA CHECK: nothing measured playback" in check
+    assert spoken == [f"Playing it. {MEDIA_UNCONFIRMED_SPEECH}"]
+
+
+def test_an_open_task_that_is_not_play_has_no_media_check(monkeypatch):
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(
+        monkeypatch, [{"action": "browser_navigate", "parameter": "https://example.com"},
+                      {"action": "done", "speech": "It's open."}],
+        task="open example.com")
+    assert spoken == ["It's open."] and not any("Before finishing" in o for o in obs)
+
+
+# -- ZERO-ACTION done: done before anything ran on a task that asks to do something --
+
+def test_the_reported_bug_done_at_step_one_with_no_action(monkeypatch, capsys):
+    """Task 1: "video is playing" at step 1, zero tool calls, Firefox not running."""
+    from core.agent import ZERO_ACTION_SPEECH
+    out, _, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "done", "speech": "The video is playing."},
+        {"action": "done", "speech": "The video is playing."},
+    ], task=PLAY_TASK)
+    assert calls == [] and len(obs) == 1 and "ZERO-ACTION CHECK" in obs[0]
+    assert out == {"success": False, "error": "no action taken", "speech": ZERO_ACTION_SPEECH,
+                   "steps": 2}
+    assert spoken == [ZERO_ACTION_SPEECH]
+    log = capsys.readouterr().out
+    assert ("[DoneCheck] zero-action done (evidence: context=screen read, earlier replies=0, "
+            "similar earlier reply=no, MistAI browser=off, speech 4 words)") in log
+    assert "video is playing" not in log and "lofi" not in log           # content-free
+
+
+def test_after_the_zero_action_reminder_doing_it_is_accepted(monkeypatch):
+    out, _, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "done", "speech": "Opened."},
+        {"action": "open_app", "parameter": "Notepad"},
+        {"action": "done", "speech": "Opened Notepad."},
+    ], task="Mist, open Notepad")
+    assert calls == [("open_app", "Notepad")] and spoken == ["Opened Notepad."]
+    assert sum("ZERO-ACTION CHECK" in o for o in obs) == 1
+
+
+@pytest.mark.parametrize("task,speech", [
+    ("Mist, open Notepad", "I didn't open anything: Notepad isn't installed."),   # honest
+    ("what time is it?", "It's 3 PM."),                                           # a question
+    ("hi Mist", "Hi!"),                                                           # no action asked
+])
+def test_a_zero_action_done_that_needs_no_reminder(monkeypatch, task, speech):
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(
+        monkeypatch, [{"action": "done", "speech": speech}], task=task)
+    assert out["success"] and spoken == [speech] and obs == []
+
+
+def test_is_do_goal():
+    from core.agent import is_do_goal, is_play_goal
+    for t in ("Mist, play lofi on YouTube", "open Notepad", "can you search for cats",
+              "please click the blue button", "type hello", "go to youtube.com",
+              "send a message to Sam", "turn the volume up"):
+        assert is_do_goal(t), t
+    for t in ("what's on my screen?", "hi Mist", "tell me a joke", "how are you"):
+        assert not is_do_goal(t), t
+    assert is_play_goal("Mist, play lofi") and is_play_goal("watch the first video")
+    assert not is_play_goal("open YouTube")
+
+
+# -- an incomplete page (PAGE PROBLEM incomplete) must be told ----------------------
+
+def test_done_after_an_incomplete_page_says_it_did_not_finish_loading(monkeypatch, capsys):
+    from core.agent import INCOMPLETE_PAGE_SPEECH
+    nav = _result("browser_navigate", "Navigated to https://x.test/w (Video). PAGE PROBLEM "
+                  "(incomplete): the page did not finish loading. Next step: ...")
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": "https://x.test/w"},
+        {"action": "done", "speech": "Here is the page."},
+        {"action": "done", "speech": "Here is the page."},
+    ], results={"browser_navigate": nav}, task="open https://x.test/w")
+    check = next(o for o in obs if "Before finishing" in o)
+    assert "never finished loading" in check
+    assert spoken == [f"Here is the page. {INCOMPLETE_PAGE_SPEECH}"]
+    assert "[DoneCheck] reminder sent (page incomplete)" in capsys.readouterr().out
+
+
+def test_a_page_that_loads_afterwards_clears_the_incomplete_mark(monkeypatch):
+    bad = _result("browser_navigate", "PAGE PROBLEM (incomplete): the page did not finish loading.")
+    seq = [bad, _result("browser_navigate", "Navigated to https://x.test/w (Video).")]
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": "https://x.test/w"},
+        {"action": "browser_navigate", "parameter": "https://x.test/w?again"},
+        {"action": "done", "speech": "It's open."},
+    ], results={"browser_navigate": lambda _p: seq.pop(0)}, task="open https://x.test/w")
+    assert spoken == ["It's open."] and not any("Before finishing" in o for o in obs)
 
 
 def test_an_honest_unconfirmed_done_is_left_alone(monkeypatch):
@@ -1856,7 +2003,9 @@ def _refused():
     return e
 
 
-NETWORK_FAILURE_DONE = {"action": "done", "speech": "Done."}
+# The task asks to send a message and no action runs in these loops: an honest
+# no-action done (a plain "Done." would get the ZERO-ACTION reminder).
+NETWORK_FAILURE_DONE = {"action": "done", "speech": "Nothing was sent."}
 FAILED = {"success": False, "error": NETWORK_FAILURE_SPEECH, "speech": NETWORK_FAILURE_SPEECH}
 
 
@@ -1879,7 +2028,7 @@ def test_a_read_timeout_speaks_the_sentence_once_with_no_retry(monkeypatch, caps
 
 def test_a_connection_reset_retries_once_then_succeeds(monkeypatch, capsys):
     result, posts, spoken = _loop(monkeypatch, [_reset(), NETWORK_FAILURE_DONE])
-    assert result["success"] and result["speech"] == "Done."
+    assert result["success"] and result["speech"] == "Nothing was sent."
     assert len(posts) == 2
     log = capsys.readouterr().out
     assert "[AgentLoop] ConnectionError (connection reset/refused); retrying once" in log
@@ -1909,8 +2058,8 @@ def test_other_network_errors_fail_at_once_without_a_retry(monkeypatch, exc):
 
 def test_success_is_unchanged(monkeypatch):
     result, posts, spoken = _loop(monkeypatch, [NETWORK_FAILURE_DONE])
-    assert result == {"success": True, "speech": "Done.", "steps": 1}
-    assert len(posts) == 1 and spoken == ["Done."]
+    assert result == {"success": True, "speech": "Nothing was sent.", "steps": 1}
+    assert len(posts) == 1 and spoken == ["Nothing was sent."]
 
 
 def test_a_non_network_error_is_not_the_network_sentence(monkeypatch, capsys):

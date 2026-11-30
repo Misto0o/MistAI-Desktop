@@ -45,10 +45,11 @@ in its dropdown, core/browser_signins.py):
   MistAI-owned profile that starts empty and keeps whatever the user signs
   in to inside it ("Sign in inside Mist's browser"). Nothing is read from
   the user's Firefox profile, not even its path.
-- on with Firefox: ~/MistAI/browser_profile_from_daily, seeded once (when the
-  folder does not exist yet) with the sign-in files of the user's default
-  Firefox profile (_PROFILE_ESSENTIAL_FILES / _PROFILE_ESSENTIAL_DIRS: no
-  saved passwords).
+- on with Firefox: ~/MistAI/browser_profile_from_daily, seeded with the
+  cookies (merged, consistent sqlite copy) and, the first time, permissions
+  of the user's default Firefox profile (never storage/, never saved
+  passwords); reused at each start unless the source cookies are newer than
+  the last seed (mist_seed.json) or Settings "Refresh sign-ins" is pressed.
 The choice is read when a session starts; a change applies to the next one.
 
 Threading: Playwright's sync API must stay on the thread that created it, so
@@ -98,25 +99,33 @@ from .config import verbose_logs
 # PROFILE FOLDERS AND OPT-IN SEEDING
 # ============================================================
 
-# Only the pieces that keep the user SIGNED IN -- deliberately NOT a full
-# profile copy (cache2/ etc. can be gigabytes):
-# - cookies.sqlite: session cookies (plain SQLite, Firefox's own format);
-# - storage/: localStorage / IndexedDB, where many sites keep auth tokens;
-# - permissions.sqlite: per-site cookie exceptions and Storage Access grants
-#   (embedded sign-ins break without them when cookies are restricted).
-# NOT copied any more (2026-11-27): logins.json + key4.db are SAVED PASSWORDS
-# (and the key that unlocks them); a signed-in session never needs them, and
-# MistAI's automated browser should not be able to autofill them. cert9.db is
-# the certificate store, not a sign-in. A profile seeded before this change
-# still holds the older copies; nothing in it is deleted.
-_PROFILE_ESSENTIAL_FILES = (
-    "cookies.sqlite",
-    "permissions.sqlite",
-)
-_PROFILE_ESSENTIAL_DIRS = ("storage",)
+# Only the pieces that keep the user SIGNED IN, each read through sqlite3 so
+# the copy is one consistent database (the source's -wal folded in):
+# - cookies.sqlite: session cookies (plain SQLite, Firefox's own format),
+#   merged into MistAI's copy row by row (cookies MistAI's browser got itself
+#   stay; the source's win);
+# - permissions.sqlite: per-site cookie exceptions and Storage Access grants,
+#   copied only when MistAI's profile has none yet.
+# NEVER copied (2026-11-30): storage/ (localStorage / IndexedDB). Measured A/B
+# with Playwright's Firefox 151 and a daily Firefox 161: a profile with the
+# copied storage/ fails every localStorage call (NS_ERROR_FAILURE) and every
+# indexedDB.open (UnknownError) on every site -- the quota manager will not
+# read site storage a newer Firefox wrote -- so pages such as YouTube stayed a
+# skeleton and accounts.firefox.com said storage was disabled. Cookies and
+# permissions alone leave storage working. A profile seeded by an older
+# version has its storage/ moved out once (_quarantine_old_storage), never
+# deleted. Not copied either: logins.json + key4.db (SAVED PASSWORDS), cert9.db.
+_SEED_DATABASES = ("cookies.sqlite", "permissions.sqlite")
+_PROFILE_ESSENTIAL_FILES = _SEED_DATABASES        # the old name (scripts, tests)
+_PROFILE_ESSENTIAL_DIRS = ()                      # nothing: storage/ broke site storage
+SEED_STAMP = "mist_seed.json"   # in MistAI's profile: seed version + source cookie time
+SEED_VERSION = 2                # 1 (no stamp) = the old seed that copied storage/
+_SEED_HOSTS_SQL = ("SELECT count(*) FROM moz_cookies WHERE host LIKE '%google.%' "
+                   "OR host LIKE '%youtube.%'")
 
 SEEDED_PROFILE_NAME = "browser_profile_from_daily"   # setting on (unchanged path)
 CLEAN_PROFILE_NAME = "browser_profile_clean"         # setting off (default)
+QUARANTINE_NAME = "browser_profile_quarantine"       # old seeds' storage/, moved here
 SEEDING_OFF_MESSAGE = (
     "Using the user's browser sign-ins is off, or the browser chosen is not Firefox "
     "(Settings > Browser sign-ins > Let Mist use sign-ins from my browser), so nothing is "
@@ -169,47 +178,188 @@ def find_default_firefox_profile():
     return None
 
 
-def clone_daily_profile(dest_dir):
-    """Copy the login-carrying pieces of the user's real Firefox profile into
-    dest_dir (the source is only read). Only called when seeding is on.
+def _source_cookie_mtime(source):
+    """Newest write time of the source's cookies.sqlite and its -wal (0 = none)."""
+    times = [0.0]
+    for suffix in ("", "-wal"):
+        try:
+            times.append(os.path.getmtime(os.path.join(source, "cookies.sqlite" + suffix)))
+        except OSError:
+            pass
+    return max(times)
 
-    Returns (source_profile_path, [copied item names])."""
+
+def read_seed_stamp(dest_dir):
+    """MistAI's seed stamp ({} when missing or unreadable)."""
+    try:
+        with open(os.path.join(dest_dir, SEED_STAMP), encoding="utf-8") as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else {}
+    except Exception:
+        return {}
+
+
+def seed_reason(dest_dir, source, force=False):
+    """Why MistAI's profile must be (re)seeded now, or None to reuse it:
+    "refresh" (the button), "first" (no profile yet), "upgrade" (seeded by an
+    older version: no stamp), "source newer" (the user's cookies changed since
+    the last seed). Fixed labels only."""
+    if force:
+        return "refresh"
+    if not os.path.isdir(dest_dir):
+        return "first"
+    stamp = read_seed_stamp(dest_dir)
+    if int(stamp.get("version") or 1) < SEED_VERSION:
+        return "upgrade"
+    if _source_cookie_mtime(source) > float(stamp.get("source_mtime") or 0):
+        return "source newer"
+    return None
+
+
+def consistent_sqlite_copy(src_db, tmp_dir):
+    """A consistent copy of a (possibly live, WAL-mode) SQLite database: the
+    file and its -wal are copied (never the -shm, which sqlite rebuilds), the
+    copy is opened with sqlite3, the WAL folded in and checked. The source is
+    only read. Returns the copy's path; raises when it is not a sound database."""
+    import sqlite3
+
+    base = os.path.basename(src_db)
+    dst = os.path.join(tmp_dir, base)
+    shutil.copyfile(src_db, dst)
+    if os.path.isfile(src_db + "-wal"):
+        shutil.copyfile(src_db + "-wal", dst + "-wal")
+    con = sqlite3.connect(dst)
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("PRAGMA journal_mode=DELETE")
+        ok = con.execute("PRAGMA quick_check").fetchone()[0]
+    finally:
+        con.close()
+    if ok != "ok":
+        raise RuntimeError(f"{base} copy failed its integrity check")
+    return dst
+
+
+def _merge_cookies(src_db, dest_db):
+    """Insert-or-replace the source's cookies into MistAI's cookies.sqlite
+    (the columns both schemas have; Firefox's unique key is name, host, path,
+    originAttributes). MistAI's browser is closed. Raises on failure."""
+    import sqlite3
+
+    con = sqlite3.connect(dest_db)
+    try:
+        con.execute("ATTACH DATABASE ? AS src", (src_db,))
+        cols_main = [r[1] for r in con.execute("PRAGMA main.table_info(moz_cookies)")]
+        cols_src = {r[1] for r in con.execute("PRAGMA src.table_info(moz_cookies)")}
+        cols = [c for c in cols_main if c in cols_src and c != "id"]
+        if not cols:
+            raise RuntimeError("cookies.sqlite has no moz_cookies table")
+        names = ", ".join(cols)
+        with con:
+            con.execute(f"INSERT OR REPLACE INTO main.moz_cookies ({names}) "
+                        f"SELECT {names} FROM src.moz_cookies")
+        con.execute("DETACH DATABASE src")
+    finally:
+        con.close()
+
+
+def _count_seed_cookies(db):
+    """google/youtube cookie rows of a cookies.sqlite (None when unreadable).
+    A count only: never a name or a value."""
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            return int(con.execute(_SEED_HOSTS_SQL).fetchone()[0])
+        finally:
+            con.close()
+    except Exception:
+        return None
+
+
+def _quarantine_old_storage(dest_dir):
+    """A profile seeded by an older version holds the user's copied storage/
+    (which breaks every site's storage in MistAI's browser): move it to
+    ~/MistAI/browser_profile_quarantine/ (never deleted). True when moved."""
+    old = os.path.join(dest_dir, "storage")
+    if not os.path.isdir(old):
+        return False
+    qdir = os.path.join(os.path.dirname(dest_dir), QUARANTINE_NAME)
+    os.makedirs(qdir, exist_ok=True)
+    target = os.path.join(qdir, "storage-" + time.strftime("%Y%m%d-%H%M%S"))
+    os.replace(old, target)
+    print("[Browser] seed: moved the old seed's copied site storage out of MistAI's "
+          "profile (it broke localStorage/IndexedDB)")
+    return True
+
+
+def clone_daily_profile(dest_dir, force=False):
+    """Seed (or refresh) MistAI's profile ``dest_dir`` from the user's real
+    Firefox profile, which is only read: cookies merged (consistent copy),
+    permissions only when MistAI's profile has none. Nothing else, never
+    storage/. Skipped (reused) when the stamp says it is current; see
+    seed_reason. Only called when seeding is on.
+
+    Returns (source_profile_path, [seeded item names]) -- [] when reused.
+    Logs "[Browser] seed: reused|refreshed (<reason>), N google/youtube
+    cookies, X.XXs" (numbers and fixed labels only)."""
+    import tempfile
+
+    t0 = time.perf_counter()
     source = find_default_firefox_profile()
     if not source:
         raise RuntimeError(
             "Could not locate your Firefox profile "
             "(profiles.ini not found at the expected path)"
         )
+    reason = seed_reason(dest_dir, source, force)
+    dest_cookies = os.path.join(dest_dir, "cookies.sqlite")
+    if reason is None:
+        n = _count_seed_cookies(dest_cookies)
+        print(f"[Browser] seed: reused, {'?' if n is None else n} google/youtube cookies, "
+              f"{time.perf_counter() - t0:.2f}s")
+        return source, []
 
     os.makedirs(dest_dir, exist_ok=True)
-    copied = []
-    for fname in _PROFILE_ESSENTIAL_FILES:
-        src = os.path.join(source, fname)
-        if os.path.isfile(src):
+    if reason == "upgrade" or read_seed_stamp(dest_dir).get("version") is None:
+        try:
+            _quarantine_old_storage(dest_dir)
+        except Exception as e:
+            print(f"[Browser] seed: could not move the old site storage ({type(e).__name__})")
+    seeded, count = [], None
+    src_mtime = _source_cookie_mtime(source)
+    with tempfile.TemporaryDirectory(prefix="mist_seed_") as tmp:
+        for name in _SEED_DATABASES:
+            src = os.path.join(source, name)
+            dst = os.path.join(dest_dir, name)
+            if not os.path.isfile(src):
+                continue
+            if name == "permissions.sqlite" and os.path.isfile(dst):
+                continue              # MistAI's own grants stay; only a first copy
             try:
-                shutil.copy2(src, os.path.join(dest_dir, fname))
-                copied.append(fname)
+                copy = consistent_sqlite_copy(src, tmp)
+                if name == "cookies.sqlite":
+                    count = _count_seed_cookies(copy)
+                if os.path.isfile(dst):
+                    _merge_cookies(copy, dst)
+                else:
+                    shutil.copyfile(copy, dst)
+                seeded.append(name)
             except Exception as e:
-                print(f"[Browser] Could not copy {fname} (skipped, non-fatal): "
-                      f"{e if verbose_logs() else type(e).__name__}")
-    for dname in _PROFILE_ESSENTIAL_DIRS:
-        src = os.path.join(source, dname)
-        dst = os.path.join(dest_dir, dname)
-        if os.path.isdir(src):
-            try:
-                if os.path.isdir(dst):
-                    shutil.rmtree(dst)
-                shutil.copytree(src, dst)
-                copied.append(dname)
-            except Exception as e:
-                print(f"[Browser] Could not copy {dname}/ (skipped, non-fatal): "
-                      f"{e if verbose_logs() else type(e).__name__}")
-    if not copied:
+                print(f"[Browser] seed: {name} skipped ({type(e).__name__})")
+    if "cookies.sqlite" not in seeded:
         raise RuntimeError(
-            "Found your Firefox profile but couldn't copy anything from it -- is "
-            "Firefox currently open and actively writing to it?"
-        )
-    return source, copied
+            "Found your Firefox profile but couldn't read its cookies")
+    try:
+        with open(os.path.join(dest_dir, SEED_STAMP), "w", encoding="utf-8") as f:
+            json.dump({"version": SEED_VERSION, "source_mtime": src_mtime,
+                       "seeded_at": time.time()}, f)
+    except Exception as e:
+        print(f"[Browser] seed: stamp not written ({type(e).__name__})")
+    print(f"[Browser] seed: refreshed ({reason}), {'?' if count is None else count} "
+          f"google/youtube cookies, {time.perf_counter() - t0:.2f}s")
+    return source, seeded
 
 
 # ============================================================
@@ -1044,8 +1194,62 @@ _EMPTY_DIAG_JS = r"""() => {
     .filter(e => { const r = e.getBoundingClientRect();
                    return r.width >= 40 && r.height >= 40 && r.bottom > 0 && r.right > 0
                           && r.top < vh && r.left < vw; }).length;
+  // Loading placeholders still shown (skeleton / shimmer / placeholder boxes,
+  // aria-busy): their on-screen share of the viewport (outermost ones only).
+  const skelRx = /skeleton|shimmer|placeholder|ghost|loading-state/i;
+  const counted = new Set();
+  let skelArea = 0, skelN = 0, seen = 0;
+  for (const e of document.querySelectorAll('[class],[id],[aria-busy="true"]')) {
+    if (++seen > 6000) break;
+    const cls = (typeof e.className === 'string' ? e.className : (e.getAttribute('class') || ''))
+                + ' ' + (e.id || '');
+    if (!(e.getAttribute('aria-busy') === 'true' || skelRx.test(cls))) continue;
+    let up = e.parentElement, inside = false;
+    while (up) { if (counted.has(up)) { inside = true; break; } up = up.parentElement; }
+    if (inside) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width < 20 || r.height < 8) continue;
+    const st = getComputedStyle(e);
+    if (st.display === 'none' || st.visibility === 'hidden' || +st.opacity === 0) continue;
+    const a = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0))
+            * Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    if (a <= 0) continue;
+    counted.add(e); skelN++; skelArea += a;
+  }
+  const skel = vw * vh ? Math.min(1, skelArea / (vw * vh)) : 0;
   return JSON.stringify({title: document.title, rs: document.readyState,
-                         text: body.slice(0, 2000), tl: body.length, frames, media});
+                         text: body.slice(0, 2000), tl: body.length, frames, media,
+                         skel: Math.round(skel * 100) / 100, skel_n: skelN});
+}"""
+
+# The largest on-screen <video> of the page (read-only): paused, position,
+# readyState, ended, muted. Numbers and booleans only.
+_MEDIA_JS = r"""() => {
+  const vids = [...document.querySelectorAll('video')];
+  let best = null, area = -1;
+  for (const v of vids) {
+    const r = v.getBoundingClientRect();
+    const a = Math.max(0, r.width) * Math.max(0, r.height);
+    if (a > area) { area = a; best = v; }
+  }
+  if (!best) return {videos: 0};
+  return {videos: vids.length, paused: !!best.paused, ended: !!best.ended,
+          t: Number(best.currentTime) || 0, rs: Number(best.readyState) || 0,
+          muted: !!best.muted, area: Math.round(area)};
+}"""
+
+# Signed in? An account avatar / account menu button vs a visible "Sign in"
+# link or button. "yes" | "no" | "unknown". Reads no names or ids.
+_SIGNED_IN_JS = r"""() => {
+  const vis = e => { const r = e.getBoundingClientRect(); const st = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'; };
+  const signIn = [...document.querySelectorAll('a,button,[role=button],tp-yt-paper-button')]
+    .some(e => vis(e) && (/^\s*(sign in|log in)\s*$/i.test(e.innerText || e.getAttribute('aria-label') || '')
+               || /accounts\.google\.com\/ServiceLogin/i.test(e.getAttribute('href') || '')));
+  const avatar = [...document.querySelectorAll(
+      '#avatar-btn,button[aria-label*="account" i],a[aria-label*="Google Account" i],img[alt*="avatar" i]')]
+    .some(vis);
+  return avatar ? 'yes' : signIn ? 'no' : 'unknown';
 }"""
 
 
@@ -1297,19 +1501,22 @@ class BrowserSession:
             return False
 
     def _choose_profile(self):
-        """Pick this start's profile folder; seed it only when the setting is on
-        and the folder does not exist yet (the old first-launch behavior). With
-        the setting off nothing of the user's Firefox profile is touched."""
+        """Pick this start's profile folder; with the setting on, seed it when
+        it is missing, seeded by an older version, or the user's cookies are
+        newer than the last seed (clone_daily_profile decides; otherwise it is
+        reused at once). An explicit profile folder is never seeded. With the
+        setting off nothing of the user's Firefox profile is touched."""
         seed = self.seeding_enabled()
         self.seeded = seed
         if not self._explicit_dir:
             self.profile_dir = seeded_profile_dir() if seed else clean_profile_dir()
         print("[Browser] profile: " + ("seeded from Firefox (opt-in)" if seed else "clean"))
-        if seed and not os.path.isdir(self.profile_dir):
+        if seed and not self._explicit_dir:
             try:
                 source, copied = clone_daily_profile(self.profile_dir)
-                print(f"[Browser] Auto-seeded profile ({len(copied)} item(s))"
-                      + (f" from {source}: {', '.join(copied)}" if verbose_logs() else ""))
+                if copied:
+                    print(f"[Browser] Auto-seeded profile ({len(copied)} item(s))"
+                          + (f" from {source}: {', '.join(copied)}" if verbose_logs() else ""))
             except Exception as e:
                 print("[Browser] Could not auto-seed from daily Firefox "
                       f"({e if verbose_logs() else type(e).__name__}) -- starting with a "
@@ -1798,19 +2005,20 @@ class BrowserSession:
     # block, block page, unsupported-browser page, consent wall or a blank
     # finished page. Never starts the browser; logs the kind only.
 
+    INCOMPLETE_WAIT_S = 4.0     # a page still showing placeholders: re-read this long
+    INCOMPLETE_POLL_MS = 500
+
     def page_problem_now(self, timeout=2.0):
         """(kind, reason) for the loaded page, or None (no problem, a blank
-        tab, the browser not running, or a failed read)."""
+        tab, the browser not running, or a failed read). A page still showing
+        mostly loading placeholders ("incomplete") is read again for up to
+        INCOMPLETE_WAIT_S before it is reported."""
         from .config import page_problem
 
         if not self.running:
             return None
 
-        def _do():
-            page = self._page
-            url = page.url or ""
-            if not url or url == "about:blank":
-                return None
+        def _read(page, url):
             diag = json.loads(page.evaluate(_EMPTY_DIAG_JS))
             try:
                 n = int((page.evaluate(_READY_JS) or {}).get("n") or 0)
@@ -1818,14 +2026,106 @@ class BrowserSession:
                 n = None
             return page_problem(url, diag.get("title") or "", diag.get("text") or "",
                                 interactive=n, ready_state=diag.get("rs") or "",
-                                media=diag.get("media"))
+                                media=diag.get("media"), skeleton=diag.get("skel"),
+                                skeleton_n=diag.get("skel_n"))
+
+        def _do():
+            page = self._page
+            url = page.url or ""
+            if not url or url == "about:blank":
+                return None
+            got = _read(page, url)
+            t0 = time.monotonic()
+            while got and got[0] == "incomplete" and \
+                    time.monotonic() - t0 < self.INCOMPLETE_WAIT_S:
+                page.wait_for_timeout(self.INCOMPLETE_POLL_MS)
+                got = _read(page, page.url or url)
+            if got and got[0] == "incomplete":
+                print(f"[Browser] page still showing placeholders after "
+                      f"{time.monotonic() - t0:.1f}s")
+            return got
 
         try:
-            got = self._call(_do, timeout=timeout + 0.5)
+            got = self._call(_do, timeout=timeout + self.INCOMPLETE_WAIT_S + 1.0)
         except Exception:
             return None
         if got:
             print(f"[Browser] page problem: {got[0]}")
+        return got
+
+    # ------------------------------------------------------------
+    # MEDIA STATE AND SIGNED-IN CHECK (READ-ONLY)
+    # ------------------------------------------------------------
+    MEDIA_SAMPLE_S = 0.8
+
+    def media_state(self, sample_s=None, timeout=3.0):
+        """The page's main <video>, measured twice ``sample_s`` apart:
+        {"videos", "paused", "ended", "rs" (readyState), "t0", "t1",
+        "advanced" (seconds), "playing"}; {"videos": 0} with no video; None
+        when the browser is not running (never starts it), only a blank tab is
+        open, or the read failed. playing = not paused, not ended, readyState
+        >= 3 and the position moved. Read-only: nothing is clicked or played."""
+        if not self.running:
+            return None
+        gap = self.MEDIA_SAMPLE_S if sample_s is None else float(sample_s)
+
+        def _do():
+            page = self._page
+            if not (page.url or "") or page.url == "about:blank":
+                return None
+            a = page.evaluate(_MEDIA_JS)
+            if not a or not a.get("videos"):
+                return {"videos": 0}
+            page.wait_for_timeout(int(gap * 1000))
+            b = page.evaluate(_MEDIA_JS) or a
+            adv = round(float(b.get("t") or 0) - float(a.get("t") or 0), 2)
+            return {"videos": int(b.get("videos") or 0), "paused": bool(b.get("paused")),
+                    "ended": bool(b.get("ended")), "rs": int(b.get("rs") or 0),
+                    "t0": float(a.get("t") or 0), "t1": float(b.get("t") or 0),
+                    "advanced": adv,
+                    "playing": (not b.get("paused") and not b.get("ended")
+                                and int(b.get("rs") or 0) >= 3 and adv > 0.1)}
+
+        try:
+            got = self._call(_do, timeout=timeout + gap)
+        except Exception:
+            return None
+        if isinstance(got, dict):
+            print("[Browser] media: " + ("no video" if not got.get("videos") else
+                  f"{'playing' if got.get('playing') else 'not playing'} "
+                  f"(paused={str(got.get('paused')).lower()}, readyState {got.get('rs')}, "
+                  f"advanced {got.get('advanced'):.2f}s)"))
+        return got
+
+    SIGNED_IN_HOSTS = ("youtube.com",)
+    SIGNED_IN_WAIT_S = 2.0
+
+    def signed_in_check(self, timeout=3.0):
+        """After a YouTube page loads: "yes" (account avatar), "no" (a Sign in
+        button) or "unknown"; None for other sites or no browser. The top bar
+        draws late, so "unknown" is re-read for up to SIGNED_IN_WAIT_S. Logs
+        "[Browser] signed-in check: yes|no|unknown" (no names, no cookies)."""
+        if not self.running:
+            return None
+
+        def _do():
+            page = self._page
+            host = (urlsplit(page.url or "").hostname or "").lower()
+            if not any(host == h or host.endswith("." + h) for h in self.SIGNED_IN_HOSTS):
+                return None
+            t0 = time.monotonic()
+            got = page.evaluate(_SIGNED_IN_JS)
+            while got == "unknown" and time.monotonic() - t0 < self.SIGNED_IN_WAIT_S:
+                page.wait_for_timeout(400)
+                got = page.evaluate(_SIGNED_IN_JS)
+            return got if got in ("yes", "no") else "unknown"
+
+        try:
+            got = self._call(_do, timeout=timeout + self.SIGNED_IN_WAIT_S)
+        except Exception:
+            return None
+        if got:
+            print(f"[Browser] signed-in check: {got}")
         return got
 
     def current_url(self):
@@ -2531,14 +2831,15 @@ class BrowserSession:
         return self._call(_do)
 
     def use_daily_profile_copy(self):
-        """Refresh the seeded profile from the user's real Firefox (a login
-        added since the first seed). Only when browser sign-ins are on with Firefox.
-        Closes the session first: the profile is read at launch."""
+        """Refresh the seeded profile from the user's real Firefox now (a login
+        added since the last seed; Settings "Refresh sign-ins"). Only when
+        browser sign-ins are on with Firefox. Closes the session first: the
+        profile is read at launch, and the cookie merge needs it closed."""
         if not self.seeding_enabled():
             raise RuntimeError(SEEDING_OFF_MESSAGE)
         self.close()
         dest = self._explicit_dir or seeded_profile_dir()
-        source, copied = clone_daily_profile(dest)
+        source, copied = clone_daily_profile(dest, force=True)
         return source, copied
 
     def close(self):
