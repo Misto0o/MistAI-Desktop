@@ -1992,9 +1992,16 @@ class AgentLoop:
                 history.append({"role": "user", "content": f"[OBSERVATION] {refuse}"})
                 continue
 
+            # uia_click by list number: the gate judges the control's real name
+            # ("[7] Send"), not the digits.
+            gate_param = param
+            if action == "uia_click":
+                row = guard._row_for(self.api, action, param)
+                if row and row.get("name"):
+                    gate_param = f'{param} "{row["name"]}"'
             needs_confirm = action not in ("done", "ask_user") and self.api.tools.requires_confirmation(
                 action,
-                param,
+                gate_param,
                 resolve_path=self.api._resolve_path_placeholders,
                 enter_safe=self._enter_safe(action, param),
                 dialog_key_safe=self._own_dialog_key(action, param, own_dialog),
@@ -2008,7 +2015,7 @@ class AgentLoop:
                     param, input_mode, on_step, steps_taken)
             gate_confirmed = False
             if needs_confirm:
-                confirm_q = self._confirmation_question(action, param)
+                confirm_q = self._confirmation_question(action, gate_param)
                 # The destructive guard's own wording ("Delete 'x' and its
                 # contents?") when it would hold this step too: one question.
                 held = guard.preview(self.api, action, param)
@@ -3058,7 +3065,7 @@ CURRENT DATE/TIME: {now_str}
 TOOL PRIORITY -- try tools in this order (cheapest and most reliable first):
 1. run_command (PowerShell) -- your DEFAULT for ANY operation or fact on this computer (dates, disk space, processes, files); if a one-liner can do it, do NOT click UI. Live or changing information from the internet comes from browser_search / browser_navigate + browser_get_text, not from web APIs called with run_command.
 2. Check "Open apps" before open_app: if the app is listed, use switch_app (its real process identity), never a guessed window title.
-3. INSIDE A BROWSER PAGE use the browser_* actions: they use the page's real structure (DOM) and either find the element or say they couldn't. NEVER use click_on_text, uia_click or read_screen_text inside a browser page.
+3. INSIDE A BROWSER PAGE use the browser_* actions: they use the page's real structure (DOM) and either find the element or say they couldn't. NEVER use click_on_text, uia_click or read_screen_text inside a browser page (except the user's own Firefox, see BROWSER).
 4. In a focused NATIVE Windows app: enter text and keys with type_text / press_key / hotkey before any clicking. open_app, switch_app and ui_elements give a numbered control list: act by number (uia_click 8), prefer a shortcut key it shows, and read the result text (it says what changed) instead of re-reading the screen; click_on_text or vision only when the list is empty, says LOW INFORMATION or the control is unnamed. Unlabeled input boxes (control type "Edit"): focus them with uia_find_input, not a guessed name. Electron chat apps (Discord, Slack...) have misleading accessibility trees: there prefer click_on_text for the person's name AND the message box.
 5. click_on_text / click_nth (OCR+Vision) -- the last resort (see 4), or a canvas-only page with no DOM.
 6. click_coords -- LAST RESORT ONLY, with coordinates verified via read_screen_text.
@@ -3074,7 +3081,7 @@ OPERATING RULES:
 - Before uia_click or click_on_text, the app that owns the target must be in front; if a dialog belongs to another app, switch_app or window_activate to it first. NEVER interact with MistAI's own window: screen text echoing your task is your own interface.
 - minimize_all hides your target app too: only when the user asks to clear the desktop, never to focus an app. If switch_app fails, the app isn't running: use open_app, never force window activation via PowerShell.
 - BROWSER: for any web search or lookup use browser_search, then browser_get_text or browser_click/browser_navigate on a result; never open the user's browser app or type into an address bar to search (open_url or their browser app only when the user explicitly asks for their own browser). To open, play or go to a page or a known website use browser_navigate with its URL (e.g. "youtube.com"), not a search; get to content by URL, never by clicking through pages. browser_* results end with a numbered element list: click by number, never guessed text; "the first video/result/link" is the first matching Main content item not marked (ad); if a click reports no change, call browser_elements instead of clicking again.
-- The browser_* actions control ONLY MistAI's own Playwright browser (a SEPARATE window from the user's everyday browser; it has their sign-ins only through the opt-in Firefox copy in Settings); reading or clicking web content always goes through them. Never try a Google/Gmail sign-in there (Google refuses sign-in in automated browsers); for that, use the user's own browser (open_url) or ask_user. open_url opens a page in the user's own browser for them to view (at their explicit request, click_on_text/read_screen_text work in it); to read or click such a page, browser_navigate its URL.
+- The browser_* actions control ONLY MistAI's own Playwright browser (a SEPARATE window from the user's everyday browser; it has their sign-ins only through the opt-in Firefox copy in Settings); reading or clicking web content always goes through them. Never try a Google/Gmail sign-in there (Google refuses sign-in in automated browsers); for that, use the user's own browser (open_url) or ask_user. open_url opens a page in the user's own browser for them to view; to read or click such a page, browser_navigate its URL. Only when the user asks you to act in their own browser, or a needed sign-in is missing in MistAI's: switch_app firefox, ui_elements, uia_click by number, and say in done which browser you used.
 - PATHS AND FILES: For standard folders use the {{desktop}}, {{documents}}, {{downloads}}, {{home}} placeholders or the Known folders paths (OneDrive can redirect them). Never invent environment variables ($env:USERPROFILE and $env:TEMP are real). Move or copy files and folders with move_files / copy_files, not run_command. To save a document from an app, use save_file_as with the full path instead of typing into its dialog. To change text in an open editor, hotkey ctrl+a, then type_text replaces the selection; never press delete first. Before writing into a folder, make sure it exists (create it first); never add overwrite flags such as -Force unless the user asked to overwrite. After any other command that changes files or folders, list the source and destination with a separate read-only command and report only what that listing shows; if it contradicts what you meant to do, say so and fix it.
 - "done" is the ONLY way to end a task (there is no "none" action). Its speech is the only thing the user hears or sees: when the task asked for information it must contain the answer; leave it empty only for a pure action.
 

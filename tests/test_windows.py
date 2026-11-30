@@ -48,6 +48,7 @@
 #   41. CLIPBOARD WRITE BLOCK HELPERS
 #   42. CLIPBOARD WRITE BLOCK TESTS
 #   43. NATIVE CONTROL LIST
+#   44. USER'S OWN FIREFOX
 # ============================================================
 
 """Windows and input targets, restore after a task, clipboard reliability."""
@@ -2701,3 +2702,259 @@ def test_a_failed_click_by_number_never_falls_back_to_ocr_on_the_digits(monkeypa
     assert ex._map_param("uia_click", "click_on_text", "2") is None
     assert ex._map_param("uia_click", "click_on_text", "[2]") is None
     assert ex._map_param("uia_click", "click_on_text", "Take photo") == "Take photo"
+
+
+# ============================================================
+# USER'S OWN FIREFOX
+# ============================================================
+
+# The numbered list on the user's real Firefox (core/click_handler.py THE
+# USER'S OWN FIREFOX): only the active tab's document, page controls before
+# Firefox's own (capped, tabs one line), on screen by the viewport rather
+# than Firefox's covered-window flag; list numbers are never rerouted to
+# OCR; the confirmation gate judges a number by its control's name; no
+# typing into a web password field; a covered window raised by an Invoke
+# gets the front given back. Fakes only; the real check (a local test page
+# in the user's Firefox) is described in D:\firefox-uia-build-report.md.
+
+DOC_T, TOOLBAR_T, MENU_T, PANE_T = 50030, 50021, 50009, 50033
+FF_TYPES = {50000: "Button", 50005: "Hyperlink", 50004: "Edit", 50019: "TabItem",
+            50020: "Text", 50003: "ComboBox", DOC_T: "Document", TOOLBAR_T: "ToolBar",
+            MENU_T: "Menu", PANE_T: "Pane"}
+
+
+def _ff_row(name, ctype="Button", zone="page", **kw):
+    return _ctl(name, ctype, zone=zone, **kw)
+
+
+def test_firefox_page_controls_come_before_firefox_own_and_tabs_are_one_line():
+    chrome = ([_ff_row(f"Tab {i}", "TabItem", "chrome") for i in range(9)]
+              + [_ff_row(f"Tool {i}", "Button", "chrome") for i in range(10)]
+              + [_ff_row("Search or enter address", "ComboBox", "chrome")])
+    page = ([_ff_row(f"Link {i}", "Hyperlink") for i in range(70)]
+            + [_ff_row("Below", "Hyperlink", offscreen=True)])
+    listed, counts = ch.order_controls(chrome + page)                # chrome first in the tree
+    assert len(listed) == 60 and listed[0]["name"] == "Link 0"
+    assert [r["name"] for r in listed[54:]] == ["Search or enter address"] + [
+        f"Tool {i}" for i in range(5)]                                # capped, address bar first
+    assert counts["tabs"] == 9 and counts["offscreen"] == 1 and counts["browser"] == "firefox"
+    assert counts["more"] == 16 + 5                                   # page past the cap + tools
+    text = ch.format_control_list(ch.ControlNumbers().stamp(1, listed), counts,
+                                  "News — Mozilla Firefox")
+    lines = text.splitlines()
+    assert lines[0].startswith("PAGE CONTROLS in the user's OWN Firefox") and "not MistAI's" in lines[0]
+    assert lines[1] == "The page:" and lines[2] == '[1] link "Link 0"'
+    assert ch.FIREFOX_CHROME_HEADER in lines and "Tab 0" not in text
+    assert lines[-1].startswith("9 tabs in the tab strip (not listed); 21 more not listed; "
+                                "1 page controls off-screen")
+
+
+def test_a_firefox_page_that_could_not_be_read_says_so():
+    listed, counts = ch.order_controls([_ff_row("Back", "Button", "chrome")])
+    counts["no_page"] = True
+    text = ch.format_control_list(ch.ControlNumbers().stamp(1, listed), counts, "Firefox")
+    assert ch.FIREFOX_NO_PAGE in text and "LOW INFORMATION" not in text
+    counts["no_page"] = False
+    assert "browser_navigate its URL in MistAI's browser" in ch.format_control_list([], counts, "x")
+
+
+def _ff_el(ctype, cls="", off=True, parent=None, name="", rect=(0, 0, 0, 0)):
+    return SimpleNamespace(CurrentControlType=ctype, CurrentClassName=cls, CurrentIsOffscreen=off,
+                           parent=parent, CurrentName=name,
+                           CurrentBoundingRectangle=SimpleNamespace(
+                               left=rect[0], top=rect[1], right=rect[2], bottom=rect[3]))
+
+
+def _ff_uia(docs, children=(), reads=None):
+    dll = SimpleNamespace(
+        UIA_NamePropertyId=1, UIA_ControlTypePropertyId=2, UIA_IsEnabledPropertyId=3,
+        UIA_IsOffscreenPropertyId=4, UIA_AcceleratorKeyPropertyId=5, UIA_AccessKeyPropertyId=6,
+        UIA_BoundingRectanglePropertyId=7, UIA_IsPasswordPropertyId=8, UIA_RuntimeIdPropertyId=9,
+        UIA_ClassNamePropertyId=10, TreeScope_Descendants=4, UIA_DocumentControlTypeId=DOC_T)
+    children = list(children)
+
+    class _Walker:
+        def GetParentElement(self, el):
+            return el.parent
+
+        def GetFirstChildElement(self, el):
+            return children[0] if children else None
+
+        def GetNextSiblingElement(self, el):
+            i = children.index(el) + 1
+            return children[i] if i < len(children) else None
+
+    root = SimpleNamespace(FindAll=lambda scope, cond: _FakeFound(docs))
+    for el in list(docs) + children:
+        el.FindAllBuildCache = (lambda e: lambda scope, cond, req: _FakeFound(
+            (reads or {}).get(id(e), [])))(el)
+    u = SimpleNamespace(CreateCacheRequest=lambda: SimpleNamespace(AddProperty=lambda p: None),
+                        CreateTrueCondition=lambda: None, CreatePropertyCondition=lambda *a: None,
+                        ElementFromHandle=lambda h: root, ControlViewWalker=_Walker())
+    return SimpleNamespace(iuia=u, UIA_dll=dll, known_control_type_ids=FF_TYPES), root
+
+
+def test_the_active_tab_is_the_document_in_the_selected_tab_container():
+    deck = _ff_el(PANE_T, "browserSidebarContainer")
+    selected = _ff_el(PANE_T, "browserSidebarContainer deck-selected")
+    other = _ff_el(DOC_T, parent=_ff_el(PANE_T, parent=deck))
+    active = _ff_el(DOC_T, parent=_ff_el(PANE_T, parent=selected))
+    frame = _ff_el(DOC_T, off=False, parent=_ff_el(PANE_T, parent=active))       # an iframe
+    fake, root = _ff_uia([other, frame, active])
+    assert ch.firefox_active_document(fake.iuia, fake.UIA_dll, root) == (active, "selected-tab")
+    # No selected container: the one top-level document not flagged off-screen.
+    shown = _ff_el(DOC_T, off=False, parent=_ff_el(PANE_T, parent=deck))
+    fake, root = _ff_uia([other, shown, frame])
+    assert ch.firefox_active_document(fake.iuia, fake.UIA_dll, root) == (shown, "on-screen")
+    fake, root = _ff_uia([other, _ff_el(DOC_T, parent=_ff_el(PANE_T, parent=deck))])
+    assert ch.firefox_active_document(fake.iuia, fake.UIA_dll, root) == (None, "")
+
+
+def test_a_covered_firefox_page_is_on_screen_by_its_viewport(monkeypatch):
+    selected = _ff_el(PANE_T, "browserSidebarContainer deck-selected")
+    doc = _ff_el(DOC_T, parent=_ff_el(PANE_T, parent=selected), name="News",
+                 rect=(50, 140, 1920, 1020))
+    toolbar = _ff_el(TOOLBAR_T, off=True)
+    menu = _ff_el(MENU_T, off=True)                                  # closed menu: skipped
+    # Firefox covered: every element says IsOffscreen; rectangles are real.
+    page_els = [_uia_el("Visible link", 50005, rid=(1,), offscreen=True),
+                _uia_el("Status: waiting", 50020, rid=(2,), offscreen=True),
+                _uia_el("", PANE_T, rid=(3,)),                        # a pane: not kept
+                _uia_el("Far below", 50005, rid=(4,), offscreen=True)]
+    page_els[0].values[7] = (100, 300, 80, 20)
+    page_els[1].values[7] = (100, 200, 200, 20)
+    page_els[3].values[7] = (100, 3000, 80, 20)
+    tool_els = [_uia_el("Back", 50000, rid=(5,), offscreen=True)]
+    tool_els[0].values[7] = (10, 60, 30, 30)
+    fake, root = _ff_uia([doc], [toolbar, menu],
+                         reads={id(doc): page_els, id(toolbar): tool_els, id(menu): []})
+    monkeypatch.setattr(ch, "_uia", lambda: fake)
+    monkeypatch.setattr(ch, "_popup_windows", lambda h: [])
+    monkeypatch.setattr(ch, "is_user_firefox", lambda h: True)
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        IsIconic=lambda h: False, GetWindowRect=lambda h: (-9, -9, 1929, 1029)))
+    got = ch.read_controls(5, budget=1.0)
+    assert got["browser"] == "firefox" and got["page"] == "selected-tab" and got["error"] == ""
+    by = {r["name"]: r for r in got["rows"]}
+    assert not by["Visible link"]["offscreen"] and by["Far below"]["offscreen"]
+    assert not by["Back"]["offscreen"] and by["Back"]["zone"] == "chrome"
+    assert by["News"]["type"] == "Document" and "" not in by          # the pane was not kept
+    listed, counts = ch.order_controls(got["rows"])
+    assert [r["name"] for r in listed] == ["Visible link", "Back"] and counts["offscreen"] == 1
+    sig = ch.control_signature(got["rows"])
+    assert ("Text", "Status: waiting", None, False, False, True, "") in sig   # page text counts
+    assert ("Document", "News", None, None, None, None, None) in sig
+
+
+def test_only_a_real_firefox_window_counts_as_the_users_firefox(monkeypatch):
+    exe = {"path": r"C:\Program Files\Mozilla Firefox\firefox.exe"}
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        GetClassName=lambda h: "MozillaWindowClass" if h == 1 else "Chrome_WidgetWin_1"))
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(
+        GetWindowThreadProcessId=lambda h: (1, 42)))
+    import psutil
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(exe=lambda: exe["path"]))
+    assert ch.is_user_firefox(1) and not ch.is_user_firefox(2)
+    exe["path"] = r"C:\Users\x\AppData\Local\ms-playwright\firefox-1490\firefox\firefox.exe"
+    assert not ch.is_user_firefox(1)                                  # MistAI's own browser
+
+
+def _ff_list_api(monkeypatch, rows):
+    api = _list_api(monkeypatch, rows)
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        GetWindowText=lambda h: "News — Mozilla Firefox"))
+    monkeypatch.setattr(ch, "is_user_firefox", lambda h: True)
+    monkeypatch.setattr(ch, "read_controls", lambda h, budget=1.0: {
+        "rows": list(rows), "elements": len(rows), "ms": 5.0,
+        "timed_out": False, "error": "", "browser": "firefox", "page": "selected-tab"})
+    return api
+
+
+def test_ui_elements_lists_the_users_firefox_but_no_other_browser(monkeypatch, capsys):
+    api = _ff_list_api(monkeypatch, [_ff_row("Read more", "Hyperlink")])
+    assert Api._act_ui_elements(api) is True
+    assert api.last_result_text.startswith("PAGE CONTROLS in the user's OWN Firefox")
+    assert '[1] link "Read more"' in api.last_result_text
+    out = capsys.readouterr().out
+    assert "user's Firefox: page selected-tab, 1 page controls listed" in out
+    assert "Read more" not in out and "News" not in out                # counts only
+    monkeypatch.setattr(ch, "is_user_firefox", lambda h: False)      # Chrome, or MistAI's Firefox
+    assert Api._act_ui_elements(api) is False and "only Firefox" in api.last_result_text
+
+
+def test_a_firefox_list_number_is_not_rerouted_to_ocr_but_a_name_is(monkeypatch):
+    api = _ff_list_api(monkeypatch, [_ff_row("Read more", "Hyperlink")])
+    Api._act_ui_elements(api)
+    api.live = SimpleNamespace(snapshot={"foreground_window": "News — Mozilla Firefox"})
+    ex = verify.Executor(api)
+    assert ex._in_browser() and ex._is_list_number("1") and ex._is_list_number("[1]")
+    assert not ex._is_list_number("Read more") and not ex._is_list_number("[99]")
+
+
+def test_the_confirmation_gate_judges_a_list_number_by_its_controls_name(monkeypatch):
+    from core import guard
+    from core.tools import ToolRegistry
+
+    api = _ff_list_api(monkeypatch, [_ff_row("Send", "Button"), _ff_row("Read more", "Hyperlink")])
+    Api._act_ui_elements(api)
+    reg = ToolRegistry.__new__(ToolRegistry)
+    num = next(n for n, (h, r) in api._control_numbers()._live.items() if r["name"] == "Send")
+    assert guard._row_for(api, "uia_click", str(num))["name"] == "Send"
+    assert not reg.is_destructive("uia_click", str(num))             # the digits alone: not
+    assert reg.is_destructive("uia_click", f'{num} "Send"')          # what the agent now passes
+    import core.agent as agent_mod
+    src = inspect.getsource(agent_mod.AgentLoop)
+    assert "gate_param = f'{param} \"{row[\"name\"]}\"'" in src
+    assert "requires_confirmation(\n                action,\n                gate_param," in src
+    assert "self._confirmation_question(action, gate_param)" in src
+
+
+def test_no_typing_into_a_password_field_in_the_users_browser():
+    from core import guard
+
+    ctx = guard.UIContext(known=True, title="Sign in — Mozilla Firefox", cls="MozillaWindowClass",
+                          focus_type="Edit", focus_name="Password", focus_password=True)
+    d = guard.classify_ui("type_text", "x", ctx)
+    assert d.verdict == "refuse" and d.refusal.startswith("NOT SENT") and "password" in d.refusal
+    ok = guard.classify_ui("type_text", "hello", guard.UIContext(
+        known=True, cls="MozillaWindowClass", focus_type="Edit", focus_name="Search"))
+    assert ok.verdict == "allow"
+
+
+def test_the_clicked_window_coming_forward_is_not_the_clicks_effect():
+    before = {"hwnd": 7, "fg": 3, "title": "News — Mozilla Firefox", "windows": frozenset({7}),
+              "focus": None, "sig": frozenset({1})}
+    sentence, changed = ch.describe_click_effect(before, dict(before, fg=7))
+    assert changed is False and sentence.startswith("no visible change")
+    sentence, changed = ch.describe_click_effect(before, dict(before, fg=9))
+    assert changed is True and sentence == "a different window came to the front"
+
+
+def test_a_covered_firefox_raised_by_an_invoke_gets_the_front_given_back(monkeypatch, capsys):
+    api = _ff_list_api(monkeypatch, [_ff_row("Read more", "Hyperlink")])
+    Api._act_ui_elements(api)
+    num = max(api._control_numbers()._live)
+    api._control_numbers()._live[num][1]["el"] = SimpleNamespace(CurrentName="Read more")
+    monkeypatch.setattr("pywinauto.controls.uiawrapper.UIAWrapper", lambda info: "wrapper")
+    monkeypatch.setattr("pywinauto.uia_element_info.UIAElementInfo", lambda e: e)
+    state = {"fg": 3}                                                  # another app in front
+    api.uia_nav = SimpleNamespace(activate_element=lambda w: state.update(fg=77) or "invoke")
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        GetForegroundWindow=lambda: state["fg"],
+        SetForegroundWindow=lambda h: state.update(fg=h)))
+    probe = {"hwnd": 77, "fg": 3, "title": "t", "windows": frozenset(), "focus": None,
+             "sig": frozenset({1})}
+    api._click_probe = lambda hwnd=None: dict(probe, sig=frozenset({2}))
+    monkeypatch.setattr(api_mod.time, "sleep", lambda s: None)
+    assert Api._uia_click_number(api, num) is True
+    assert state["fg"] == 3 and "focus given back: ok" in capsys.readouterr().out
+    assert "in the user's own Firefox via UIA Invoke" in api.last_result_text
+
+
+def test_the_agent_prompt_keeps_mistais_browser_the_default():
+    import core.agent as agent_mod
+    src = inspect.getsource(agent_mod)
+    assert "(except the user's own Firefox, see BROWSER)" in src
+    assert ("Only when the user asks you to act in their own browser, or a needed sign-in is "
+            "missing in MistAI's: switch_app firefox, ui_elements, uia_click by number") in src
+    assert "say in done which browser you used" in src

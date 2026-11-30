@@ -743,7 +743,9 @@ _PLAYBOOK = {
                   'exact name, try control type "Edit".', "8"),
     "ui_elements": ("Numbered list of the native window's controls and shortcut keys", "",
                     "Popups/menus/dialogs first, then on-screen named controls; off-screen and "
-                    "unnamed ones are counted. Says so when the app draws its own UI."),
+                    "unnamed ones are counted. Says so when the app draws its own UI. In the "
+                    "user's own Firefox it lists the active tab's page first (not MistAI's "
+                    "browser: that is browser_elements)."),
     "uia_find_input": ("Click into a native app's text input, chat field or search bar "
                        "to focus it", ""),
     "click_on_text": ("Find and click text via OCR/Vision", "text"),

@@ -450,7 +450,7 @@ class Executor:
         # Not a fallback AFTER failure -- a redirect BEFORE it, because in a
         # browser the UIA attempt is near-guaranteed to miss or mis-hit.
         rerouted_from = ""
-        if action in UIA_ACTIONS and self._in_browser():
+        if action in UIA_ACTIONS and self._in_browser() and not self._is_list_number(param):
             if action == "uia_click" and param:
                 rerouted_from, action = action, "click_on_text"
                 print(f"[Executor] Browser detected -- routing "
@@ -583,6 +583,17 @@ class Executor:
         return res
 
     # -- Internals -----------------------------------------------------------
+
+    def _is_list_number(self, param):
+        """A uia_click number from the latest control list (the user's own
+        Firefox page is listed): acted on through UIA, never rerouted to OCR."""
+        ref = getattr(self.api, "_control_ref", None)
+        nums = getattr(self.api, "_control_numbers", None)
+        try:
+            num = ref(param) if callable(ref) else None
+            return num is not None and callable(nums) and nums().get(num) is not None
+        except Exception:
+            return False
 
     def _in_browser(self):
         """Is the foreground window a web browser? Drives OCR-first routing."""

@@ -2473,12 +2473,12 @@ STATES = {
 # selection, no delete), paid for by dropping the move/copy parenthetical that only
 # repeated the move_files / copy_files menu lines.
 PROMPT_HASHES = {
-    "plain": "6811413b2c04f5664d71a21f5d3640efbcf2141ecc51208e805c2bbcc0e723f6",
-    "project": "d38af6af5a518336c27c50acbaa46c5f86673f26baca9d320b7c0008efb9eb63",
-    "long-screen": "6fab6b6d2f05de84de581693452171660f9b82969837b3666736f5ab96027d86",
-    "hints-and-conversation": "eedaf02da728d5e1a7a2613684ae46efccf554b3f7d578b5084c6ccfcfc439d6",
+    "plain": "3e447a6a910f9e545bfc2ca632ba0d49e86da97aa578d00ba9f969c6ae956ab3",
+    "project": "16290b6341f6cb8c109d91163306d4f6dbaad7f6a10d869dc70c2a07b1807ced",
+    "long-screen": "5110ef8029890166325b7a6a05fd3d5258ddd8263e056f5146797bc1d0361619",
+    "hints-and-conversation": "4e375788c4bf0606afbeef738871ab98e5e7df714d61d03a5a395471734df3e2",
 }
-PLAIN_LENGTH = 16071            # 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16240            # 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================

@@ -4116,8 +4116,12 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         if len(hwnds) > 1:
             parts.append(f"1 of {len(hwnds)} matching windows")
         own = [self._is_own_browser_window(h) for h in hwnds]
+        from .click_handler import is_user_firefox
+
         if own[0]:
             parts.append("this window is MistAI's own browser, driven by browser_* actions")
+        elif is_user_firefox(hwnds[0]):
+            parts.append("this window is the user's own Firefox, not MistAI's browser")
         elif any(own[1:]):
             parts.append("another matching window is MistAI's own browser")
         return f" [{'; '.join(parts)}]" if parts else ""
@@ -4456,8 +4460,11 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
 
     def _native_list_window(self, need_target=True):
         """(hwnd, title) of the native window in front that may be listed,
-        else None: not a browser, not MistAI's (or its Playwright) window,
-        and with need_target the app this phase opened or switched to."""
+        else None: not MistAI's (or its Playwright) window, not a browser
+        except the user's own Firefox (its active page is listed:
+        click_handler THE USER'S OWN FIREFOX), and with need_target the app
+        this phase opened or switched to."""
+        from .click_handler import is_user_firefox
         from .executor import BROWSER_HINTS
 
         try:
@@ -4475,7 +4482,9 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             if is_self_process(psutil.Process(pid).name(), pid):
                 return None
-            if hwnd == clip.playwright_window() or any(h in title.lower() for h in BROWSER_HINTS):
+            if hwnd == clip.playwright_window():
+                return None
+            if any(h in title.lower() for h in BROWSER_HINTS) and not is_user_firefox(hwnd):
                 return None
             return hwnd, title
         except Exception:
@@ -4489,11 +4498,18 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
 
         got = (reader or read_controls)(hwnd)
         listed, counts = order_controls(got["rows"], title=title)
+        if got.get("browser"):
+            counts.setdefault("browser", got["browser"])
+            counts.setdefault("tabs", 0)
+            counts["no_page"] = not got.get("page")
         numbered = self._control_numbers().stamp(hwnd, listed)
         sig = control_signature(got["rows"])
         self.__dict__.setdefault("_control_sigs", {})[hwnd] = sig
         print(f"[UIA] list: {len(numbered)} listed, {counts['unnamed']} unnamed, "
               f"{counts['offscreen']} off-screen, {got['ms']:.0f} ms"
+              + (f", user's Firefox: page {got.get('page') or 'not found'}, "
+                 f"{counts.get('page_listed', 0)} page controls listed"
+                 if got.get("browser") else "")
               + (", cut by the time budget" if got.get("timed_out") else "")
               + (f", read failed ({got['error']})" if got.get("error") else ""))
         return format_control_list(numbered, counts, title, got.get("timed_out")), got, sig
@@ -4504,8 +4520,8 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         if not target:
             self.last_result_text = (
                 "ui_elements: the window in front is not a native app window (a page in "
-                "MistAI's browser is listed by browser_elements; MistAI's own window is "
-                "never listed).")
+                "MistAI's browser is listed by browser_elements; of the user's own browsers "
+                "only Firefox is listed; MistAI's own window is never listed).")
             return False
         text, got, _sig = self._read_control_list(*target)
         if not got["rows"] and got.get("error"):
@@ -4591,7 +4607,7 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 focus = (tuple(f.GetRuntimeId()), f.CurrentName)
             except Exception:
                 pass
-            return {"hwnd": hwnd, "fg": fg, "title": win32gui.GetWindowText(fg),
+            return {"hwnd": hwnd, "fg": fg, "title": win32gui.GetWindowText(hwnd),
                     "windows": frozenset(wins), "focus": focus,
                     "sig": control_signature(read_controls(hwnd)["rows"])}
         except Exception:
@@ -4668,6 +4684,8 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             return False
         hwnd, row = got
         label = f'[{num}] {CONTROL_TYPES.get(row["type"], row["type"])} "{row["name"][:60]}"'
+        if row.get("zone"):
+            label += " in the user's own Firefox"
         try:
             el = row["el"]
             _ = el.CurrentName                         # raises when the control is gone
@@ -4685,8 +4703,11 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             self.last_result_text = f"{label} is disabled; nothing was clicked."
             return False
         before = self._click_probe(hwnd)
+        prev_fg = self._foreground_now() if row.get("zone") else None
         activate = getattr(self.uia_nav, "activate_element", None)
         how = activate(wrapper) if callable(activate) else ""
+        if prev_fg and prev_fg != hwnd:
+            self._give_focus_back(hwnd, prev_fg)
         if not how:
             self.last_uia_effect = None
             self.last_result_text = f"Found {label} but the UIA action failed."
@@ -4711,6 +4732,42 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             f"; but {sentence}, so it may not have taken effect -- check before relying on it."
             if changed is False else ".")
         return True
+
+    @staticmethod
+    def _foreground_now():
+        try:
+            import win32gui
+
+            return win32gui.GetForegroundWindow()
+        except Exception:
+            return None
+
+    def _give_focus_back(self, hwnd, prev_fg, wait_s=0.5):
+        """A UIA Invoke on a covered Firefox page brings Firefox to the front
+        (measured: Gecko activates its window). That is a side effect, not
+        the click: give the front back to the window that had it. Typing
+        later goes through the input-target switch as usual. Logs a label."""
+        try:
+            import win32gui
+
+            end = time.monotonic() + wait_s
+            while time.monotonic() < end and win32gui.GetForegroundWindow() != hwnd:
+                time.sleep(0.05)
+            if win32gui.GetForegroundWindow() != hwnd:
+                return
+            try:
+                win32gui.SetForegroundWindow(prev_fg)
+            except Exception:
+                pass
+            end = time.monotonic() + 0.3                 # the switch lands asynchronously
+            while time.monotonic() < end and win32gui.GetForegroundWindow() != prev_fg:
+                time.sleep(0.03)
+            back = win32gui.GetForegroundWindow() == prev_fg
+            if not back and callable(getattr(self, "_focus_hwnd", None)):
+                back = bool(self._focus_hwnd(prev_fg)[0])    # the foreground-lock workarounds
+            print(f"[UIA] Firefox came forward on invoke; focus given back: {'ok' if back else 'failed'}")
+        except Exception:
+            pass
 
     def _act_uia_find_input(self, param=""):
         fw = self.live.snapshot.get("foreground_window", "")

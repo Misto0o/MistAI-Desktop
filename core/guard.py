@@ -88,6 +88,8 @@ BUTTON_TYPES = frozenset({"Button", "SplitButton", "MenuItem", "Hyperlink"})
 UI_INPUT_ACTIONS = ("type_text", "type_search", "press_key", "hotkey",
                     "uia_click", "click_on_text", "click_nth", "click_coords")
 KEY_ACTIONS = ("type_text", "type_search", "press_key", "hotkey")
+# The user's own Firefox window (MistAI types no password into a web page).
+BROWSER_WINDOW_CLASSES = ("MozillaWindowClass",)
 FILE_WRITE_ACTIONS = ("write_file", "patch_json", "patch_file", "save_file_as")
 # Keys that only move focus or back out: never held on a dialog.
 NAV_KEYS = frozenset({"escape", "esc", "tab", "up", "down", "left", "right", "home", "end",
@@ -481,6 +483,12 @@ def classify_ui(action, param, ctx, row=None):
                 f"NOT SENT: keyboard focus is on a {ctx.focus_type} ('{ctx.focus_name[:60]}'), not "
                 "a text field; typing there would select all items and press Delete. Nothing "
                 "was typed. Click the text field first (ui_elements, then uia_click its number)."))
+        if ctx.focus_password and ctx.cls in BROWSER_WINDOW_CLASSES:
+            return Decision("refuse", "typing into a web password field", window=ctx.title,
+                            password=True, refusal=(
+                "NOT SENT: keyboard focus is on a password field in the user's own browser; "
+                "MistAI never types passwords there. Nothing was typed. Ask the user to sign "
+                "in themselves (ask_user), then continue."))
         if ctx.focus_type in BUTTON_TYPES and is_destructive_name(ctx.focus_name):
             return Decision("refuse", "typing onto a destructive button", window=ctx.title,
                             control=ctx.focus_name, refusal=(
