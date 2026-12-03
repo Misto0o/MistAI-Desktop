@@ -805,6 +805,251 @@ def test_the_grounding_rule_forbids_made_up_urls():
     import inspect
     src = inspect.getsource(AgentLoop._build_system)
     assert "never make up a URL" in src and "browser_search for it or say you don't know" in src
+    assert "a search result never shows that something is the user's own" in src
+
+
+# -- OWNERSHIP CHECK: "my ..." web targets are resolved, never taken from a search -----
+
+OWN_TASK = "Open my MistAI repo on GitHub"
+OWN_REMOTE = ("MistAI", "github.com/owner0/mistai")
+
+
+def _own_browser():
+    """MistAI's browser stand-in: results set last_url like the real session."""
+    return SimpleNamespace(running=True, last_url="", media_state=lambda: {})
+
+
+def _own_page(browser, url, listing="", action="browser_navigate"):
+    def result(_param):
+        browser.last_url = url
+        return _result(action, f"Now on {url}.\n{listing}")
+    return result
+
+
+def _own_run(monkeypatch, replies, results, browser, facts=(), remotes=(), task=OWN_TASK):
+    monkeypatch.setattr(AgentLoop, "_ownership_sources",
+                        lambda self, t: (list(facts), list(remotes)))
+    return _input_repeat_and_done_check_run(monkeypatch, replies, results=results, task=task,
+                                            extra={"browser": browser})
+
+
+def test_ownership_helpers():
+    from core import agent as a
+    assert a.is_owned_goal("Mist, open my MistAI repo on GitHub")
+    assert a.is_owned_goal("play our playlist") and not a.is_owned_goal("open the MistAI repo")
+    for remote in ("git@github.com:Owner0/MistAI.git", "https://github.com/Owner0/MistAI.git",
+                   "ssh://git@github.com/Owner0/MistAI.git", "https://tok@github.com/Owner0/MistAI/"):
+        assert a.remote_to_url(remote) == "github.com/owner0/mistai", remote
+    assert a.remote_to_url(r"D:\repos\mirror") == "" and a.remote_to_url("../other") == ""
+    assert a.urls_in_text("origin\tgit@github.com:Owner0/MistAI.git (fetch)") == [
+        "github.com/owner0/mistai"]
+    assert a.url_within("github.com/owner0/mistai/tree/main", "github.com/owner0/mistai")
+    assert a.url_within("github.com/owner0/mistai", "github.com/owner0?tab=repositories")
+    assert not a.url_within("github.com/someone/mistai", "github.com/owner0/mistai")
+    assert not a.url_within("gitlab.com/owner0/mistai", "github.com/owner0")
+    # A fact names the site and the account part of the address on one line.
+    assert a.url_named_in_line("github.com/owner0/x", "My GitHub username is Owner0")
+    assert not a.url_named_in_line("github.com/someone/x", "My GitHub username is Owner0")
+    assert not a.url_named_in_line("gitlab.com/owner0/x", "My GitHub username is Owner0")
+    assert a.list_signed_in('[5] link "Your repositories"\n[6] button "Sign out"') is True
+    assert a.list_signed_in('[1] link "Sign in"\n[2] link "Sign up"') is False
+    assert a.list_signed_in('[1] link "Docs"') is None and a.list_signed_in("no list") is None
+
+
+def test_local_repo_remotes_reads_git_config_only(tmp_path):
+    from core.agent import local_repo_remotes
+
+    def repo(path, url, name="origin"):
+        (path / ".git").mkdir(parents=True)
+        (path / ".git" / "config").write_text(
+            f'[core]\n\tbare = false\n[remote "upstream"]\n\turl = https://example.com/up/x\n'
+            f'[remote "{name}"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/o/*\n',
+            encoding="utf-8")
+
+    root = tmp_path / "work"
+    repo(root, "git@github.com:Owner0/Work.git")
+    parent = tmp_path / "Documents"
+    repo(parent / "MistAI-Desktop", "https://github.com/Owner0/MistAI-Desktop.git")
+    repo(parent / "Unrelated", "https://github.com/Owner0/Unrelated.git")
+    # A worktree: .git is a file pointing at the real git dir.
+    wt = parent / "mistai-wt"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {root / '.git'}\n", encoding="utf-8")
+    (parent / "mistai-not-a-repo").mkdir()
+    got = local_repo_remotes(OWN_TASK, [str(root)], [str(parent), str(tmp_path / "missing")])
+    assert ("work", "github.com/owner0/work") in got                   # a root: always
+    assert ("MistAI-Desktop", "github.com/owner0/mistai-desktop") in got   # name shares "mistai"
+    assert ("mistai-wt", "github.com/owner0/work") in got
+    assert not any(n in ("Unrelated", "mistai-not-a-repo") for n, _u in got)
+
+
+def test_ownership_block_names_the_order_and_sources():
+    from core.agent import ownership_block
+    text = ownership_block(["My GitHub username is Owner0"], [OWN_REMOTE])
+    assert "(a) their saved facts" in text and "(b) their local projects" in text
+    assert "(c) the site's signed-in account" in text and "(d) ask_user" in text
+    assert "A search result is NEVER evidence" in text
+    assert "MistAI -> https://github.com/owner0/mistai" in text and "Owner0" in text
+    assert "use (c), else (d)" in ownership_block([], [])
+    system = AgentLoop(SimpleNamespace(), None)._build_system(
+        "none", {"open_apps": []}, "screen", "", [], ownership_block=text)
+    assert "OWNERSHIP (the task says" in system
+
+
+def test_the_reported_bug_a_search_result_is_never_called_yours(monkeypatch, capsys):
+    """"Open my MistAI repo on GitHub": search, click result 1 (a stranger's
+    repo), "Done." The reminder asks for ownership; the final speech says it
+    couldn't confirm."""
+    from core.agent import OWNERSHIP_UNCONFIRMED_SPEECH
+    b = _own_browser()
+    results = {
+        "browser_search": _own_page(b, "duckduckgo.com/?q=mistai+repo+github",
+                                    '[1] link "someone/MistAI: an assistant"', "browser_search"),
+        "browser_click": _own_page(b, "github.com/someone/mistai",
+                                   '[4] link "Your profile"', "browser_click"),
+    }
+    out, _, calls, obs, spoken = _own_run(monkeypatch, [
+        {"action": "browser_search", "parameter": "MistAI repo GitHub"},
+        {"action": "browser_click", "parameter": "1"},
+        {"action": "done", "speech": "Done, I opened your MistAI repo."},
+        {"action": "done", "speech": "Done, I opened your MistAI repo."},
+    ], results, b)
+    check = next(o for o in obs if "Before finishing" in o)
+    assert "OWNERSHIP CHECK" in check and "a search result is never evidence" in check
+    assert "saved facts" in check and "signed-in account" in check and "ask_user" in check
+    assert spoken == [f"Done, I opened your MistAI repo. {OWNERSHIP_UNCONFIRMED_SPEECH}"]
+    log = capsys.readouterr().out
+    assert "[Ownership] sources: 0 fact(s), 0 git remote(s)" in log
+    assert "[DoneCheck] reminder sent (ownership not shown)" in log
+    assert "[DoneCheck] ownership not confirmed; the speech says so" in log
+    assert "someone" not in log and "mistai repo" not in log.lower()        # content-free
+
+
+def test_the_git_remote_route_needs_no_reminder_and_says_so(monkeypatch, capsys):
+    from core.agent import OWNERSHIP_SOURCE_SPEECH
+    b = _own_browser()
+    out, _, calls, obs, spoken = _own_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": "https://github.com/Owner0/MistAI"},
+        {"action": "done", "speech": "Opened it."},
+    ], {"browser_navigate": _own_page(b, "https://github.com/Owner0/MistAI")}, b,
+        remotes=[OWN_REMOTE])
+    assert calls == [("browser_navigate", "https://github.com/Owner0/MistAI")]  # URL CHECK passes
+    assert not any("Before finishing" in o for o in obs)
+    assert spoken == [f"Opened it. {OWNERSHIP_SOURCE_SPEECH['local']}"]
+    assert "[DoneCheck] ownership source added (local)" in capsys.readouterr().out
+
+
+def test_a_speech_that_already_names_its_source_is_left_alone(monkeypatch):
+    b = _own_browser()
+    said = "Opened your MistAI repo, the one from your git remote."
+    out, _, _, obs, spoken = _own_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": "https://github.com/Owner0/MistAI"},
+        {"action": "done", "speech": said},
+    ], {"browser_navigate": _own_page(b, "github.com/owner0/mistai")}, b, remotes=[OWN_REMOTE])
+    assert spoken == [said]
+
+
+def test_the_saved_facts_route(monkeypatch):
+    from core.agent import OWNERSHIP_SOURCE_SPEECH
+    b = _own_browser()
+    out, _, calls, obs, spoken = _own_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": "github.com/owner0/mistai"},
+        {"action": "done", "speech": "Opened it."},
+    ], {"browser_navigate": _own_page(b, "github.com/owner0/mistai")}, b,
+        facts=["My GitHub username is Owner0"])
+    assert calls == [("browser_navigate", "github.com/owner0/mistai")]
+    assert spoken == [f"Opened it. {OWNERSHIP_SOURCE_SPEECH['facts']}"]
+
+
+def test_the_signed_in_account_route_through_the_sites_own_links(monkeypatch):
+    from core.agent import OWNERSHIP_SOURCE_SPEECH
+    b = _own_browser()
+    pages = iter([
+        ("github.com/owner0?tab=repositories", '[9] link "MistAI"\n[10] link "Notes"'),
+        ("github.com/owner0/mistai", '[12] link "Code"'),
+    ])
+
+    def click(_p):
+        url, listing = next(pages)
+        b.last_url = url
+        return _result("browser_click", f"New page: {url}\n{listing}")
+
+    out, _, calls, obs, spoken = _own_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": "github.com"},
+        {"action": "browser_click", "parameter": "5"},
+        {"action": "browser_click", "parameter": "9"},
+        {"action": "done", "speech": "Here's your MistAI repo."},
+    ], {"browser_navigate": _own_page(b, "github.com", '[5] link "Your repositories"\n'
+                                      '[6] button "Sign out"'),
+        "browser_click": click}, b)
+    assert not any("Before finishing" in o for o in obs)
+    assert spoken == [f"Here's your MistAI repo. {OWNERSHIP_SOURCE_SPEECH['account']}"]
+
+
+def test_the_ask_user_route(monkeypatch):
+    from core.agent import OWNERSHIP_SOURCE_SPEECH
+    b = _own_browser()
+    monkeypatch.setattr(AgentLoop, "_ownership_sources", lambda self, t: ([], []))
+    out, api, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "ask_user", "parameter": "What's your GitHub username?"},
+        {"action": "browser_navigate", "parameter": "github.com/owner0/mistai"},
+        {"action": "done", "speech": "Opened it."},
+    ], results={"browser_navigate": _own_page(b, "github.com/owner0/mistai")}, task=OWN_TASK,
+        extra={"browser": b, "_get_text_answer": lambda q, timeout=60: "Owner0",
+               "_normalize_utterance": lambda s: str(s).lower().strip(),
+               "_VOICE_STOP_WORDS": {"stop"}})
+    assert calls == [("browser_navigate", "github.com/owner0/mistai")]
+    assert spoken == [f"Opened it. {OWNERSHIP_SOURCE_SPEECH['user']}"]
+
+
+def test_ownership_tracker_rules():
+    from core.agent import OwnershipTracker
+    signed_in = '[5] link "Your profile"\n[6] button "Sign out"\n[7] link "someone/MistAI"'
+    # The site's own search, then a stranger's repo: not the user's.
+    t = OwnershipTracker()
+    t.observe("browser_navigate", "github.com", True, signed_in, "github.com")
+    t.observe("browser_click", "7", True, "", "github.com/someone/mistai")
+    assert t.source is None and t.unconfirmed("Opened it.")
+    # A "Your profile" link clicked after a web search is not the account route.
+    t = OwnershipTracker()
+    t.observe("browser_search", "mistai", True, signed_in, "duckduckgo.com/?q=mistai")
+    t.observe("browser_click", "5", True, "", "github.com/owner0")
+    assert t.source is None
+    # Signed out: a "Your profile"-like link is no evidence either.
+    t = OwnershipTracker()
+    t.observe("browser_navigate", "github.com", True, '[1] link "Sign in"\n[2] link "Profile"',
+              "github.com")
+    t.observe("browser_click", "2", True, "", "github.com/someone")
+    assert t.source is None
+    # A command that printed the address (git remote -v) is a local read.
+    t = OwnershipTracker()
+    t.observe("run_command", "git remote -v", True,
+              "origin\thttps://github.com/Owner0/MistAI.git (fetch)")
+    t.observe("browser_navigate", "github.com/owner0/mistai", True, "", "github.com/owner0/mistai")
+    assert t.source == "read" and t.unexplained("Opened it.") == "read"
+    # A yes to a question naming the open page confirms it.
+    t = OwnershipTracker()
+    t.observe("browser_navigate", "x", True, "", "github.com/someone/mistai")
+    t.answer("Is github.com/someone/mistai your repo?", "yes")
+    assert t.source == "user"
+    # Honest speech is never flagged; no web route = nothing to check.
+    t = OwnershipTracker()
+    t.observe("browser_navigate", "x", True, "", "github.com/someone/mistai")
+    assert not t.unconfirmed("I opened a MistAI repo but couldn't confirm it's yours.")
+    assert not OwnershipTracker().unconfirmed("Opened your Downloads folder.")
+
+
+def test_a_task_without_my_has_no_ownership_check(monkeypatch, capsys):
+    b = _own_browser()
+    out, _, _, obs, spoken = _own_run(monkeypatch, [
+        {"action": "browser_search", "parameter": "MistAI repo GitHub"},
+        {"action": "browser_click", "parameter": "1"},
+        {"action": "done", "speech": "Opened the MistAI repo."},
+    ], {"browser_search": _own_page(b, "duckduckgo.com/?q=x", '[1] link "MistAI"', "browser_search"),
+        "browser_click": _own_page(b, "github.com/someone/mistai", "", "browser_click")}, b,
+        task="open the MistAI repo on GitHub")
+    assert spoken == ["Opened the MistAI repo."] and not any("OWNERSHIP" in o for o in obs)
+    assert "[Ownership]" not in capsys.readouterr().out
 
 
 # -- TYPE CHECK: typed text that did not read back as typed ------------------------
@@ -2638,14 +2883,15 @@ STATES = {
 # (use save_file_as; the loop rule's "prefer the dialog's file-name box" removed).
 # then for the editor rule in PATHS AND FILES (hotkey ctrl+a, then type_text over the
 # selection, no delete), paid for by dropping the move/copy parenthetical that only
-# repeated the move_files / copy_files menu lines.
+# repeated the move_files / copy_files menu lines, then for the never-make-up-a-URL
+# rule saying a search result never shows that something is the user's own.
 PROMPT_HASHES = {
-    "plain": "35f8425abeb47bccc6a7586ab23203ed070d9b2532bcab6d5f198891f35a6648",
-    "project": "e45eb75f717430cb7d075e1dbe4cde15c520ea7f4608d32ad1d1c493ff6bea61",
-    "long-screen": "e6cab3985d2097807f6e60ff04d1645c251c8dcf7343e5307d6a43119135c50f",
-    "hints-and-conversation": "731769c9cc36a0b0dbf0339dc20cfe4ad8e7fd95c659017c4ee069b3eea034b3",
+    "plain": "2e1f51da8c8bcc0c1a0197bd729af71342feeadd9ed43291e5a297cdae23fa6e",
+    "project": "467777d277a0892efee8a3e4a4d7b4bc055fe1e74c1f3597f68ac8abe62db311",
+    "long-screen": "a5ddea8adae84b6de21ee8e44d8e44dd7058e1cbcb4254c1f1f5440057bf4fe8",
+    "hints-and-conversation": "c5ff8d3169a20927c95c0546bfa63dc60b310727c7048d188075e6b1f38fd082",
 }
-PLAIN_LENGTH = 16534            # 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16597            # 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================
