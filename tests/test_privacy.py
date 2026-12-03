@@ -1112,7 +1112,9 @@ def _run_everything(monkeypatch, tmp_path):
         ok=True, status_code=200, json=lambda: {"response": next(replies)}))
     loop = AgentLoop(api, None)
     monkeypatch.setattr(loop, "_get_screen_context", lambda *a, **k: f"Window: {PRIVACY_CANARIES_TITLE}")
-    result = loop._loop(f"message {PRIVACY_CANARIES_CONTACT} saying {PRIVACY_CANARIES_MESSAGE} and save {FILE}", "m", "none",
+    # The task names the URL (the URL CHECK never runs an address from nowhere).
+    result = loop._loop(f"message {PRIVACY_CANARIES_CONTACT} saying {PRIVACY_CANARIES_MESSAGE} "
+                        f"and save {FILE}, then open {URL}", "m", "none",
                         "text", None)
     # The other two click routes, through the real Executor: UIA, then vision.
     monkeypatch.setattr(ch, "OCR_AVAILABLE", False)

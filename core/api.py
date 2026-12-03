@@ -54,6 +54,8 @@ from .agent import NOT_VISIBLE_ON_SCREEN, AgentLoop
 from .config import (
     app_note,
     BROWSER_NOTE,
+    BROWSER_PRESTART_DELAY_S,
+    browser_prestart_enabled,
     browser_seed_profile_enabled,
     SAVE_BOX_POLL_S,
     SAVE_NAME_BOX_WAIT_S,
@@ -308,6 +310,8 @@ class BrowserActionsMixin:
     def _browser_error(e):
         """One line for a failed browser call, never Playwright's call log."""
         text = str(e or "") or type(e).__name__
+        if type(e).__name__ == "BrowserStarting":
+            return text                     # one plain sentence + what to do
         if "Download is starting" in text:
             return "the URL is a file download, not a page"
         first = text.splitlines()[0].strip()
@@ -2780,6 +2784,69 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
               "applies to the next browser start)")
         return dict(state, success=True)
 
+    # Settings > Browser sign-ins "Start Mist's browser early" (profile
+    # "browser_prestart", default off, MISTAI_BROWSER_PRESTART overrides).
+    # Read once at launch (main() -> prestart_browser_when_idle).
+
+    def get_browser_prestart(self):
+        try:
+            saved = self.memory.get_profile("browser_prestart", "off")
+        except Exception:
+            saved = "off"
+        return {"enabled": browser_prestart_enabled(saved)}
+
+    def set_browser_prestart(self, enabled):
+        try:
+            self.memory.set_profile("browser_prestart", "on" if enabled else "off")
+        except Exception:
+            return dict(self.get_browser_prestart(), success=False,
+                        error="Could not save the setting")
+        state = self.get_browser_prestart()
+        print(f"[Browser] prestart setting: {'on' if state['enabled'] else 'off'} "
+              "(applies from the next launch)")
+        return dict(state, success=True)
+
+    def _prestart_skip_reason(self):
+        """Why the idle prestart should not run now ("" = start it)."""
+        if not self.get_browser_prestart()["enabled"]:
+            return "off"
+        browser = getattr(self, "browser", None)
+        if browser is None or not getattr(browser, "available", False):
+            return "unavailable"
+        if getattr(browser, "running", False) or getattr(browser, "_thread", None) is not None:
+            return "already-started"
+        lock = getattr(self, "_agent_lock", None)
+        if lock is not None and lock.locked():
+            return "busy"
+        return ""
+
+    def prestart_browser_when_idle(self, delay_s=None, wait=None):
+        """With the setting on: after ``delay_s`` (BROWSER_PRESTART_DELAY_S)
+        with no task running, start MistAI's browser in the background (a
+        daemon thread; a task that needs it meanwhile shares that start).
+        Logs `[Browser] prestart: started|skipped (<reason>)`. Returns the
+        thread, or None when the setting is off."""
+        if not self.get_browser_prestart()["enabled"]:
+            return None
+        delay = BROWSER_PRESTART_DELAY_S if delay_s is None else delay_s
+        sleep = wait or time.sleep
+
+        def run():
+            sleep(delay)
+            reason = self._prestart_skip_reason()
+            if reason:
+                print(f"[Browser] prestart: skipped ({reason})")
+                return
+            print("[Browser] prestart: started")
+            try:
+                self.browser.ensure_started()
+            except Exception as e:
+                print(f"[Browser] prestart failed ({type(e).__name__})")
+
+        t = threading.Thread(target=run, daemon=True, name="BrowserPrestart")
+        t.start()
+        return t
+
     def open_signin_browser(self):
         """"Sign in inside Mist's browser": start (or show) MistAI's own
         browser so the user can sign in to sites once; the sign-ins stay in
@@ -5220,6 +5287,10 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             else:
                 report += (" No app was opened or switched to, so the text was appended; "
                            "nothing was cleared.")
+        self.last_type_check = None
+        # The field before typing (append mode only: a replace clears it),
+        # for the read-back comparison after the paste.
+        before = self._read_focused_text() if not replace else {}
         prev_clipboard = None
         clipboard_staged = False
         # One lock across read, stage, paste and restore: MistAI's own watcher
@@ -5275,6 +5346,10 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             else:
                 pyautogui.hotkey("ctrl", "v")
             time.sleep(0.15)
+            if before is not None:
+                check = self._type_check(before, param, replace)
+                if check:
+                    report += " " + check
             self.last_result_text = report
             print(f"[TypeText] {self._input_report_for_log(report, True)}"
                   + (" via=keys" if by_keys else ""))
@@ -5287,6 +5362,44 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             if clipboard_staged:
                 self.set_clipboard(prev_clipboard)
             clip.lock.release()
+
+    # -- Type check (click_handler TYPE CHECK) ---------------------------------
+    TYPE_CHECK_WAIT_S = 1.5         # a big paste can take a moment to show up
+    TYPE_CHECK_POLL_S = 0.2
+
+    def _read_focused_text(self):
+        """click_handler.read_focused_text, or None when there is no reader
+        (tests) or it failed outright."""
+        from . import click_handler as ch
+
+        try:
+            return ch.read_focused_text()
+        except Exception:
+            return None
+
+    def _type_check(self, before, typed, replaced):
+        """Read the field back after a paste until it matches (at most
+        TYPE_CHECK_WAIT_S) and return the TYPE CHECK sentence; sets
+        last_type_check = (state, label). "" with no reader."""
+        from .click_handler import type_check_verdict
+
+        deadline = time.monotonic() + self.TYPE_CHECK_WAIT_S
+        verdict = None
+        while True:
+            after = self._read_focused_text()
+            if after is None:
+                return ""
+            verdict = type_check_verdict(before, after, typed, replaced)
+            if verdict[0] == "confirmed" or after.get("why") in (
+                    "password", "not-a-text-field", "no-focus"):
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(self.TYPE_CHECK_POLL_S)
+        state, label, sentence = verdict
+        self.last_type_check = (state, label)
+        print(f"[TypeCheck] {state} ({label})")
+        return sentence
 
     def _get_app_search_hotkey(self, app):
         """Look up (and permanently cache) an app's quick-switch/search

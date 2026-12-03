@@ -296,7 +296,19 @@ def _page_shown(api, action, param, arg):
     return (True if got[0] is True else None), str(got[1] or "")
 
 
+def _text_landed(api, action, param, arg):
+    """type_text: the handler's read-back (Api.last_type_check). Only True or
+    None: a mismatch is reported in the result text (TYPE CHECK: MISMATCH)
+    and to the done check, never turned into a failure, so no fallback
+    types the text a second time."""
+    got = getattr(api, "last_type_check", None)
+    if not (isinstance(got, tuple) and got):
+        return None, ""
+    return (True if got[0] == "confirmed" else None), ""
+
+
 VERIFIERS = {
+    "text_landed": _text_landed,
     "page_shown": _page_shown,
     "file_written": _file_written,
     "file_exists": _file_exists,

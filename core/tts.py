@@ -114,6 +114,30 @@ def rms_envelope(data, samplerate, hz=ENVELOPE_HZ):
 # NEURAL SPEECH
 # ============================================================
 
+def network_blocked_kind(exc):
+    """"certificate" or "connection" when an edge-tts failure means the
+    network refuses the voice service (TLS interception, a blocked host, no
+    route), else "" (timeouts and the rest may be transient). Walks the
+    exception's cause/context chain; matches by type, never by message.
+    Never suggests or applies a certificate workaround."""
+    import socket
+    import ssl
+
+    seen, kind = set(), ""
+    e = exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        names = [c.__name__ for c in type(e).__mro__]
+        if isinstance(e, ssl.SSLError) or any("Certificate" in n or n == "ClientSSLError"
+                                              for n in names):
+            return "certificate"
+        if isinstance(e, (ConnectionRefusedError, socket.gaierror)) or \
+                "ClientConnectorError" in names:
+            kind = "connection"
+        e = e.__cause__ or e.__context__
+    return kind
+
+
 class NeuralTTS:
     # After an edge-tts failure (no network, TLS interception, ...) skip the
     # network for this long and go straight to pyttsx3, instead of paying a
@@ -127,10 +151,17 @@ class NeuralTTS:
         "Voice output is not working: neither the online voice nor the Windows "
         "voice could start. MistAI will show its replies and questions on "
         "screen instead.")
+    # A certificate or connection failure (network_blocked_kind) is not
+    # transient: no retry, no online voice for this long, and the user is
+    # told once per session. A later probe is one try, silent.
+    BLOCKED_COOLDOWN = 1800.0
+    BLOCKED_MESSAGE = ("The voice service looks blocked on this network; "
+                       "using the built-in voice.")
 
     def __init__(self, on_error=None):
         self._q = Queue()
         self._neural_down_until = 0.0
+        self._blocked_warned = False
         self._gender = "none"
         self._on_error = on_error
 
@@ -285,25 +316,42 @@ class NeuralTTS:
                 self._neural(text, gen)
                 return
             except Exception as e:
-                first = type(e).__name__
+                first, blocked = type(e).__name__, network_blocked_kind(e)
             with self._cv:
                 if gen != self._generation:
                     return
-            # One short retry: a single connection timeout is often transient.
-            print(f"[TTS] edge-tts failed ({first}) -- retrying once")
-            try:
-                self._neural(text, gen, retry=True)
-                return
-            except Exception as e:
-                with self._cv:
-                    if gen != self._generation:
-                        return
-                self._neural_down_until = time.monotonic() + self.NEURAL_COOLDOWN
-                print(
-                    f"[TTS] edge-tts failed again ({type(e).__name__}) -- using "
-                    f"pyttsx3 for the next {self.NEURAL_COOLDOWN / 60:.0f} min"
-                )
+            if blocked:
+                self._neural_blocked(first, blocked)
+            else:
+                # One short retry: a single connection timeout is often transient.
+                print(f"[TTS] edge-tts failed ({first}) -- retrying once")
+                try:
+                    self._neural(text, gen, retry=True)
+                    return
+                except Exception as e:
+                    with self._cv:
+                        if gen != self._generation:
+                            return
+                    blocked = network_blocked_kind(e)
+                    if blocked:
+                        self._neural_blocked(type(e).__name__, blocked)
+                    else:
+                        self._neural_down_until = time.monotonic() + self.NEURAL_COOLDOWN
+                        print(
+                            f"[TTS] edge-tts failed again ({type(e).__name__}) -- using "
+                            f"pyttsx3 for the next {self.NEURAL_COOLDOWN / 60:.0f} min"
+                        )
         self._fallback(text, gen)
+
+    def _neural_blocked(self, name, kind):
+        """A certificate/connection failure: the built-in voice for
+        BLOCKED_COOLDOWN, and BLOCKED_MESSAGE once per session."""
+        self._neural_down_until = time.monotonic() + self.BLOCKED_COOLDOWN
+        print(f"[TTS] edge-tts {kind} error ({name}) -- no retry; using pyttsx3 for "
+              f"the next {self.BLOCKED_COOLDOWN / 60:.0f} min")
+        if not getattr(self, "_blocked_warned", False):
+            self._blocked_warned = True
+            self._report_error(self.BLOCKED_MESSAGE)
 
     def _neural(self, text, gen, retry=False):
         connect_s = self.RETRY_CONNECT_S if retry else self.NEURAL_CONNECT_S
@@ -386,7 +434,7 @@ class NeuralTTS:
 
     def _report_error(self, message):
         print(f"[TTS] !! {message}")
-        if self._on_error:
+        if getattr(self, "_on_error", None):
             try:
                 self._on_error(message)
             except Exception:

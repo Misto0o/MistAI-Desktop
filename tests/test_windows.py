@@ -1183,6 +1183,68 @@ def test_keyboard_fallback_respects_the_input_target_guard(monkeypatch, keys):
     assert "NOT SENT" in api.last_result_text
 
 
+# ============================================================
+# TYPE CHECK (READ-BACK AFTER TYPE_TEXT)
+# ============================================================
+
+def _doc(text, hwnd=7, kind="Document"):
+    return {"type": kind, "hwnd": hwnd, "text": text}
+
+
+def test_type_check_verdict_compares_length_and_ends():
+    from core.click_handler import type_check_verdict as v
+    essay = "Line one.\nLine two is longer.\n" * 80          # ~2.5k chars like the report
+    crlf = essay.replace("\n", "\r\n")
+    state, label, s = v({}, _doc(crlf), essay, True)
+    assert state == "confirmed" and f"typed {len(essay)} chars" in s and "document now has" in s
+    assert v({}, _doc(crlf + "\r"), essay, True)[0] == "confirmed"      # one trailing break
+    state, label, s = v({}, _doc(crlf[:1200]), essay, True)
+    assert state == "mismatch" and label == "length" and "MISMATCH" in s
+    assert f"expected {len(essay)}" in s
+    # Same length, wrong ending.
+    state, label, _ = v({}, _doc(essay[:-12] + "x" * 12), essay, True)
+    assert (state, label) == ("mismatch", "ends")
+    # Append mode: the field's earlier text counts.
+    state, _, s = v(_doc("Dear Ann, "), _doc("Dear Ann, hello there"), "hello there", False)
+    assert state == "confirmed"
+    assert v(_doc("Dear Ann, "), _doc("Dear Ann, hello"), "hello there", False)[0] == "mismatch"
+    # Unknown before (another window) still needs the text inside.
+    assert v(_doc("a", hwnd=1), _doc("zzz hello there", hwnd=2), "hello there", False)[0] == "confirmed"
+    assert v(_doc("a", hwnd=1), _doc("zzz", hwnd=2), "hello there", False)[0] == "mismatch"
+    state, label, s = v({}, {"why": "unreadable"}, "hello", True)
+    assert (state, label) == ("unconfirmed", "unreadable") and "could not be confirmed" in s
+    assert "hello" not in s                                          # never the content
+
+
+def test_type_text_reads_the_field_back_and_reports_it(monkeypatch, keys, capsys):
+    import core.click_handler as ch
+    api, events = _input_api(monkeypatch, "notepad", 20)
+    reads = iter([_doc("partial"), _doc("hello world")])
+    monkeypatch.setattr(ch, "read_focused_text", lambda *a, **k: next(reads))
+    assert Api._act_type_text(api, "hello world") is True
+    assert "TYPE CHECK: typed 11 chars; the document now has 11 chars" in api.last_result_text
+    assert api.last_type_check == ("confirmed", "document")
+    from core.executor import VERIFIERS
+    assert VERIFIERS["text_landed"](api, "type_text", "hello world", "") == (True, "")
+    out = capsys.readouterr().out
+    assert "[TypeCheck] confirmed (document)" in out and "hello" not in out
+
+
+def test_type_text_mismatch_is_reported_and_never_a_failure(monkeypatch, keys):
+    import core.click_handler as ch
+    api, events = _input_api(monkeypatch, "notepad", 20)
+    monkeypatch.setattr(ch, "read_focused_text", lambda *a, **k: _doc("hel"))
+    monkeypatch.setattr(Api, "TYPE_CHECK_WAIT_S", 0.0)
+    assert Api._act_type_text(api, "hello world") is True
+    assert "TYPE CHECK: MISMATCH: typed 11 chars, but the document now has 3 chars" in api.last_result_text
+    from core.executor import VERIFIERS
+    assert VERIFIERS["text_landed"](api, "type_text", "x", "") == (None, "")
+    monkeypatch.setattr(ch, "read_focused_text", lambda *a, **k: {"why": "not-a-text-field"})
+    assert Api._act_type_text(api, "7") is True
+    assert "could not be confirmed" in api.last_result_text
+    assert api.last_type_check == ("unconfirmed", "not-a-text-field")
+
+
 def test_retry_delays_are_short_jittered_and_capped():
     for _ in range(20):
         d = clip.retry_delays()

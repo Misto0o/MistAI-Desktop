@@ -2922,6 +2922,61 @@ def test_edge_tts_is_retried_once_before_the_fallback(monkeypatch):
     assert neural == [False, True] and fallback == ["hello"] and t._neural_down_until > 0
 
 
+def test_network_blocked_kind_classifies_by_type():
+    import socket
+    import ssl
+    from core import tts as tts_mod
+
+    class ClientConnectorError(OSError):
+        pass
+
+    class ClientSSLError(ClientConnectorError):
+        pass
+
+    class ClientConnectorCertificateError(ClientSSLError):
+        pass
+
+    assert tts_mod.network_blocked_kind(ClientConnectorCertificateError()) == "certificate"
+    assert tts_mod.network_blocked_kind(ssl.SSLCertVerificationError()) == "certificate"
+    assert tts_mod.network_blocked_kind(ClientConnectorError()) == "connection"
+    assert tts_mod.network_blocked_kind(socket.gaierror()) == "connection"
+    assert tts_mod.network_blocked_kind(ConnectionRefusedError()) == "connection"
+    wrapped = RuntimeError("x")
+    wrapped.__cause__ = ssl.SSLError()
+    assert tts_mod.network_blocked_kind(wrapped) == "certificate"
+    assert tts_mod.network_blocked_kind(TimeoutError()) == ""
+    assert tts_mod.network_blocked_kind(OSError()) == ""
+
+
+def test_a_blocked_network_skips_the_retry_and_says_so_once(monkeypatch, capsys):
+    import ssl
+    t, neural, fallback = _neural_engine(monkeypatch, [ssl.SSLCertVerificationError()])
+    told = []
+    t._on_error = told.append
+    t._speak_one(0, "hello")
+    assert neural == [False] and fallback == ["hello"]
+    assert told == [t.BLOCKED_MESSAGE] and "blocked on this network" in t.BLOCKED_MESSAGE
+    from core import tts as tts_mod
+    assert t._neural_down_until > tts_mod.time.monotonic() + t.NEURAL_COOLDOWN
+    # Cooling down: straight to the built-in voice, no network, no message.
+    t._speak_one(0, "again")
+    assert neural == [False] and fallback == ["hello", "again"] and len(told) == 1
+    # A later probe that is blocked again stays silent.
+    t._neural_down_until = 0.0
+    t._neural = lambda text, gen, retry=False: (_ for _ in ()).throw(ConnectionRefusedError())
+    t._speak_one(0, "third")
+    assert len(told) == 1 and fallback[-1] == "third"
+    assert "connection error (ConnectionRefusedError) -- no retry" in capsys.readouterr().out
+
+
+def test_a_timeout_then_a_blocked_retry_counts_as_blocked(monkeypatch):
+    t, neural, fallback = _neural_engine(monkeypatch, [TimeoutError(), ConnectionRefusedError()])
+    told = []
+    t._on_error = told.append
+    t._speak_one(0, "hello")
+    assert neural == [False, True] and fallback == ["hello"] and told == [t.BLOCKED_MESSAGE]
+
+
 def test_the_retry_uses_the_short_timeouts(monkeypatch):
     from core import tts as tts_mod
     seen = []

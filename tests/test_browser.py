@@ -988,7 +988,7 @@ def test_gating_on_skips_reads_after_non_ui_and_browser_dom_actions(monkeypatch,
 def test_gating_on_always_rereads_after_ui_changing_actions(monkeypatch):
     # Same foreground window key throughout: UI actions still invalidate.
     script = [("open_app", "notepad"), ("type_text", "hi"), ("press_key", "enter"),
-              ("window_maximize", "Notepad"), ("click_on_text", "File"), ("open_url", "x.com")]
+              ("window_maximize", "Notepad"), ("click_on_text", "File"), ("open_url", "about:blank")]
     reads, _ = _gated_run(monkeypatch, script, gating=True)
     assert reads == 1 + len(script)
 
@@ -1018,6 +1018,8 @@ def _session(tmp_path, monkeypatch, alive, ready, page):
     import core.browser_session as bs
     monkeypatch.setattr(bs, "PLAYWRIGHT_AVAILABLE", True)
     monkeypatch.setattr(bs, "START_TIMEOUT", 0.01)
+    monkeypatch.setattr(bs, "START_WAIT_CAP_S", 0.01)
+    monkeypatch.setattr(bs, "START_RECHECK_S", 0.01)
     s = bs.BrowserSession(profile_dir=str(tmp_path))
     s._thread = SimpleNamespace(is_alive=lambda: alive)
     s._start_error = "Browser did not start within 30s"
@@ -1057,9 +1059,124 @@ def test_a_slow_start_that_finished_later_is_used(tmp_path, monkeypatch, capsys)
 
 def test_a_start_still_hanging_keeps_failing_without_a_second_browser(tmp_path, monkeypatch):
     s = _session(tmp_path, monkeypatch, alive=True, ready=False, page=None)
-    with pytest.raises(RuntimeError, match="did not start"):
+    with pytest.raises(bs.BrowserStarting, match=r"the browser is still starting \(\d+s\)"):
         s._call(lambda: 0)
     assert s.started == []
+
+
+def _starting_session(tmp_path, monkeypatch, cap=5.0):
+    """A session whose start is in progress: the worker 'thread' never sets
+    ready by itself; the test does (s.finish())."""
+    monkeypatch.setattr(bs, "PLAYWRIGHT_AVAILABLE", True)
+    monkeypatch.setattr(bs, "START_WAIT_CAP_S", cap)
+    monkeypatch.setattr(bs, "START_RECHECK_S", min(cap, 0.05))
+    s = bs.BrowserSession(profile_dir=str(tmp_path))
+    monkeypatch.setattr(s, "_choose_profile", lambda: None)
+    spawned = []
+
+    def fake_thread(**k):
+        spawned.append(1)
+        return SimpleNamespace(start=lambda: None, is_alive=lambda: True)
+
+    monkeypatch.setattr(bs.threading, "Thread", fake_thread)
+
+    def finish():
+        s._page, s._context = "page", "ctx"
+        s._req_q.put = lambda item: item[1].put(("ok", "done"))
+        s._ready.set()
+
+    s.finish, s.spawned = finish, spawned
+    return s
+
+
+def test_every_call_waits_for_the_same_start_in_progress(tmp_path, monkeypatch, capsys):
+    import time as _time
+    real_thread = threading.Thread                 # before the helper patches it
+    s = _starting_session(tmp_path, monkeypatch)
+    out = []
+
+    def caller():
+        try:
+            out.append(s._call(lambda: 0))
+        except Exception as e:
+            out.append(type(e).__name__)
+
+    ts = [real_thread(target=caller) for _ in range(3)]
+    [t.start() for t in ts]
+    _time.sleep(0.3)
+    assert out == [] and s.spawned == [1]          # all three wait, one start
+    assert s._life.acquire(timeout=0.2)            # nobody waits holding the lock
+    s._life.release()
+    s.finish()
+    [t.join(5) for t in ts]
+    assert out == ["done"] * 3 and s.spawned == [1] and s._start_error == ""
+
+
+def test_a_start_past_the_cap_says_still_starting_and_names_the_phase(tmp_path, monkeypatch, capsys):
+    s = _starting_session(tmp_path, monkeypatch, cap=0.05)
+    with pytest.raises(bs.BrowserStarting) as e:
+        s._call(lambda: 0)
+    s._start_phase = "launch"
+    s._phase_s["driver"] = 28.61
+    with pytest.raises(bs.BrowserStarting) as e:
+        s._call(lambda: 0)                         # waits again, never a 2nd browser
+    assert s.spawned == [1] and s._start_error == ""
+    assert "the browser is still starting (" in str(e.value) and "Do not open" in str(e.value)
+    out = capsys.readouterr().out
+    assert re.search(r"\[Browser\] still starting after [\d.]+s \(waited [\d.]+s; "
+                     r"slow phase: launch; done: profile [\d.]+s driver 28.61s\)", out)
+    s.finish()                                     # it finished later: used at once
+    assert s._call(lambda: 0) == "done" and s.spawned == [1]
+    from core.api import Api
+    assert Api._browser_error(e.value) == str(e.value)
+
+
+def _prestart_api(monkeypatch, saved="on", busy=False, running=False):
+    from core.api import Api
+    monkeypatch.delenv("MISTAI_BROWSER_PRESTART", raising=False)
+    api = Api.__new__(Api)
+    rows = {"browser_prestart": saved}
+    api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d),
+                                 set_profile=lambda k, v: rows.__setitem__(k, v))
+    started = []
+    api.browser = SimpleNamespace(available=True, running=running, _thread=None,
+                                  ensure_started=lambda: started.append(1))
+    api._agent_lock = threading.Lock()
+    if busy:
+        api._agent_lock.acquire()
+    return api, started, rows
+
+
+def test_browser_prestart_is_off_by_default_and_runs_only_when_idle(monkeypatch, capsys):
+    api, started, rows = _prestart_api(monkeypatch, saved=None)
+    assert api.get_browser_prestart() == {"enabled": False}
+    assert api.prestart_browser_when_idle(wait=lambda s: None) is None and started == []
+    assert api.set_browser_prestart(True)["enabled"] is True and rows["browser_prestart"] == "on"
+    delays = []
+    api.prestart_browser_when_idle(wait=delays.append).join(5)
+    assert started == [1] and delays == [20]
+    api, started, _ = _prestart_api(monkeypatch, busy=True)
+    api.prestart_browser_when_idle(delay_s=0, wait=lambda s: None).join(5)
+    api, started2, _ = _prestart_api(monkeypatch, running=True)
+    api.prestart_browser_when_idle(delay_s=0, wait=lambda s: None).join(5)
+    assert started == [] and started2 == []
+    out = capsys.readouterr().out
+    assert "[Browser] prestart: started" in out and "prestart: skipped (busy)" in out
+    assert "prestart: skipped (already-started)" in out
+    api, _, _ = _prestart_api(monkeypatch, saved="off")
+    monkeypatch.setenv("MISTAI_BROWSER_PRESTART", "1")
+    assert api.get_browser_prestart()["enabled"] is True
+
+
+def test_a_ready_browser_never_waits(tmp_path, monkeypatch, capsys):
+    s = _starting_session(tmp_path, monkeypatch)
+    s.finish()
+    s._thread = SimpleNamespace(is_alive=lambda: True)
+    import time as _time
+    t0 = _time.monotonic()
+    assert s._call(lambda: 0) == "done"
+    assert _time.monotonic() - t0 < 0.1 and s.spawned == []
+    assert "waited" not in capsys.readouterr().out
 
 
 def test_close_clears_a_start_error(tmp_path, monkeypatch):
@@ -2613,6 +2730,7 @@ def _lifecycle_session(tmp_path):
     s = bs.BrowserSession(profile_dir=str(tmp_path))
     s._thread = SimpleNamespace(is_alive=lambda: True)
     s._context = object()
+    s._ready.set()                                  # a running browser's start is done
     s._gen = 1
     s.reopened = []
     s._reopen = lambda reason="": s.reopened.append(reason)

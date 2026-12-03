@@ -326,6 +326,9 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
       <button class="btn-cancel set-btn" id="btn-signin-browser">Sign in inside Mist's browser</button>
       <div class="set-help" id="signins-help"></div>
       <div class="set-help" id="signins-google"></div>
+      <div class="toggle-row set-toggle"><span>Start Mist's browser early</span><div class="sw" id="sw-prestart"></div></div>
+      <div class="set-help">For slower computers: Mist's browser starts in the background shortly after Mist opens, so the first web task does not wait for it. Applies from the next launch.</div>
+      <div class="card-note" id="prestart-note" role="status"></div>
     </section>
     <section class="set-section" aria-labelledby="sec-logs">
       <div class="card-title" id="sec-logs">Run logs</div>
@@ -680,7 +683,7 @@ async function answerConfirm(answer,label){
 function openAPIModal(){
   apiModal.classList.add('open');
   document.getElementById('apiKeyInput').focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('runlog',loadRunLog);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
@@ -860,6 +863,20 @@ btnSigninBrowser.onclick=async()=>{
     console.error('[signins] could not open the browser:',e);
     showSigninsNote("Could not open Mist's browser",true);
   }finally{btnSigninBrowser.disabled=false;}
+};
+// "Start Mist's browser early" (Api.get/set_browser_prestart).
+const swPrestart=document.getElementById('sw-prestart'),prestartNote=document.getElementById('prestart-note');
+async function loadPrestart(){
+  try{const s=await pywebview.api.get_browser_prestart();setSw(swPrestart,!!(s&&s.enabled));prestartNote.textContent='';}
+  catch(e){console.error('[prestart] could not load the setting:',e);prestartNote.textContent='Could not load this setting';}
+}
+swPrestart.onclick=async()=>{
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_browser_prestart(!swPrestart.classList.contains('on'));
+    setSw(swPrestart,!!(r&&r.enabled));
+    prestartNote.textContent=(r&&r.success)?'':((r&&r.error)||'Could not save this setting');
+  }catch(e){console.error('[prestart] save failed:',e);await loadPrestart();}
 };
 btnRefreshSignins.onclick=async()=>{
   if(!ready)return;

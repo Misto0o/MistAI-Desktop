@@ -26,6 +26,7 @@
 #   18. NATIVE CONTROL LIST: ORDER, COUNTS AND FORMAT
 #   19. NATIVE CONTROL LIST: NUMBERS
 #   20. CLICK EFFECT
+#   21. TYPE CHECK: FOCUSED TEXT READ-BACK
 # ============================================================
 
 """
@@ -2233,3 +2234,128 @@ def describe_click_effect(before, after):
     if b is None or a is None:
         return "", None
     return "no visible change (title, windows, focus and controls are the same)", False
+
+
+# ============================================================
+# TYPE CHECK: FOCUSED TEXT READ-BACK
+# ============================================================
+# After type_text (Api._act_type_text), the focused Edit/Document is read
+# back through UIA (TextPattern's document range, else ValuePattern) and
+# compared with what was typed: lengths after line-ending normalisation and
+# a short beginning/ending check. Content is never logged; a password field
+# is never read. ``type_check_verdict`` is pure (tests feed it strings).
+
+TYPE_CHECK_TYPES = ("Edit", "Document")
+TYPE_CHECK_BUDGET_S = 1.0       # one read-back, in a thread
+TYPE_CHECK_ENDS = 24            # characters compared at each end
+TYPE_CHECK_TEXT_PATTERN = 10014     # UIA_TextPatternId
+TYPE_CHECK_VALUE_PATTERN = 10002    # UIA_ValuePatternId
+
+
+def _norm_typed(s):
+    return str(s or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def element_text(element, dll):
+    """A UIA element's whole text: TextPattern's document range, else
+    ValuePattern's value; None when neither can be read."""
+    try:
+        tp = element.GetCurrentPattern(TYPE_CHECK_TEXT_PATTERN)
+        if tp:
+            return str(tp.QueryInterface(dll.IUIAutomationTextPattern).DocumentRange.GetText(-1))
+    except Exception:
+        pass
+    try:
+        vp = element.GetCurrentPattern(TYPE_CHECK_VALUE_PATTERN)
+        if vp:
+            value = vp.QueryInterface(dll.IUIAutomationValuePattern).CurrentValue
+            return None if value is None else str(value)
+    except Exception:
+        pass
+    return None
+
+
+def read_focused_text(budget=TYPE_CHECK_BUDGET_S, uia=None):
+    """{"type", "hwnd", "text"} of the focused Edit/Document (text None when
+    it cannot be read), or {"why": label} (no-focus, password,
+    not-a-text-field, unreadable, timeout). Never raises."""
+    box = {}
+
+    def run():
+        try:
+            iuia = uia() if callable(uia) else _uia()
+            u, dll = iuia.iuia, iuia.UIA_dll
+            f = u.GetFocusedElement()
+            if f is None:
+                box["r"] = {"why": "no-focus"}
+                return
+            ctype = iuia.known_control_type_ids.get(f.CurrentControlType, "")
+            if bool(f.CurrentIsPassword):
+                box["r"] = {"why": "password"}
+                return
+            if ctype not in TYPE_CHECK_TYPES:
+                box["r"] = {"why": "not-a-text-field", "type": ctype}
+                return
+            hwnd = 0
+            try:
+                import win32gui
+
+                hwnd = win32gui.GetAncestor(int(f.CurrentNativeWindowHandle or 0)
+                                            or win32gui.GetForegroundWindow(), 2)  # GA_ROOT
+            except Exception:
+                pass
+            text = element_text(f, dll)
+            box["r"] = {"type": ctype, "hwnd": hwnd,
+                        "text": None if text is None else str(text)}
+            if text is None:
+                box["r"]["why"] = "unreadable"
+        except Exception:
+            box["r"] = {"why": "unreadable"}
+
+    th = threading.Thread(target=run, daemon=True, name="TypeCheck")
+    th.start()
+    th.join(budget)
+    return box.get("r") or {"why": "timeout"}
+
+
+def type_check_verdict(before, after, typed, replaced):
+    """(state, label, sentence) for text typed into a field.
+    before/after: read_focused_text results; typed: the text sent;
+    replaced: the field was cleared first (Ctrl+A, Delete). state is
+    "confirmed", "mismatch" or "unconfirmed"; label is a fixed log label."""
+    n = len(_norm_typed(typed))
+    after = after or {}
+    text = after.get("text")
+    if text is None:
+        why = after.get("why") or "unreadable"
+        return ("unconfirmed", why,
+                f"TYPE CHECK: typed {n} chars, but the text field could not be read back "
+                f"({why.replace('-', ' ')}), so it could not be confirmed that the text landed.")
+    doc = _norm_typed(text)
+    m = len(doc)
+    want = _norm_typed(typed)
+    before_text = (before or {}).get("text")
+    same_window = not (before or {}).get("hwnd") or (before or {}).get("hwnd") == after.get("hwnd")
+    if replaced or before_text is None or not same_window:
+        expected = n if replaced else None
+    else:
+        expected = len(_norm_typed(before_text)) + n
+    head, tail = want.strip()[:TYPE_CHECK_ENDS], want.strip()[-TYPE_CHECK_ENDS:]
+    ends_ok = (not head) or (head in doc and tail in doc)
+    if replaced:
+        ends_ok = ends_ok and doc.lstrip().startswith(head) and doc.rstrip().endswith(tail)
+    # A field may add (or keep) one trailing line break of its own.
+    len_ok = expected is None or abs(m - expected) <= 1
+    if expected is None and not ends_ok:
+        len_ok = False
+    if len_ok and ends_ok:
+        return ("confirmed", (after.get("type") or "field").lower(),
+                f"TYPE CHECK: typed {n} chars; the {('document' if after.get('type') == 'Document' else 'field')} "
+                f"now has {m} chars (confirmed by reading it back).")
+    label = "length" if not len_ok else "ends"
+    exp = f" (expected {expected})" if expected is not None else ""
+    return ("mismatch", label,
+            f"TYPE CHECK: MISMATCH: typed {n} chars, but the "
+            f"{('document' if after.get('type') == 'Document' else 'field')} now has {m} chars{exp}"
+            + ("" if ends_ok else "; its beginning or end does not match the typed text")
+            + ". The text may be incomplete or changed: check it before saying it is done.")

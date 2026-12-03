@@ -366,7 +366,9 @@ def clone_daily_profile(dest_dir, force=False):
 # TIMEOUTS AND LIMITS
 # ============================================================
 
-START_TIMEOUT = 30              # cold browser launch can be slow
+START_TIMEOUT = 30              # a start slower than this logs its phases as slow
+START_WAIT_CAP_S = 90           # every call waits for a start in progress, up to this since it began
+START_RECHECK_S = 30            # past the cap, a later call still waits this much more
 DEFAULT_ACTION_TIMEOUT = 20
 NAV_TIMEOUT_MS = 20000          # a page with nothing to list yet: then the load is stopped
 READY_CAP_S = 2.5               # a new page: return once it can be listed, at most this
@@ -1409,6 +1411,19 @@ class BrowserClosed(RuntimeError):
         self.reason = reason
 
 
+class BrowserStarting(RuntimeError):
+    """A start is still in progress after the wait cap: the browser is slow,
+    not broken. Not stored as a start error; the next call waits again."""
+
+    def __init__(self, seconds, phase=""):
+        super().__init__(
+            f"the browser is still starting ({seconds:.0f}s). This computer is slow to "
+            "start it; wait and send the same browser action again. Do not open "
+            "another browser or other apps instead.")
+        self.seconds = seconds
+        self.phase = phase
+
+
 # ============================================================
 # BROWSER LIFECYCLE: WHY A BROWSER IS REOPENED
 # ============================================================
@@ -1472,6 +1487,9 @@ class BrowserSession:
         self.closed_reason = ""          # CLOSED_* label of the last real close
         self._closed_at = 0.0
         self.reopen_count = 0
+        self._start_t0 = 0.0             # monotonic time the current start began
+        self._start_phase = ""           # profile | driver | launch | page | "" (done)
+        self._phase_s = {}               # phase -> seconds, of the current start
         self.note = ""               # one-shot note for the next result (reopened)
         self.last_url = ""           # mirrored for Workspace's context_block
         self.last_nav_still_loading = False
@@ -1523,39 +1541,77 @@ class BrowserSession:
                       "fresh profile instead")
 
     def ensure_started(self):
-        """Lazy start -- an app with no browser task pays zero cost. One
-        caller at a time (``_life``): two threads never start two browsers."""
+        """Lazy start -- an app with no browser task pays zero cost. Two
+        threads never start two browsers (``_life``). A start in progress is
+        shared: every caller waits for that same start (``_await_start``,
+        outside the lock) up to START_WAIT_CAP_S since it began (at least
+        START_RECHECK_S more once past it), then raises BrowserStarting. A
+        ready browser returns at once (the fast path is unchanged)."""
         with self._life:
             if self._thread is not None and self._start_error and PLAYWRIGHT_AVAILABLE:
                 self._retry_failed_start()
-            if self._thread is not None:
+            if self._thread is None:
+                self._spawn_start()
+            if self._ready.is_set():
                 return
-            t_start = time.perf_counter()
-            self._seed_s = 0.0
-            if not PLAYWRIGHT_AVAILABLE:
-                self._start_error = "Playwright not installed (`pip install playwright` + `playwright install firefox`)"
-                self._ready.set()
-                return
-            self._choose_profile()
-            self._seed_s = time.perf_counter() - t_start
+            ready, gen, t0 = self._ready, self._gen, self._start_t0
+        self._await_start(ready, gen, t0)
 
-            self._gen += 1
-            gen, q = self._gen, queue.Queue()
-            self._req_q = q
-            self._thread = threading.Thread(
-                target=self._run, args=(gen, q), daemon=True, name="BrowserSession"
-            )
-            self._thread.start()
-            if not self._ready.wait(timeout=START_TIMEOUT):
-                self._start_error = f"Browser did not start within {START_TIMEOUT}s"
-                print(f"[Browser] start timed out after {time.perf_counter() - t_start:.2f}s")
+    def _spawn_start(self):
+        """Under ``_life``: choose the profile and start the worker (no wait)."""
+        t_start = time.perf_counter()
+        self._start_t0 = time.monotonic()
+        self._seed_s = 0.0
+        self._phase_s = {}
+        if not PLAYWRIGHT_AVAILABLE:
+            self._start_error = "Playwright not installed (`pip install playwright` + `playwright install firefox`)"
+            self._ready.set()
+            return
+        self._start_phase = "profile"
+        self._choose_profile()
+        self._seed_s = time.perf_counter() - t_start
+        self._phase_s["profile"] = self._seed_s
+
+        self._gen += 1
+        gen, q = self._gen, queue.Queue()
+        self._req_q = q
+        self._thread = threading.Thread(
+            target=self._run, args=(gen, q), daemon=True, name="BrowserSession"
+        )
+        self._thread.start()
+
+    def _await_start(self, ready, gen, t0):
+        """Wait (no lock held) for the start of generation ``gen``. A start
+        that is replaced or closed meanwhile ends the wait (the caller then
+        sees the new state); past the cap: BrowserStarting with the slow
+        phase logged."""
+        now = time.monotonic()
+        deadline = max(t0 + START_WAIT_CAP_S, now + START_RECHECK_S)
+        waited_from = now
+        while not ready.wait(timeout=min(0.5, max(0.0, deadline - time.monotonic()))):
+            if self._gen != gen or self._thread is None:
+                return
+            thread = self._thread
+            if thread is not None and not thread.is_alive() and not ready.is_set():
+                return                               # crashed: _call reports _start_error
+            if time.monotonic() >= deadline:
+                elapsed = time.monotonic() - t0
+                phase = self._start_phase or "?"
+                done = " ".join(f"{k} {v:.2f}s" for k, v in self._phase_s.items())
+                print(f"[Browser] still starting after {elapsed:.1f}s (waited "
+                      f"{time.monotonic() - waited_from:.1f}s; slow phase: {phase}"
+                      + (f"; done: {done}" if done else "") + ")")
+                raise BrowserStarting(elapsed, phase)
+        if time.monotonic() - waited_from > 1 and self._page is not None:
+            print(f"[Browser] waited {time.monotonic() - waited_from:.1f}s for the start "
+                  "in progress")
 
     def _retry_failed_start(self):
-        """A failed start never sticks: a start that timed out but is still
-        running gets one more wait; a crashed one is cleared so this call
-        starts the browser again."""
+        """A failed start never sticks: a crashed one is cleared so this call
+        starts the browser again (a slow one is never an error: it is waited
+        for, ``_await_start``)."""
         if self._thread.is_alive():
-            if self._ready.wait(timeout=START_TIMEOUT) and self._page is not None:
+            if self._ready.is_set() and self._page is not None:
                 self._start_error = ""
                 print("[Browser] start finished after the timeout")
             return
@@ -1649,9 +1705,12 @@ class BrowserSession:
         ctx = None
         try:
             t0 = time.perf_counter()
+            self._start_phase = "driver"
             os.makedirs(self.profile_dir, exist_ok=True)
             with sync_playwright() as p:
                 t1 = time.perf_counter()
+                self._phase_s["driver"] = t1 - t0
+                self._start_phase = "launch"
                 ctx = p.firefox.launch_persistent_context(
                     self.profile_dir,
                     headless=self.headless,
@@ -1661,6 +1720,8 @@ class BrowserSession:
                     firefox_user_prefs=dict(self.FIREFOX_PREFS),
                 )
                 t2 = time.perf_counter()
+                self._phase_s["launch"] = t2 - t1
+                self._start_phase = "page"
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 try:
                     ctx.on("page", lambda pg: self._on_new_page(pg, gen))
@@ -1677,9 +1738,17 @@ class BrowserSession:
                 print("[Browser] Firefox started" + (f" (profile: {self.profile_dir})"
                                                      if verbose_logs() else ""))
                 # Numbers only: seed copy, Playwright driver, Firefox launch, first page.
+                if gen == self._gen:
+                    self._phase_s["page"] = time.perf_counter() - t2
+                    self._start_phase = ""
                 print(f"[Browser] start phases: seed {getattr(self, '_seed_s', 0.0):.2f}s "
                       f"driver {t1 - t0:.2f}s launch {t2 - t1:.2f}s "
                       f"page {time.perf_counter() - t2:.2f}s")
+                total = time.monotonic() - (getattr(self, "_start_t0", 0.0) or time.monotonic())
+                if total > START_TIMEOUT and gen == self._gen:
+                    slow = max(self._phase_s, key=self._phase_s.get) if self._phase_s else "?"
+                    print(f"[Browser] slow start: {total:.1f}s, slowest phase {slow} "
+                          f"{self._phase_s.get(slow, 0.0):.2f}s")
 
                 while True:
                     item = q.get()
@@ -1797,9 +1866,11 @@ class BrowserSession:
     def _call(self, fn, timeout=DEFAULT_ACTION_TIMEOUT):
         """Run fn on the worker. A closed error restarts the browser only when
         it is really gone (``_gone_reason``), once per start: a second caller
-        that hit the same dead browser reuses the first one's restart."""
+        that hit the same dead browser reuses the first one's restart. A start
+        in progress is waited for first, with no lock held."""
+        self.ensure_started()
         with self._life:
-            self.ensure_started()
+            self.ensure_started()             # at once unless closed meanwhile
             if self._start_error:
                 raise RuntimeError(self._start_error)
             gen = self._gen

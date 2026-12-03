@@ -124,7 +124,15 @@ ALLOWED_LOG_LINES = [re.compile(p) for p in (
     r"\[Task\] ended without an answer -- told the user \(\w+\)",
     r"\[Browser\] (start phases: seed [\d.]+s driver [\d.]+s launch [\d.]+s page [\d.]+s"
     r"|start timed out after [\d.]+s|start finished after the timeout"
-    r"|previous start failed -- starting again)",
+    r"|previous start failed -- starting again"
+    r"|still starting after [\d.]+s \(waited [\d.]+s; slow phase: \w+(; done:( \w+ [\d.]+s)+)?\)"
+    r"|slow start: [\d.]+s, slowest phase \w+ [\d.]+s"
+    r"|waited [\d.]+s for the start in progress"
+    r"|prestart: (started|skipped \(\w+(-\w+)*\)))",
+    r"\[TTS\] edge-tts (certificate|connection) error \(\w+\) -- no retry; using pyttsx3 "
+    r"for the next \d+ min",
+    r"\[TypeCheck\] (confirmed|mismatch|unconfirmed) \(\w+(-\w+)*\)",
+    r"\[URLCheck\] (unverified|allowed after a resend|verified)( \(\w+(-\w+)*\))?",
     r"\[TypeText\] clipboard (busy|denied) holder=(self|other|unknown)( code=\d+)?",
     r"\[TypeText\] clipboard breaker (open|closed)",
 )]

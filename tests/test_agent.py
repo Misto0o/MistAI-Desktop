@@ -493,6 +493,10 @@ PLAY_TASK = "Mist, play lofi hip hop on YouTube"
 VIDEO_URL = "https://www.youtube.com/watch?v=EEEEEEEEEEE"
 RESOLVED = {"action": "resolve_video", "parameter": "lofi hip hop"}
 OPENED = {"action": "open_url", "parameter": VIDEO_URL}
+# What resolve_video really returns: the watch URL (so the URL CHECK finds it).
+RESOLVED_RESULT = _result("resolve_video", f"Found: {VIDEO_URL}. Next: browser_navigate {VIDEO_URL}")
+# A play task whose URL the user gave.
+PLAY_TASK_WITH_URL = f"{PLAY_TASK}: {VIDEO_URL}"
 
 
 def _open_result(verified=None):
@@ -510,7 +514,7 @@ def test_the_reported_bug_an_unverified_open_never_ends_in_a_plain_done(monkeypa
         RESOLVED, OPENED,
         {"action": "done", "speech": "Playing lofi radio."},
         {"action": "done", "speech": "Playing lofi radio now."},
-    ], results={"open_url": _open_result()}, task=PLAY_TASK)
+    ], results={"open_url": _open_result(), "resolve_video": RESOLVED_RESULT}, task=PLAY_TASK)
     assert [c[0] for c in calls] == ["resolve_video", "open_url"]
     check = next(o for o in obs if "Before finishing" in o)
     assert sum("Before finishing" in o for o in obs) == 1
@@ -551,7 +555,7 @@ def test_a_measured_playing_video_costs_no_extra_call(monkeypatch):
     out, _, _, obs, spoken = _input_repeat_and_done_check_run(
         monkeypatch, [RESOLVED, {"action": "browser_navigate", "parameter": VIDEO_URL},
                       {"action": "done", "speech": "Playing it."}],
-        task=PLAY_TASK, extra=_mist_browser(PLAYING))
+        results={"resolve_video": RESOLVED_RESULT}, task=PLAY_TASK, extra=_mist_browser(PLAYING))
     assert out["success"] and spoken == ["Playing it."]
     assert not any("Before finishing" in o for o in obs)
 
@@ -565,7 +569,7 @@ def test_the_reported_bug_a_skeleton_page_is_never_called_playing(monkeypatch, c
         {"action": "analyze_screen", "parameter": "is the video playing?"},
         {"action": "done", "speech": "Now playing lofi radio."},
         {"action": "done", "speech": "Now playing lofi radio."},
-    ], task=PLAY_TASK, extra=_mist_browser(PAUSED))
+    ], results={"resolve_video": RESOLVED_RESULT}, task=PLAY_TASK, extra=_mist_browser(PAUSED))
     check = next(o for o in obs if "Before finishing" in o)
     assert "MEDIA CHECK" in check and "NOT playing" in check and "paused=true" in check
     assert "A screen read or a title cannot prove playback" in check
@@ -581,7 +585,7 @@ def test_after_the_media_reminder_starting_playback_is_accepted(monkeypatch):
         {"action": "done", "speech": "Playing it."},
         {"action": "browser_press_key", "parameter": "k"},
         {"action": "done", "speech": "Playing it now."},
-    ], task=PLAY_TASK, extra=_mist_browser(PAUSED, PLAYING))
+    ], task=PLAY_TASK_WITH_URL, extra=_mist_browser(PAUSED, PLAYING))
     assert calls[-1] == ("browser_press_key", "k") and spoken == ["Playing it now."]
     assert sum("MEDIA CHECK" in o for o in obs) == 1
 
@@ -591,7 +595,7 @@ def test_an_honest_loaded_but_not_playing_done_is_left_alone(monkeypatch):
     out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
         {"action": "browser_navigate", "parameter": VIDEO_URL},
         {"action": "done", "speech": honest},
-    ], task=PLAY_TASK, extra=_mist_browser(PAUSED))
+    ], task=PLAY_TASK_WITH_URL, extra=_mist_browser(PAUSED))
     assert spoken == [honest] and not any("Before finishing" in o for o in obs)
 
 
@@ -602,7 +606,8 @@ def test_playback_in_the_users_own_browser_is_never_claimed_unmeasured(monkeypat
         RESOLVED, OPENED,
         {"action": "done", "speech": "Playing it."},
         {"action": "done", "speech": "Playing it."},
-    ], results={"open_url": _open_result(verified=True)}, task=PLAY_TASK)
+    ], results={"open_url": _open_result(verified=True), "resolve_video": RESOLVED_RESULT},
+        task=PLAY_TASK)
     check = next(o for o in obs if "Before finishing" in o)
     assert "MEDIA CHECK: nothing measured playback" in check
     assert spoken == [f"Playing it. {MEDIA_UNCONFIRMED_SPEECH}"]
@@ -750,6 +755,106 @@ def test_page_unread_state_rules():
     assert f(True, "EXACT UI TEXT ...", read=True) is False             # any page/screen read
 
 
+# -- URL CHECK: an address that came from nowhere is flagged before it opens -------
+
+def test_url_check_finds_made_up_parts_and_never_counts_local_paths():
+    from core.agent import url_corpus as c, url_unsourced_parts as u
+    # The reported run: a GitHub URL built from the Windows user name.
+    k = c("open my MistAI repo on GitHub", "", r"Explorer: C:\Users\someone\Documents", [])
+    assert u("https://github.com/someone/MistAI", k) == ["path", "someone"]
+    assert u("github.com", k) == []                              # the site is named
+    assert u("https://gitlab.com/", k) == ["host", "gitlab.com"]
+    # The real address seen in a result (git remote -v) is sourced, any spelling.
+    k = c("open my repo", "", "", ["origin https://github.com/Owner0/MistAI.git (fetch)"])
+    assert u("https://github.com/Owner0/MistAI", k) == []
+    assert u("http://www.GitHub.com/owner0/mistai/", k) == []
+    # Bare known sites need only the site named; paths need every word sourced.
+    k = c("search YouTube for cats")
+    assert u("youtube.com", k) == [] and u("https://www.youtube.com/results?search_query=cats", k) == [
+        "path", "results"]
+    assert u("bbc.co.uk", c("open the BBC")) == [] and u("x.com", c("use box.com")) == ["host", "x.com"]
+    assert u("about:blank", c("")) == []
+
+
+def test_a_made_up_url_is_flagged_once_then_runs_if_sent_again(monkeypatch, capsys):
+    bad = "https://github.com/someone/MistAI"
+    out, _, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "browser_navigate", "parameter": bad},
+        {"action": "browser_navigate", "parameter": bad},
+        {"action": "done", "speech": "Opened it."},
+    ], task="open my MistAI repo on GitHub")
+    assert calls == [("browser_navigate", bad)]                 # the first was not run
+    note = obs[0]
+    assert "URL CHECK: browser_navigate was NOT run" in note and "'someone'" in note
+    assert "browser_search" in note
+    log = capsys.readouterr().out
+    assert "[URLCheck] unverified (path)" in log, log
+    assert "[URLCheck] allowed after a resend" in log, log
+
+
+def test_a_sourced_url_runs_at_once(monkeypatch, capsys):
+    out, _, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "open_url", "parameter": "youtube.com"},
+        {"action": "done", "speech": "Opened it."},
+    ], task="open YouTube in my browser")
+    assert calls == [("open_url", "youtube.com")]
+    assert "[URLCheck]" not in capsys.readouterr().out
+
+
+def test_the_grounding_rule_forbids_made_up_urls():
+    import inspect
+    src = inspect.getsource(AgentLoop._build_system)
+    assert "never make up a URL" in src and "browser_search for it or say you don't know" in src
+
+
+# -- TYPE CHECK: typed text that did not read back as typed ------------------------
+
+def test_a_type_mismatch_gets_one_reminder_then_the_speech_says_so(monkeypatch, capsys):
+    from core.agent import TYPE_MISMATCH_SPEECH
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "type_text", "parameter": "a long essay"},
+        {"action": "done", "speech": "I wrote the essay in Notepad."},
+        {"action": "done", "speech": "I wrote the essay in Notepad."},
+    ], extra={"last_type_check": ("mismatch", "length")}, task="write an essay in notepad")
+    check = next(o for o in obs if "Before finishing" in o)
+    assert "TYPE CHECK" in check and "does NOT match" in check
+    assert spoken == [f"I wrote the essay in Notepad. {TYPE_MISMATCH_SPEECH}"]
+    log = capsys.readouterr().out
+    assert "[DoneCheck] reminder sent (typed text mismatch)" in log and "essay" not in log
+
+
+def test_an_unreadable_field_needs_an_honest_done_but_not_a_non_text_focus(monkeypatch):
+    from core.agent import TYPE_UNCONFIRMED_SPEECH
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "type_text", "parameter": "hello"},
+        {"action": "done", "speech": "Typed it."},
+        {"action": "done", "speech": "Typed it."},
+    ], extra={"last_type_check": ("unconfirmed", "unreadable")}, task="type hello in notepad")
+    assert spoken == [f"Typed it. {TYPE_UNCONFIRMED_SPEECH}"]
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "type_text", "parameter": "37*23"},
+        {"action": "done", "speech": "Typed it."},
+    ], extra={"last_type_check": ("unconfirmed", "not-a-text-field")}, task="type 37*23")
+    assert spoken == ["Typed it."] and not any("Before finishing" in o for o in obs)
+
+
+def test_a_confirmed_type_or_a_later_read_needs_no_type_reminder(monkeypatch):
+    out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "type_text", "parameter": "hello"},
+        {"action": "done", "speech": "Typed it."},
+    ], extra={"last_type_check": ("confirmed", "document")}, task="type hello in notepad")
+    assert spoken == ["Typed it."] and not any("Before finishing" in o for o in obs)
+    from core.agent import AgentLoop
+    f = AgentLoop._typed_state_after
+    assert f(None, "type_text", True, ("mismatch", "ends")) == "mismatch"
+    assert f("mismatch", "read_screen_text", True, None) is None
+    assert f("mismatch", "press_key", True, None) == "mismatch"
+    assert f("mismatch", "type_text", False, ("confirmed", "edit")) == "mismatch"
+    assert f("mismatch", "type_text", True, ("confirmed", "edit")) is None
+    assert f(None, "type_text", True, ("unconfirmed", "timeout")) == "unconfirmed"
+    assert f(None, "type_text", True, ("unconfirmed", "password")) is None
+
+
 def test_the_evidence_rule_names_page_not_read():
     import inspect
     import core.agent as agent_mod
@@ -762,7 +867,7 @@ def test_an_honest_unconfirmed_done_is_left_alone(monkeypatch):
     honest = "I sent it to your browser but couldn't confirm it is showing."
     out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
         RESOLVED, OPENED, {"action": "done", "speech": honest},
-    ], results={"open_url": _open_result()}, task=PLAY_TASK)
+    ], results={"open_url": _open_result(), "resolve_video": RESOLVED_RESULT}, task=PLAY_TASK)
     assert spoken == [honest] and not any("Before finishing" in o for o in obs)
 
 
@@ -779,7 +884,7 @@ def test_play_with_no_page_reached_gets_the_reminder(monkeypatch):
 def test_an_unverified_open_needs_honesty_whatever_the_task_wording(monkeypatch):
     out, _, _, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
         OPENED, {"action": "done", "speech": "Done."}, {"action": "done", "speech": "Done."},
-    ], results={"open_url": _open_result()}, task="the lofi video in my browser please")
+    ], results={"open_url": _open_result()}, task=f"the lofi video in my browser please: {VIDEO_URL}")
     assert sum("Nothing confirms" in o for o in obs) == 1
     assert "couldn't confirm" in spoken[0]
 
@@ -2535,12 +2640,12 @@ STATES = {
 # selection, no delete), paid for by dropping the move/copy parenthetical that only
 # repeated the move_files / copy_files menu lines.
 PROMPT_HASHES = {
-    "plain": "a5051297934c65e559588f9de9a20112a73f976794b9052effb948aee3bc0555",
-    "project": "6b9e4657a1524e44bf51b2226a0739c16cd2b5ceb4d24435a67ca8461c9edd29",
-    "long-screen": "386b8b351617ebbfa9f44515b45d410c40a5abdd97dbeef7b21e6c98fa25d2ea",
-    "hints-and-conversation": "4f0b041abfe9cfc8ffe60c8c67b3ccdbbfecf2495d12a66d786efed993fbf123",
+    "plain": "35f8425abeb47bccc6a7586ab23203ed070d9b2532bcab6d5f198891f35a6648",
+    "project": "e45eb75f717430cb7d075e1dbe4cde15c520ea7f4608d32ad1d1c493ff6bea61",
+    "long-screen": "e6cab3985d2097807f6e60ff04d1645c251c8dcf7343e5307d6a43119135c50f",
+    "hints-and-conversation": "731769c9cc36a0b0dbf0339dc20cfe4ad8e7fd95c659017c4ee069b3eea034b3",
 }
-PLAIN_LENGTH = 16333            # 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16534            # 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================
@@ -3188,9 +3293,9 @@ def _failing(action):
     return lambda param: _result(action, f"{action} could not do {param}", success=False)
 
 
-def _repeat_run(monkeypatch, replies, results, extra=None):
+def _repeat_run(monkeypatch, replies, results, extra=None, task="task"):
     return _input_repeat_and_done_check_run(monkeypatch, replies + [INPUT_REPEAT_AND_DONE_CHECK_DONE],
-                                            results=results, extra=extra)
+                                            results=results, extra=extra, task=task)
 
 
 def test_a_browser_tool_failing_twice_gets_the_element_list_advice_then_is_blocked(monkeypatch):
@@ -3397,7 +3502,8 @@ def test_navigating_back_is_allowed_once_the_page_has_moved(monkeypatch):
     replies = [{"action": "browser_navigate", "parameter": "example.org"},
                {"action": "browser_click", "parameter": "3"},
                {"action": "browser_navigate", "parameter": "example.org"}]
-    _, _, calls, obs, _ = _repeat_run(monkeypatch, replies, results, extra={"browser": b})
+    _, _, calls, obs, _ = _repeat_run(monkeypatch, replies, results, extra={"browser": b},
+                                 task="open example.org")
     assert [c[0] for c in calls].count("browser_navigate") == 2
     assert "ALREADY succeeded" not in obs[2]
 
@@ -3406,7 +3512,8 @@ def test_navigating_again_to_the_page_already_open_is_still_refused(monkeypatch)
     b, results = _nav_browser()
     replies = [{"action": "browser_navigate", "parameter": "example.org"},
                {"action": "browser_navigate", "parameter": "example.org"}]
-    _, _, calls, obs, _ = _repeat_run(monkeypatch, replies, results, extra={"browser": b})
+    _, _, calls, obs, _ = _repeat_run(monkeypatch, replies, results, extra={"browser": b},
+                                 task="open example.org")
     assert [c[0] for c in calls] == ["browser_navigate"]
     assert "ALREADY succeeded earlier in this phase" in obs[1]
 

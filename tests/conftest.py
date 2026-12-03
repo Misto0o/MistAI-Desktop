@@ -39,6 +39,15 @@ def _guard_and_audit_isolated(monkeypatch, tmp_path):
         monkeypatch.setattr(guard, "read_ui_context", lambda *a, **k: guard.UIContext())
     except Exception:
         pass
+    # type_text's read-back (click_handler TYPE CHECK) reads the real focused
+    # control: None = no reader, so no TYPE CHECK sentence. Type-check tests
+    # patch it with their own reads.
+    try:
+        import core.click_handler as ch
+
+        monkeypatch.setattr(ch, "read_focused_text", lambda *a, **k: None)
+    except Exception:
+        pass
     api_mod = sys.modules.get("core.api")
     if api_mod is not None and hasattr(api_mod.Api, "_guard_prepare"):
         monkeypatch.setattr(api_mod.Api, "_guard_prepare", lambda self, action: None)

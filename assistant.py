@@ -76,6 +76,9 @@ def main():
     # open_app's Start-apps list (Get-StartApps, ~3 s): read in the
     # background so startup does not wait and lookups take milliseconds.
     api.start_apps.preload()
+    # Settings "Start Mist's browser early" (default off): MistAI's Firefox
+    # starts in the background once the app has been idle a little while.
+    api.prestart_browser_when_idle()
     window = webview.create_window(
         f"MistAI v{VERSION}",
         html=HTML,

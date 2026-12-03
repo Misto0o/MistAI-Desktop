@@ -779,6 +779,19 @@ def browser_seed_profile_enabled(saved=None):
     return _env_or_saved("MISTAI_BROWSER_SEED_PROFILE", saved)
 
 
+# Settings > Browser sign-ins "Start Mist's browser early" (profile
+# "browser_prestart", default off; MISTAI_BROWSER_PRESTART overrides): after
+# launch, once MistAI has been idle for BROWSER_PRESTART_DELAY_S, its browser
+# is started in the background, so the first browser step on a slow PC does
+# not wait for Firefox (Api.prestart_browser_when_idle).
+BROWSER_PRESTART_DELAY_S = 20
+
+
+def browser_prestart_enabled(saved=None):
+    """MISTAI_BROWSER_PRESTART, else the saved Settings value (default off)."""
+    return _env_or_saved("MISTAI_BROWSER_PRESTART", saved)
+
+
 PANEL_ANCHORS = ("top-right", "top-left", "top-center",
                  "bottom-right", "bottom-left")   # also the fallback order
 

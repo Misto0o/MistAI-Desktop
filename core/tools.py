@@ -438,7 +438,7 @@ SPECS = dict(
         # -- Typing / keys -------------------------------------------------------
         _T(
             "type_text", requires_focus=True, base_confidence=0.85, categories=("type",),
-            result_chars=CONTROL_LIST_RESULT_CHARS,
+            result_chars=CONTROL_LIST_RESULT_CHARS, verifier="text_landed",
         ),
         _T(
             "type_search",
