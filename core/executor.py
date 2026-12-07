@@ -508,6 +508,21 @@ class Executor:
         api.last_result_text = ""
         t_handler = time.perf_counter()
 
+        # Stop pressed while the handler ran: no settle, control list,
+        # verification or fallback; the loop ends at its next check.
+        stop = getattr(api, "_stop_requested", None)
+        if stop is not None and getattr(stop, "is_set", lambda: False)():
+            print(f"[Executor] {action} returned after Stop -- no settle, verify or fallback")
+            res = ExecutionResult(
+                action=action, parameter=param, success=ok,
+                confidence=self._confidence(spec, action, "direct", ok, None),
+                method="direct", verified=None, detail=detail,
+                duration=round(time.time() - t0, 2), escalated_from=rerouted_from,
+            )
+            self._finalize(res, spec)
+            self._audit(res, decision, outcome)
+            return res
+
         # Settle from tool metadata (replaces AgentLoop._smart_settle) --
         # the UI must catch up BEFORE verification looks at ground truth.
         settle_after(api, action, param, spec, reg.settle(action))

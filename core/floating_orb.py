@@ -987,7 +987,11 @@ def task_outcome(result):
 def task_finished(api, result):
     """The finished signal for a task's result (None: it raised)."""
     outcome, reason = task_outcome(result)
-    orb_signal(api, "finished", outcome=outcome, reason=reason)
+    # An unfinished task's progress summary goes to the answer panel.
+    summary = (str(result.get("speech") or "") if isinstance(result, dict)
+               and result.get("summary") and not result.get("success") else "")
+    orb_signal(api, "finished", outcome=outcome, reason=reason,
+               **({"summary": summary} if summary else {}))
 
 
 # ============================================================
@@ -1202,6 +1206,8 @@ class OrbBridge:
                 out["fast"] = True            # pointing: poll fast so the pulse is on time
         if out["state"] in LEVEL_STATES:
             out["level"] = state_level(self._api, out["state"])
+        if getattr(self._api, "wake_word_active", False):
+            out["wake"] = True                # the wake loop listens: the rim shows it
         return out
 
     def grab(self, on):
@@ -2064,6 +2070,9 @@ class FloatingOrb:
         self.click_through = False
         self._cur_target = None   # this tick's target dict or None
         self._logged_target = None
+        self._pending_target = None   # (key, since) waiting to be stable
+        self._target_log_now = False  # a step just ran: its first change is logged at once
+        self._target_flips = 0        # changes not logged since the last target line
         self.panels = None        # OrbPanels (TASK PANELS) once used
         self.aborted = False      # the task failed, paused or was stopped
         self._was_busy = False
@@ -2097,6 +2106,7 @@ class FloatingOrb:
         self._drift_quiet_logged = False   # "drift quiet" printed, "drift resumed" not yet
         self._fs = FullscreenWatch(self._fullscreen_facts)
         self.fs_hidden = False             # hidden because a fullscreen app is in front
+        self._note_req = None              # a Welcome home recap waiting for the next tick
 
     TICK_S = 0.25
     GRAB_MAX_S = 30.0         # a grab whose release never arrived expires
@@ -2445,17 +2455,41 @@ class FloatingOrb:
         target["element"] = self._element_rect(rect, scale)
         return target, ("maximized-element" if target["element"] else "maximized-edge")
 
+    # The task's first target, and the first change after each step, are
+    # logged at once; any other change (the re-checks between steps flapping)
+    # only once it has held for TARGET_LOG_STABLE_S, with the number of
+    # short-lived changes skipped meanwhile.
+    TARGET_LOG_STABLE_S = 0.5
+
     def _log_target(self, target, why):
         key = (why, target and target["rect"], target and target["element"])
-        if key != self._logged_target:
-            self._logged_target = key
-            if target:
-                l, t, r, b = target["rect"]
-                el = target["element"]
-                el_txt = f" element {el[0]},{el[1]},{el[2]},{el[3]}" if el else ""
-                print(f"[FloatingOrb] target {why} rect {l},{t},{r},{b}{el_txt}")
-            else:
-                print(f"[FloatingOrb] target none ({why})")
+        if key == self._logged_target:
+            if self._pending_target is not None:
+                self._pending_target = None
+                self._target_flips += 1             # it went back: a skipped flap
+            return
+        if self._logged_target is not None and not self._target_log_now:
+            now = self._clock()
+            pend = self._pending_target
+            if pend is None or pend[0] != key:
+                if pend is not None:
+                    self._target_flips += 1
+                self._pending_target = (key, now)
+                return
+            if now - pend[1] < self.TARGET_LOG_STABLE_S:
+                return
+        self._pending_target = None
+        self._target_log_now = False
+        self._logged_target = key
+        flips, self._target_flips = self._target_flips, 0
+        flips_txt = f" ({flips} short change{'s' if flips != 1 else ''} skipped)" if flips else ""
+        if target:
+            l, t, r, b = target["rect"]
+            el = target["element"]
+            el_txt = f" element {el[0]},{el[1]},{el[2]},{el[3]}" if el else ""
+            print(f"[FloatingOrb] target {why} rect {l},{t},{r},{b}{el_txt}{flips_txt}")
+        else:
+            print(f"[FloatingOrb] target none ({why}){flips_txt}")
 
     def _here_scale(self):
         try:
@@ -2555,6 +2589,7 @@ class FloatingOrb:
                 # (the foreground can change a moment later, e.g. a launch).
                 self._acted = True
                 self._last_action = str(data.get("action", ""))
+                self._target_log_now = True          # the step's own change: logged at once
                 self._fast_until = time.monotonic() + self.LAUNCH_POLL_S
             if name == events.AGENT_STEP:
                 self._cancel_tour()                  # the next real action or "done"
@@ -2686,20 +2721,42 @@ class FloatingOrb:
             self._logged_dock = self.dock
             print(f"[FloatingOrb] dock {self.dock or 'none'} size {goal[2]} (retarget)")
 
+    # ------------------------------------------------------------
+    # WELCOME HOME NOTE
+    # ------------------------------------------------------------
+
+    def show_note(self, text):
+        """Show a Welcome home recap in the "note" panel (text only, closable,
+        gone after NOTE_S). Works with Task panels off (then only the note
+        shows); applied on the next tick, so it follows the fullscreen hide.
+        Nothing while the orb is hidden. Never logged."""
+        if self.visible and text:
+            self._note_req = str(text)[:NOTE_MAX_CHARS]
+            self._kick.set()
+
     def _sync_panels(self, busy):
         """Task panels (Settings "Task panels"): created on first use, placed
-        beside the orb away from the target, hidden when the option is off."""
+        beside the orb away from the target, hidden when the option is off
+        (a Welcome home note still shows then, alone)."""
         try:
             on = bool(self._api.orb_option("orb_panels"))
         except Exception:
             on = False
+        note, self._note_req = self._note_req, None
+        only = None
+        model = getattr(self.panels, "model", None)
         if not on:
-            if self.panels is not None:
-                self.panels.hide_all()
-            return
+            showing = model is not None and model.visible("note", busy)
+            if not (note or showing):
+                if self.panels is not None:
+                    self.panels.hide_all()
+                return
+            only = NOTE_KINDS
         if self.panels is None:
 
             self.panels = OrbPanels(self._api, self._win)
+        if note and getattr(self.panels, "model", None) is not None:
+            self.panels.model.set_note(note)
         if self._cur_target:                          # the target's monitor
             t = self._cur_target
             rect, work, scale, maximized = t["rect"], t["work"], t["scale"], t["inside"]
@@ -2713,7 +2770,7 @@ class FloatingOrb:
             point = self.point_target[0]              # keep panels off the click target
         self.panels.update(self.square, rect, work, scale or self.scale, busy,
                            maximized=maximized, ended=self.aborted or self._stop_requested(),
-                           speaking=speaking, point=point)
+                           speaking=speaking, point=point, only=only)
 
     def _sync_click_through(self):
         """Click-through while flight is on and the agent acts, so the orb can
@@ -2760,6 +2817,7 @@ class FloatingOrb:
                 self._answer = None
                 self._busy_since = time.monotonic()
                 self._acted, self._last_action = False, ""
+                self._logged_target, self._pending_target, self._target_flips = None, None, 0
                 try:
                     self._pre_task_fg = self._win.foreground()
                 except Exception:
@@ -2958,10 +3016,16 @@ KINDS = ("steps", "answer")
 # Display-only status panels (no buttons): the open question with a hint, and
 # a failed task's plain-language reason. Stacked above the task panels.
 STATUS_KINDS = ("waiting", "error")
-ALL_KINDS = STATUS_KINDS + KINDS
+# A message without a task (Welcome home's recap): text only, closable, shown
+# NOTE_S, kept apart from the task panels' state (a task starting or an answer
+# expiring does not clear it).
+NOTE_KINDS = ("note",)
+ALL_KINDS = STATUS_KINDS + NOTE_KINDS + KINDS
 SIZES = {"steps": (240, 176), "answer": (280, 140),
-         "waiting": (280, 92), "error": (260, 76)}   # logical px
+         "waiting": (280, 92), "error": (260, 76), "note": (300, 96)}   # logical px
 ANSWER_S = 8.0
+NOTE_S = 20.0
+NOTE_MAX_CHARS = 400
 MAX_STEPS = 8
 CORNER = 12                  # logical px
 PANEL_BACKGROUND = "#161c26"  # = the page's panel colour, so nothing else shows
@@ -3016,7 +3080,16 @@ class PanelModel:
         self._lock = threading.Lock()
         self._clock = clock
         self._categories = categories or (lambda action: ())
+        self.note = ""                # Welcome home's recap (NOTE_KINDS); not reset by tasks
+        self.note_at = None
+        self.note_closed = False
         self.reset()
+
+    def set_note(self, text):
+        with self._lock:
+            self.note = str(text or "")[:NOTE_MAX_CHARS]
+            self.note_at = self._clock()
+            self.note_closed = False
 
     def reset(self):
         with self._lock:
@@ -3070,7 +3143,15 @@ class PanelModel:
                 self.waiting = None
         elif sig == "finished":
             self.waiting = None
-            if data.get("outcome") == "error":
+            if data.get("summary"):
+                # Unfinished (stop, step cap, failed call): the progress
+                # summary in the answer panel instead of the error panel.
+                self.answer = str(data["summary"])
+                self.answer_at = self._clock()
+                self.ended = False
+                self.closed.discard("answer")
+                self.error, self.error_at = "", None
+            elif data.get("outcome") == "error":
                 self.error = ERROR_REASONS.get(str(data.get("reason") or ""),
                                                ERROR_REASONS["failed"])
                 self.error_at = self._clock()
@@ -3095,6 +3176,9 @@ class PanelModel:
             return bool(self.waiting) and not self.ended
         if kind == "error":
             return bool(self.error) and self._clock() - self.error_at <= ERROR_S
+        if kind == "note":
+            return (bool(self.note) and not self.note_closed
+                    and self._clock() - self.note_at <= NOTE_S)
         if self.ended or kind in self.closed or self.expired():
             return False
         if kind == "answer":
@@ -3111,11 +3195,16 @@ class PanelModel:
                 return {"kind": kind, "text": w.get("text", ""), "hint": w.get("hint", "")}
             if kind == "error":
                 return {"kind": kind, "text": self.error}
+            if kind == "note":
+                return {"kind": kind, "text": self.note}
             return {"kind": kind, "text": self.answer}
 
     def close(self, kind):
         with self._lock:
-            self.closed.add(kind)
+            if kind == "note":
+                self.note_closed = True
+            else:
+                self.closed.add(kind)
 
 
 # ============================================================
@@ -3362,7 +3451,7 @@ class OrbPanels:
         return aw, ah
 
     def update(self, orb, target_rect, work, scale, busy, maximized=False, ended=False,
-               speaking=False, point=None):
+               speaking=False, point=None, only=None):
         """Show, place or hide the panels for this tick: at this task's anchor
         of ``work`` (the target's monitor, else the primary; chosen once per
         task), off the click target ``point`` when possible; a panel the user
@@ -3380,7 +3469,8 @@ class OrbPanels:
             if self.model.expired() and not busy:
                 self.model.reset()
             self._work = tuple(work)
-            kinds = [k for k in ALL_KINDS if self.model.visible(k, busy)]
+            kinds = [k for k in ALL_KINDS
+                     if (only is None or k in only) and self.model.visible(k, busy)]
             sizes = [tuple(round(v * scale) for v in SIZES[k]) for k in kinds]
             spots = self._layout(kinds, sizes, work, scale, target_rect, maximized, orb, point)
             for kind, (w, h) in zip(kinds, sizes):

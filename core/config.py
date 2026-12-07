@@ -93,6 +93,7 @@ import sys
 import os
 import re
 import difflib
+import threading
 import unicodedata
 import urllib.parse
 
@@ -152,6 +153,121 @@ def model_failover_line(label, model, status, next_model):
 
 
 # ============================================================
+# PROVIDER HEALTH (failure categories, key breaker, all-failed)
+# ============================================================
+# A provider is one route of the model chain: a model at the primary URL
+# ("Nova", "Flux") or at the fallback URL ("Nova (fallback URL)"). Every LLM
+# call site (agent, planner/router, hotkey) logs a failed route with a
+# category (key rejected 401/403, rate limit 429, server error 5xx, timeout,
+# network, HTTP error), never a key, URL or body. A route that rejected the
+# key is skipped for the rest of the session (logged once; a new key in
+# Settings clears it). A 5xx from the first route is retried once after
+# SERVER_RETRY_BACKOFF_S before the next route. When every route failed the
+# user hears MODEL_SERVICE_DOWN_SPEECH (KEY_REJECTED_SPEECH when every one
+# rejected the key); the network sentence stays for network failures.
+
+SERVER_RETRY_BACKOFF_S = 1.0
+MODEL_SERVICE_DOWN_SPEECH = "My model service isn't answering. Try again in a minute."
+KEY_REJECTED_SPEECH = ("My model service rejected the API key. Check the key in Settings, "
+                       "then try again.")
+
+
+def provider_name(model, fallback_url=False):
+    name = MODEL_LABELS.get(model, model)
+    return f"{name} (fallback URL)" if fallback_url else name
+
+
+def failure_kind(status=None, exc=None):
+    """The category of one failed call: "key rejected", "rate limit",
+    "server error", "timeout", "network" or "HTTP error"."""
+    if exc is not None:
+        import requests as _rq
+
+        if isinstance(exc, (_rq.exceptions.Timeout, TimeoutError)):
+            return "timeout"
+        return "network"
+    if status in (401, 403):
+        return "key rejected"
+    if status == 429:
+        return "rate limit"
+    if isinstance(status, int) and 500 <= status < 600:
+        return "server error"
+    return "HTTP error"
+
+
+class ProviderHealth:
+    """Session-wide: which routes rejected the key (skipped from then on)."""
+
+    def __init__(self):
+        self._rejected = set()
+        self._lock = threading.Lock()
+
+    def skip(self, name):
+        with self._lock:
+            return name in self._rejected
+
+    def failed(self, label, name, status=None, exc=None):
+        """Log one failed route with its category; a key rejection also
+        benches the route for the session (said once). Returns the kind."""
+        kind = failure_kind(status, exc)
+        code = f" ({status})" if status else ""
+        text = {"key rejected": f"rejected the key{code}",
+                "rate limit": f"is rate limited{code}",
+                "server error": f"had a server error{code}",
+                "timeout": "timed out",
+                "network": "could not be reached (network)"}.get(kind, f"failed{code}")
+        new = False
+        if kind == "key rejected":
+            with self._lock:
+                new = name not in self._rejected
+                self._rejected.add(name)
+        print(f"[{label}] {name} {text}"
+              + (" -- skipped for the rest of this session" if new else ""))
+        return kind
+
+    def reset(self):
+        with self._lock:
+            self._rejected.clear()
+
+
+PROVIDERS = ProviderHealth()
+
+
+def all_failed_speech(kinds):
+    """What the user hears when every route failed (kinds: their failure
+    categories, in order). KEY_REJECTED_SPEECH when every route rejected the
+    key; MODEL_SERVICE_DOWN_SPEECH when any had a server error or rejected the
+    key, or nothing could be tried; "" otherwise (rate limits or another HTTP
+    error: the backend's own message, describe_api_error; a network failure:
+    the network sentence)."""
+    kinds = [k for k in kinds if k]
+    if not kinds:
+        return MODEL_SERVICE_DOWN_SPEECH
+    if any(k in ("network", "timeout") for k in kinds):
+        return ""
+    if all(k == "key rejected" for k in kinds):
+        return KEY_REJECTED_SPEECH
+    if any(k in ("server error", "key rejected") for k in kinds):
+        return MODEL_SERVICE_DOWN_SPEECH
+    return ""
+
+
+def provider_chain_line(api_manager):
+    """One startup line: the routes in order and whether each is configured
+    (names and yes/no only, never the key or a URL)."""
+    try:
+        key = bool(getattr(api_manager, "has_key", False))
+        fallback = bool(api_manager.get_fallback_url())
+    except Exception:
+        key, fallback = False, False
+    chain = model_chain(DEFAULT_MODEL)
+    parts = [f"{provider_name(chain[0])} (primary URL, key {'yes' if key else 'no'})",
+             f"{provider_name(chain[0], True)} ({'configured' if fallback else 'not configured'})"]
+    parts += [f"{provider_name(m)} (primary URL)" for m in chain[1:]]
+    return "[Models] provider chain: " + " > ".join(parts)
+
+
+# ============================================================
 # ROUTER TIMEOUT
 # ============================================================
 
@@ -189,6 +305,14 @@ WAKE_ENERGY_MAX = 1500
 WAKE_RECAL_IDLE_S = 90         # re-calibrate after this long with no clip
 WAKE_RECAL_AFTER_FAILURES = 3  # ... or after this many untranscribable clips in a row
 WAKE_RECAL_RETRY_S = 30        # one retry this long after an out-of-band result
+# A recalibration forced by untranscribed clips (noise opened them) may raise
+# the threshold freely but lower it only slowly (at most WAKE_RECOVER_STEP of
+# the current one per calibration) and never below WAKE_FLOOR_SHARE of the
+# startup calibration. Real log: 311 -> 243 -> 211 -> 186, each after noise.
+WAKE_FLOOR_SHARE = 0.75
+WAKE_RECOVER_STEP = 0.10
+# "[Wake] N clips sent this session" every this many clips sent to speech-to-text.
+WAKE_CLIPS_LOG_EVERY = 10
 
 # Things Google STT actually returns when someone says "mist" / "mist ai".
 # The common English words ``miss`` and ``missed`` are deliberately NOT in
@@ -617,10 +741,11 @@ def opens_dialog(action, param):
 
 
 def single_shot_enabled():
-    """MISTAI_SINGLE_SHOT (default off): the router also says whether a task
-    is one deliverable; only its explicit yes for that same message skips the
-    planning call (anything else plans as before)."""
-    return env_flag("MISTAI_SINGLE_SHOT", False)
+    """MISTAI_SINGLE_SHOT (default on since 2026-12-06; 0 = off): the router
+    also says whether a task is one deliverable; only its explicit yes for
+    that same message skips the planning call (anything else plans as
+    before). Real logs: planning calls of 3-5 s that returned 1 node."""
+    return env_flag("MISTAI_SINGLE_SHOT", True)
 
 
 def router_via_agent():
@@ -1658,6 +1783,12 @@ PAGE_PROBLEM_MARK = "PAGE PROBLEM"
 PAGE_PROBLEM_MAX_CHARS = 3000
 CONSENT_PAGE_MAX_CHARS = 2500
 BLANK_PAGE_CHARS = 40
+# "sparse": a finished page with under SPARSE_PAGE_CHARS of text, at most
+# SPARSE_MAX_ELEMENTS things to click and no pictures/video/canvas (an empty
+# result, an error stub or a bot check): go back or pick another result
+# instead of reading it.
+SPARSE_PAGE_CHARS = 140
+SPARSE_MAX_ELEMENTS = 1
 # "incomplete": loading placeholders (skeleton/shimmer/placeholder boxes,
 # aria-busy) still covering this share of the viewport, at least this many,
 # on a page with less text than a loaded one (BrowserSession re-reads it for
@@ -1710,6 +1841,10 @@ _PAGE_PROBLEM_TEXT = {
               "no images or video",
               "browser_navigate to it once more; if it stays blank, tell the user (a screenshot "
               "will not show more)"),
+    "sparse": ("the page shows almost nothing ({reason}): likely an empty result, an error "
+               "page or a bot check",
+               "do not read it or wait on it; go back to the previous page or choose another "
+               "result"),
 }
 
 
@@ -1749,6 +1884,10 @@ def page_problem(url, title, text, interactive=None, ready_state="complete", med
             and not int(media) and len(text) < BLANK_PAGE_CHARS
             and str(ready_state or "") == "complete"):
         return "blank", "nothing on the page"
+    if (interactive is not None and int(interactive) <= SPARSE_MAX_ELEMENTS
+            and not int(media or 0) and len(text) < SPARSE_PAGE_CHARS
+            and str(ready_state or "") == "complete"):
+        return "sparse", f"{len(text)} characters of text, {int(interactive)} to click"
     return None
 
 
@@ -1945,10 +2084,12 @@ class APIKeyManager:
             print("[APIKey] API key loaded from environment.")
         else:
             print("[APIKey] No API key found in environment. Backend fallback enabled.")
+        print(provider_chain_line(self))
 
     def set_api_key(self, key):
         self._api_key = key
         print("[APIKey] API key updated.")
+        PROVIDERS.reset()          # a new key: routes that rejected the old one are tried again
 
     def use_backend(self, enabled):
         self._use_backend = enabled

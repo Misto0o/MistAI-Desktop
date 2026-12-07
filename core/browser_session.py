@@ -92,7 +92,7 @@ try:
 except ImportError:
     COOKIE_IMPORT_AVAILABLE = False
 
-from .config import verbose_logs
+from .config import SPARSE_PAGE_CHARS, verbose_logs
 
 
 # ============================================================
@@ -1173,6 +1173,14 @@ _verdict_is_loading = still_loading
 # starts with config.BROWSER_EMPTY_LIST_MARK, which the agent counts.
 
 EMPTY_WAIT_S = 4.0              # an empty list: wait this long for elements to appear
+# ...but only this long when the page's text is already under
+# config.SPARSE_PAGE_CHARS (a near-empty page: an error, an empty result or a
+# bot check rarely fills in; the page problem "sparse" says what to do).
+# A near-empty page (text under config.SPARSE_PAGE_CHARS) waits only this long
+# for elements, unless its few words say it is still loading/waiting: -1 then.
+TINY_PAGE_WAIT_S = 1.0
+_TEXT_LEN_JS = r"""() => { const t = ((document.body && document.body.innerText) || '').trim();
+  return /\b(loading|please wait|one moment|just a moment)\b/i.test(t) ? -1 : t.length; }"""
 LOADING_WAIT_S = 1.0            # a still-loading page: wait this long for it to settle
 SPARSE_TEXT_CHARS = 300         # one item beside this much text counts as empty
 EMPTY_EXCERPT_CHARS = 200
@@ -1591,6 +1599,11 @@ class BrowserSession:
         while not ready.wait(timeout=min(0.5, max(0.0, deadline - time.monotonic()))):
             if self._gen != gen or self._thread is None:
                 return
+            stop = getattr(self, "stop_fn", None)
+            if callable(stop) and stop():
+                # The start goes on in its own thread; this action ends now.
+                print("[Browser] start wait ended by Stop")
+                raise RuntimeError("stopped by the user while the browser was starting")
             thread = self._thread
             if thread is not None and not thread.is_alive() and not ready.is_set():
                 return                               # crashed: _call reports _start_error
@@ -2402,7 +2415,11 @@ class BrowserSession:
                         base = int(page.evaluate(_READY_JS).get("n") or 0)
                     except Exception:
                         base = 0
-                    self._wait_for_more(page, base, EMPTY_WAIT_S)
+                    try:
+                        tiny = 0 <= int(page.evaluate(_TEXT_LEN_JS) or 0) < SPARSE_PAGE_CHARS
+                    except Exception:
+                        tiny = False
+                    self._wait_for_more(page, base, TINY_PAGE_WAIT_S if tiny else EMPTY_WAIT_S)
                 else:
                     # (the still_loading parameter hides the module function)
                     loading = _verdict_is_loading(self._wait_ready(page, cap_s=LOADING_WAIT_S))
@@ -2571,6 +2588,7 @@ class BrowserSession:
     # rect and the window metrics the search tour already maps to the screen.
     pointer_fn = None
     pointer_active_fn = None
+    stop_fn = None          # Api: the Stop flag; ends a start wait (_await_start)
     _POINT_INFO_JS = """(e) => {
       const r = e.getBoundingClientRect();
       return {screenX: window.screenX, screenY: window.screenY,

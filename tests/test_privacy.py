@@ -1939,7 +1939,7 @@ def test_private_key_in_output_is_withheld():
 
 def _fake_run(monkeypatch, code, stdout, stderr=""):
     monkeypatch.setattr(
-        "core.api.subprocess.run",
+        "core.api.run_bounded",
         lambda *a, **k: subprocess.CompletedProcess(a[0], code, stdout, stderr),
     )
 
@@ -1978,7 +1978,7 @@ def test_run_command_withholds_on_timeout_too(monkeypatch):
     def boom(*_a, **_k):
         raise subprocess.TimeoutExpired("x", 15, output="SECRET=1", stderr="")
 
-    monkeypatch.setattr("core.api.subprocess.run", boom)
+    monkeypatch.setattr("core.api.run_bounded", boom)
     assert not Api._act_run_command(api, "Get-Content .env.production")
     assert "SECRET=1" not in api.last_result_text
     assert "COMMAND TIMED OUT" in api.last_result_text
@@ -2278,6 +2278,45 @@ def test_run_log_settings_methods(monkeypatch):
     r = Api.set_run_log(api, False)
     assert r["on"] is True and "MISTAI_RUN_LOG=1" in r["note"] and calls == [False]
     assert Api.set_run_log(api, "yes")["success"] is False
+
+
+def test_run_log_lines_from_two_threads_never_interleave(tmp_path):
+    import re
+
+    log = run_log.RunLog(str(tmp_path), clock=_clock(1_800_000_000), echo=lambda l: None)
+    log.open()
+    console = _Console()
+    out = run_log.Tee(console, log)
+    go = threading.Barrier(2)
+
+    def talk(tag):
+        go.wait()
+        for i in range(300):
+            print(f"[{tag}] line", i, file=out)             # text and newline: two writes
+
+    threads = [threading.Thread(target=talk, args=(t,)) for t in ("Browser", "FloatingOrb")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    log.flush()
+    for text in (console.text, open(log.path, encoding="utf-8").read()):
+        lines = [l for l in text.splitlines() if not l.startswith("===")]
+        assert len(lines) == 600
+        assert all(re.fullmatch(r"\[(Browser|FloatingOrb)\] line \d+", l) for l in lines)
+
+
+def test_run_log_a_partial_line_waits_for_its_end_or_a_flush(tmp_path):
+    log = run_log.RunLog(str(tmp_path), clock=_clock(1_800_000_000), echo=lambda l: None)
+    log.open()
+    console = _Console()
+    out = run_log.Tee(console, log)
+    out.write("[Step] 3 ")
+    assert console.text == ""
+    out.write("done\n[Next] ")
+    assert console.text == "[Step] 3 done\n"
+    out.flush()
+    assert console.text == "[Step] 3 done\n[Next] "
 
 
 def test_run_log_install_tees_the_real_streams_and_ends_cleanly(tmp_path, monkeypatch):

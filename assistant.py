@@ -89,10 +89,20 @@ def main():
     )
     api._window = window
     api.start_floating_orb_if_enabled()   # Settings > Floating orb (off by default)
+    # Settings > Welcome home "Start listening when MistAI starts" (off by
+    # default): the wake loop starts now; otherwise its switch stays off.
+    api.start_listening_at_launch()
+    # Welcome home's work notes (only while it is on): VS Code's project and
+    # its git state, read while VS Code is in front; no screenshots.
+    api.start_work_notes()
     def _cleanup():
         # Signal all background loops to stop before interpreter teardown
         try:
             api.shutdown_wake_word_detection()
+        except Exception:
+            pass
+        try:
+            api.save_work_notes_at_exit()
         except Exception:
             pass
     atexit.register(_cleanup)

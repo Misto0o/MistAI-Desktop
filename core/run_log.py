@@ -260,30 +260,65 @@ def _console_line(line):
         pass
 
 
+# One lock for every Tee (stdout and stderr): a whole line goes to the console
+# and the run log before another thread's line can start. print() writes its
+# text and its newline separately, so without this two threads interleaved
+# ("[Browser] Firefox started[Browser] waited ..."). Each thread collects its
+# own partial line; a line is passed on once complete (or past LINE_BUF_MAX,
+# or on flush()).
+_LINE_LOCK = threading.RLock()
+LINE_BUF_MAX = 8192
+
+
 class Tee:
-    """A stream wrapper: writes go to the wrapped stream exactly as before
-    and, when they are shown, to the run log. A wrapped stream with a
+    """A stream wrapper: whole lines go to the wrapped stream exactly as
+    before and, when they are shown, to the run log, one line at a time under
+    _LINE_LOCK (line-atomic across threads). A wrapped stream with a
     shows(text) method (assistant.py FilteredStderr) decides what counts as
-    shown. inner None (a windowed frozen app): file only."""
+    shown, per line. inner None (a windowed frozen app): file only."""
 
     def __init__(self, inner, log):
         self._inner = inner
         self._log = log
+        self._local = threading.local()
 
     def write(self, text):
-        n = None
+        if not isinstance(text, str):
+            text = str(text)
+        if not text:
+            return 0
+        buf = getattr(self._local, "buf", "") + text
+        cut = buf.rfind("\n") + 1
+        if cut == 0 and len(buf) < LINE_BUF_MAX:
+            self._local.buf = buf
+            return len(text)
+        if cut == 0:
+            cut = len(buf)
+        self._local.buf = buf[cut:]
+        self._emit(buf[:cut])
+        return len(text)
+
+    def _emit(self, chunk):
         inner = self._inner
-        if inner is not None:
-            n = inner.write(text)
-        try:
-            shows = getattr(inner, "shows", None)
-            if not callable(shows) or shows(text):
-                self._log.write(text if isinstance(text, str) else str(text))
-        except Exception:
-            pass
-        return len(text) if n is None and isinstance(text, str) else n
+        shows = getattr(inner, "shows", None)
+        with _LINE_LOCK:
+            for line in chunk.splitlines(keepends=True):
+                if inner is not None:
+                    try:
+                        inner.write(line)
+                    except Exception:
+                        pass
+                try:
+                    if not callable(shows) or shows(line):
+                        self._log.write(line)
+                except Exception:
+                    pass
 
     def flush(self):
+        rest = getattr(self._local, "buf", "")
+        if rest:
+            self._local.buf = ""
+            self._emit(rest)
         if self._inner is not None:
             try:
                 self._inner.flush()
@@ -363,11 +398,23 @@ def install(version="", folder=None, enabled=None):
         if enabled is None:
             enabled = enabled_at_start()
         if not enabled:
+            _wrap_streams()             # line-atomic console even with the file off
             return ""
         return _start()
     except Exception as e:
         _console_line(f"[RunLog] run log not saved ({type(e).__name__})")
         return ""
+
+
+def _wrap_streams():
+    """Wrap sys.stdout/sys.stderr in a Tee once (they write to the current
+    RunLog, if any, through _Proxy)."""
+    if not isinstance(sys.stdout, Tee):
+        _state["out"] = sys.stdout
+        sys.stdout = Tee(sys.stdout, _Proxy())
+    if not isinstance(sys.stderr, Tee):
+        _state["err"] = sys.stderr
+        sys.stderr = Tee(sys.stderr, _Proxy())
 
 
 def _start():
@@ -378,12 +425,7 @@ def _start():
         if not log.open():
             return ""
         _state["log"] = log
-        if not isinstance(sys.stdout, Tee):
-            _state["out"] = sys.stdout
-            sys.stdout = Tee(sys.stdout, _Proxy())
-        if not isinstance(sys.stderr, Tee):
-            _state["err"] = sys.stderr
-            sys.stderr = Tee(sys.stderr, _Proxy())
+        _wrap_streams()
         if not _state["hooked"]:
             _hook()
             _state["hooked"] = True

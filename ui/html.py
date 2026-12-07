@@ -176,6 +176,9 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 #factsModal .modal-content{max-width:480px}
 .facts-input{min-height:180px;resize:vertical;line-height:1.5;margin-bottom:8px}
 #sel-signins-browser:disabled{opacity:.5;cursor:not-allowed}
+.side-note{font-size:.6em;line-height:1.45;color:var(--muted);font-family:'DM Mono',monospace;margin:-4px 0 8px}
+.set-label{display:block;font-size:.7em;color:var(--muted2);font-family:'DM Mono',monospace;margin:8px 0 4px}
+.set-section .modal-input{margin-bottom:4px}
 
 /* Shared states: one keyboard focus ring for everything focusable, the app
    font and the same easing on every text button, a visible pressed state,
@@ -228,6 +231,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
     <div class="card">
       <div class="card-title">System</div>
       <div class="toggle-row"><span>Wake word (beta)</span><div class="sw" id="sw-wake"></div></div>
+      <div class="side-note" id="wake-note">While listening, loud sounds are sent to the speech service to detect the phrase.</div>
       <div class="toggle-row"><span>Captions</span><div class="sw" id="sw-cap"></div></div>
       <div class="toggle-row"><span>Floating orb</span><div class="sw" id="sw-orb" title="A small always-on-top orb that stays visible while Mist works: it follows the window Mist is using, points at what it is about to click and drifts a little when idle"></div></div>
       <div class="toggle-row" id="row-orb_panels"><span>Task panels</span><div class="sw" id="sw-orb_panels" title="Needs the floating orb. Panels for the steps Mist takes and its answer, placed where they are out of the way; drag one by its top edge to move it for this task"></div></div>
@@ -330,6 +334,29 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
       <div class="set-help">For slower computers: Mist's browser starts in the background shortly after Mist opens, so the first web task does not wait for it. Applies from the next launch.</div>
       <div class="card-note" id="prestart-note" role="status"></div>
     </section>
+    <section class="set-section" aria-labelledby="sec-welcome">
+      <div class="card-title" id="sec-welcome">Welcome home</div>
+      <div class="toggle-row set-toggle"><span>Welcome home</span><div class="sw" id="sw-wh"></div></div>
+      <div class="set-help">Type or say your phrase and Mist greets you, opens VS Code and shows what you were last working on. Only the phrase chosen here works; the other presets do not.</div>
+      <label class="set-label" for="sel-wh-preset">Phrase</label>
+      <select id="sel-wh-preset" aria-label="Welcome home phrase"></select>
+      <label class="set-label" for="wh-phrase">Custom phrase (replaces the preset when set)</label>
+      <input class="modal-input" id="wh-phrase" type="text" maxlength="40" autocomplete="off" placeholder="Optional, at least two words"/>
+      <label class="set-label" for="wh-response">What Mist says</label>
+      <input class="modal-input" id="wh-response" type="text" maxlength="200" autocomplete="off"/>
+      <div class="toggle-row set-toggle"><span>Open VS Code and recap</span><div class="sw" id="sw-wh-vscode"></div></div>
+      <div class="toggle-row set-toggle"><span>Speak recap details</span><div class="sw" id="sw-wh-details"></div></div>
+      <div class="set-help">Off: file and commit details are shown on screen only, and Mist just says which project you were in.</div>
+      <div class="toggle-row set-toggle"><span>Start listening when MistAI starts</span><div class="sw" id="sw-wh-launch"></div></div>
+      <div class="set-help">Turns the wake word on at launch so the spoken phrase works without pressing anything. The microphone is then on from the start.</div>
+      <div class="toggle-row set-toggle"><span>Clap-only mode</span><div class="sw" id="sw-wh-clap"></div></div>
+      <div class="set-help">While listening, only a double clap greets you and nothing is sent to the speech service. Off: claps and the spoken phrase both work.</div>
+      <label class="set-label" for="sel-wh-sens">Clap sensitivity</label>
+      <select id="sel-wh-sens" aria-label="Clap sensitivity"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
+      <div class="set-help">Mist keeps a small note on this PC of the VS Code project you work in and its git state (no screenshots, no file contents), only while Welcome home is on.</div>
+      <button class="btn-cancel set-btn" id="btn-wh-clear">Clear work notes</button>
+      <div class="card-note" id="wh-note" role="status"></div>
+    </section>
     <section class="set-section" aria-labelledby="sec-logs">
       <div class="card-title" id="sec-logs">Run logs</div>
       <div class="toggle-row set-toggle"><span>Save run logs</span><div class="sw" id="sw-runlog"></div></div>
@@ -360,7 +387,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
 </div>
 
 <script>
-let busy=false,wakeOn=false,capOn=false,ready=false;
+let busy=false,wakeOn=false,capOn=false,ready=false,clapMode=false;
 // sendInFlight: a UI-initiated ask_mistai() promise is pending. While true,
 // the periodic agent_busy poll must not flip the UI idle -- the promise's own
 // finally() is the authority for UI-initiated tasks. For VOICE-initiated tasks
@@ -393,7 +420,9 @@ function makeSwitch(sw,label){
 }
 for(const [id,label] of [['sw-wake','Wake word'],['sw-cap','Captions'],['sw-orb','Floating orb'],
   ['sw-orb_panels','Task panels'],['sw-send','Ask me before sending a message for you'],
-  ['sw-signins','Let Mist use sign-ins from my browser']]){
+  ['sw-signins','Let Mist use sign-ins from my browser'],['sw-wh','Welcome home'],
+  ['sw-wh-vscode','Open VS Code and recap'],['sw-wh-details','Speak recap details'],
+  ['sw-wh-launch','Start listening when MistAI starts'],['sw-wh-clap','Clap-only mode']]){
   const sw=document.getElementById(id);if(sw)makeSwitch(sw,label);
 }
 // Hint chips and resource links are divs too: Enter or Space clicks them.
@@ -432,6 +461,7 @@ window.addEventListener('pywebviewready',()=>{
   runStep('stats',updateStats);
   runStep('status',checkStatus);
   runStep('orb',loadOrbSetting);
+  runStep('wake',loadWakeState);
 });
 
 // Developer-only controls stay hidden (and unused) unless Python says this is
@@ -465,7 +495,7 @@ function restoreStatus(){
   else if(pttState==='listening') setMistStatus('listening','Listening...');
   else if(busy) setMistStatus('listening', stopping ? 'Stopping...' : 'Working...');
   else if(!wakeOn) setMistStatus('ready','Ready');
-  else setMistStatus('listening','Listening for wake word...');
+  else setMistStatus('listening',clapMode?'Listening for a double clap...':'Listening for wake word...');
 }
 
 // Wake word: one switch (sidebar), off at startup.
@@ -473,6 +503,7 @@ async function toggleWake(){
   wakeOn=!wakeOn;
   setSw(swWake,wakeOn);
   orb.classList.toggle('active',wakeOn);
+  orbWrap.dataset.wake=wakeOn?'1':'0';
   if(ready)try{
     if(wakeOn)await pywebview.api.start_wake_word_detection();
     else await pywebview.api.stop_wake_word_detection();
@@ -481,6 +512,18 @@ async function toggleWake(){
   }catch(e){console.error('Wake toggle error:',e);addMsg('Wake error: '+e,'error');}
 }
 swWake.onclick=toggleWake;
+// The wake switch is off at launch unless Settings > Welcome home "Start
+// listening when MistAI starts" turned the wake loop on (Python decides).
+async function loadWakeState(){
+  if(typeof pywebview.api.get_wake_word_status!=='function')return;
+  const s=(await pywebview.api.get_wake_word_status())||{};
+  wakeOn=!!s.active;clapMode=!!s.claps_only;
+  setSw(swWake,wakeOn);
+  orb.classList.toggle('active',wakeOn);
+  orbWrap.dataset.wake=wakeOn?'1':'0';
+  document.getElementById('wake-note').textContent=String(s.disclosure||'');
+  restoreStatus();
+}
 
 // Push-to-talk: Python runs the turn (Api.push_to_talk) and reports the mic
 // through handleListenState; the page only shows it. A short note (a refusal,
@@ -683,7 +726,7 @@ async function answerConfirm(answer,label){
 function openAPIModal(){
   apiModal.classList.add('open');
   document.getElementById('apiKeyInput').focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
@@ -772,6 +815,59 @@ btnForget.onclick=async()=>{
     if(!(r&&r.success))addMsg((r&&r.error)||'Could not forget the approvals','error');
   }catch(err){console.error('[approvals] forget failed:',err);}
   await loadApprovals();
+};
+
+// WELCOME HOME (Api.get_welcome_home / set_welcome_home / clear_work_notes):
+// every switch, the phrase picker, the custom phrase and the spoken response
+// save at once; Python validates and returns the whole state.
+const swWh=document.getElementById('sw-wh'),selWhPreset=document.getElementById('sel-wh-preset');
+const whPhrase=document.getElementById('wh-phrase'),whResponse=document.getElementById('wh-response');
+const selWhSens=document.getElementById('sel-wh-sens'),whNote=document.getElementById('wh-note');
+const WH_SWITCHES={'sw-wh':'enabled','sw-wh-vscode':'open_vscode','sw-wh-details':'speak_details',
+  'sw-wh-launch':'listen_at_launch','sw-wh-clap':'clap_only'};
+function showWhNote(text,isError){whNote.textContent=String(text||'');whNote.className='card-note'+(isError?' error':'');}
+function showWelcome(s){
+  for(const [id,key] of Object.entries(WH_SWITCHES))setSw(document.getElementById(id),!!s[key]);
+  selWhPreset.innerHTML='';
+  for(const p of (Array.isArray(s.presets)?s.presets:[])){
+    const o=document.createElement('option');o.value=String(p.id);o.textContent=String(p.label);selWhPreset.appendChild(o);
+  }
+  selWhPreset.value=String(s.preset||'home');
+  if(document.activeElement!==whPhrase)whPhrase.value=String(s.custom_phrase||'');
+  if(document.activeElement!==whResponse)whResponse.value=String(s.response||'');
+  whResponse.placeholder=String(s.default_response||'');
+  selWhSens.value=String(s.clap_sensitivity||'medium');
+  const n=s.notes||{};
+  document.getElementById('btn-wh-clear').disabled=!n.has;
+}
+async function loadWelcome(){
+  try{const s=await pywebview.api.get_welcome_home();if(s)showWelcome(s);showWhNote('',false);}
+  catch(e){console.error('[welcome] could not load the setting:',e);showWhNote('Could not load this setting',true);}
+}
+async function saveWelcome(changes){
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_welcome_home(changes);
+    if(r&&r.presets)showWelcome(r);
+    runStep('wake',loadWakeState);
+    showWhNote((r&&!r.success)?(r.error||'Could not save this setting'):'',!!(r&&!r.success));
+  }catch(e){console.error('[welcome] save failed:',e);await loadWelcome();}
+}
+for(const [id,key] of Object.entries(WH_SWITCHES)){
+  const sw=document.getElementById(id);
+  sw.onclick=()=>saveWelcome({[key]:!sw.classList.contains('on')});
+}
+selWhPreset.onchange=()=>saveWelcome({preset:selWhPreset.value});
+selWhSens.onchange=()=>saveWelcome({clap_sensitivity:selWhSens.value});
+whPhrase.onchange=()=>saveWelcome({custom_phrase:whPhrase.value});
+whResponse.onchange=()=>saveWelcome({response:whResponse.value});
+document.getElementById('btn-wh-clear').onclick=async()=>{
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.clear_work_notes();
+    showWhNote((r&&r.success)?'Work notes cleared.':((r&&r.error)||'Could not clear the notes'),!(r&&r.success));
+  }catch(e){console.error('[welcome] clear failed:',e);}
+  await loadWelcome();
 };
 
 // RUN LOGS: "Save run logs" (Api.get_run_log_setting / set_run_log; the note
@@ -1048,6 +1144,7 @@ function showResult(res) {
     if (res.command && res.command.speech) {
       addMsg(res.command.speech, 'assistant');
     }
+    if (res.recap) addMsg(String(res.recap), 'memory');
     if (res.steps) addMsg(`Completed in ${res.steps} step${res.steps !== 1 ? 's' : ''}`, 'memory');
     updateStats();
   } else if (res.error === 'busy') {
@@ -1161,6 +1258,13 @@ function handleVoiceReply(success,speech,steps,error){
   stepEl=null;
   showResult({success:!!success,command:{speech:String(speech||'')},
               steps:Number(steps)||0,error:String(error||'')});
+}
+// Welcome home from the wake loop or a double clap (Mist's line, then the
+// recap), or the recap alone after a push-to-talk turn (its line is the reply).
+function handleGreeting(speech,recap){
+  stepEl=null;
+  if(speech)addMsg(String(speech),'assistant');
+  if(recap)addMsg(String(recap),'memory');
 }
 function handleVoiceResult(text){
   inp.value=String(text||'');
@@ -1377,6 +1481,10 @@ def orb_css():
         # The pointer's one pulse on landing beside a click target: the inner
         # ring once (inside the disc; transform/opacity only).
         '.orb-wrap[data-pulse="1"] .ring{animation:pulse .6s ease-out 1}'
+        # The wake loop is listening (the wake word, or a double clap): a
+        # brighter, thicker green rim ON the disc's own edge (border-box), so
+        # nothing is drawn outside the circle. Static: it shows in every state.
+        '.orb-wrap[data-wake="1"] .disc{border:2px solid rgba(140,236,180,.95)}'
         + tint
         # A hidden or minimized page (the orb pages set data-hidden) pauses
         # every animation: nothing is composited for a window nobody sees.
@@ -1515,6 +1623,7 @@ window.addEventListener('pywebviewready',()=>{
       const st=String(s&&s.state||'idle');
       wrap.dataset.state=STATES.includes(st)?st:'idle';
       wrap.dataset.motion=(s&&s.still)?'still':'on';
+      wrap.dataset.wake=(s&&s.wake)?'1':'0';
       lvl.set(LIVE.includes(wrap.dataset.state)&&s&&'level' in s?s.level:0);
       // The pointer landed beside a click target: one pulse (restarted by
       // clearing the attribute for a frame). "fast" while it points.
@@ -1623,6 +1732,7 @@ li.run{opacity:.75}
 .panel.status{padding:10px 12px 10px 40px}
 .panel.waiting{border-color:rgba(255,206,112,.55)}
 .panel.error{border-color:rgba(255,150,140,.55)}
+.panel.note{border-color:rgba(140,236,180,.45)}
 .status .glyph{position:absolute;left:12px;top:10px;width:18px;height:18px;border-radius:50%;
   font-size:11px;font-weight:700;line-height:18px;text-align:center;color:#161c26}
 .waiting .glyph{background:rgba(255,214,140,.95)}
@@ -1671,6 +1781,8 @@ window.addEventListener('pywebviewready',()=>{
       }
       body.appendChild(ul);
     }else{
+      // The answer, or a note (Welcome home's recap): text only, closable.
+      panel.className='panel'+(s.kind==='note'?' note':'');
       body.className='answer';
       body.textContent=String(s.text||'');
     }

@@ -39,6 +39,7 @@
 #   32. PAGE PROBLEMS (LOADED BUT EMPTY OR BLOCKED)
 #   33. RESOLVE VIDEO (NO CLICK)
 #   34. GOOGLE SIGN-IN GUIDANCE
+#   35. BROWSER RECOVERY, FAILURE CATEGORIES AND SPARSE PAGES
 # ============================================================
 
 """browser_search engines and fallback, search/process matching and timing."""
@@ -3270,3 +3271,173 @@ def test_the_signin_button_and_the_agent_rule_say_the_same():
     rule = inspect.getsource(AgentLoop._build_system)
     assert "Never try a Google/Gmail sign-in there (Google refuses sign-in in automated browsers)" in rule
     assert "use the user's own browser (open_url) or ask_user" in rule
+
+
+# ============================================================
+# BROWSER RECOVERY, FAILURE CATEGORIES AND SPARSE PAGES
+# ============================================================
+# core/api.py BROWSER FAILURE CATEGORIES AND RECOVERY, config "sparse" page
+# problem, BrowserSession.elements_text's short wait on a near-empty page.
+
+from core import browser_session as _br_bs
+
+
+class _RecoverBrowser:
+    """navigate()/click() raise the queued errors first, then answer."""
+
+    def __init__(self, errors=(), page=("https://duckduckgo.com/?q=x", "x at DuckDuckGo",
+                                        DUCKDUCKGO_SEARCH_RESULTS)):
+        self.errors = list(errors)
+        self.page = page
+        self.visited, self.events = [], []
+        self._start_error = ""
+
+    def _next(self):
+        if self.errors:
+            raise self.errors.pop(0)
+
+    def navigate(self, url):
+        self.visited.append(url)
+        self._next()
+        return self.page[0], self.page[1]
+
+    def click(self, target="", role=None, ref=None):
+        self.events.append("click")
+        self._next()
+        return {"ok": True, "changed": False, "message": "Clicked [3]."}
+
+    def get_text(self, _selector=""):
+        return self.page[2]
+
+    def ensure_started(self):
+        self.events.append("start")
+
+    def _restore_if_minimized(self):
+        self.events.append("restore")
+
+
+def _br_api(browser, monkeypatch):
+    api = Api.__new__(Api)
+    api.browser = browser
+    api.speak = lambda _t: None
+    api.last_result_text = ""
+    monkeypatch.setattr("core.api.time.sleep", lambda _s: None)
+    return api
+
+
+@pytest.mark.parametrize("error", [
+    RuntimeError("Page.goto: NS_BINDING_ABORTED; maybe frame was detached?" + " x" * 120),
+    RuntimeError("Target page, context or browser has been closed"),
+    RuntimeError("Page.goto: unexpected error while the window was minimized"),
+])
+def test_first_search_with_a_hidden_or_gone_browser_recovers_and_retries(monkeypatch, capsys,
+                                                                           error):
+    browser = _RecoverBrowser([error])
+    api = _br_api(browser, monkeypatch)
+    assert Api._act_browser_search(api, "white dresser") is True
+    assert len(browser.visited) == 2 and browser.events == ["start", "restore"]
+    out = capsys.readouterr().out
+    assert "[Browser] browser_search failed (" in out and "recovering the browser, one retry" in out
+    assert "NS_BINDING" not in out and "duckduckgo" not in out.lower()
+
+
+def test_a_second_failure_is_reported_with_its_category(monkeypatch, capsys):
+    gone = RuntimeError("Target page, context or browser has been closed")
+    browser = _RecoverBrowser([gone, RuntimeError("Target closed")])
+    api = _br_api(browser, monkeypatch)
+    assert Api._act_browser_navigate(api, "https://example.com") is False
+    out = capsys.readouterr().out
+    assert "[Browser] browser_navigate failed (window gone)" in out
+    assert api.last_result_text.startswith("browser_navigate failed:")
+    assert "example.com" not in out
+
+
+def test_a_timeout_is_not_retried(monkeypatch, capsys):
+    browser = _RecoverBrowser([RuntimeError("Timeout 20000ms exceeded.")])
+    api = _br_api(browser, monkeypatch)
+    assert Api._act_browser_navigate(api, "https://example.com") is False
+    assert len(browser.visited) == 1 and browser.events == []
+    assert "[Browser] browser_navigate failed (timeout)" in capsys.readouterr().out
+
+
+def test_a_click_is_retried_only_when_the_page_was_gone(monkeypatch, capsys):
+    browser = _RecoverBrowser([RuntimeError("Target page, context or browser has been closed")])
+    api = _br_api(browser, monkeypatch)
+    assert Api._act_browser_click(api, "3") is True
+    assert browser.events == ["click", "start", "restore", "click"]
+
+    browser = _RecoverBrowser([RuntimeError("locator.click: Timeout 3000ms exceeded")])
+    api = _br_api(browser, monkeypatch)
+    assert Api._act_browser_click(api, "3") is False
+    assert browser.events == ["click"]                      # may have landed: never twice
+    assert "[Browser] browser_click failed (timeout)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("message, kind", [
+    ("no match for 'Buy'; closest: Basket", "element not found"),
+    ("[7] is no longer on the page", "element not found"),
+    ("Target closed", "window gone"),
+    ("Page.goto: Timeout 20000ms exceeded", "timeout"),
+    ("NS_ERROR_BLOCKED_BY_POLICY", "navigation blocked"),
+    ("something odd", "other"),
+])
+def test_browser_failure_categories(message, kind):
+    assert Api._browser_failure_kind(RuntimeError(message)) == kind
+
+
+def test_a_failed_click_result_logs_element_not_found(monkeypatch, capsys):
+    class _Miss(_RecoverBrowser):
+        def click(self, target="", role=None, ref=None):
+            return {"ok": False, "message": "no match for 'Checkout'"}
+
+    api = _br_api(_Miss(), monkeypatch)
+    assert Api._act_browser_click(api, "Checkout") is False
+    assert "[Browser] browser_click failed (element not found)" in capsys.readouterr().out
+
+
+def test_a_sparse_page_is_a_page_problem_and_a_normal_one_is_not():
+    pp = config.page_problem
+    kind, reason = pp("https://h/x", "Error", "Something went wrong.", interactive=1, media=0)
+    assert kind == "sparse" and not config.page_problem_stops(kind)
+    msg = config.page_problem_message(kind, reason)
+    assert msg.startswith("PAGE PROBLEM (sparse): the page shows almost nothing")
+    assert "go back to the previous page or choose another result" in msg
+    assert pp("https://h/x", "Shop", "A real page with products. " * 20, interactive=40,
+              media=3) is None
+    assert pp("https://h/x", "Video", "", interactive=1, media=1) is None      # media is content
+    assert pp("https://h/x", "Form", "Sign up", interactive=6, media=0) is None
+    assert pp("https://h/x", "Links", "Alpha page Beta page", interactive=2, media=0) is None
+
+
+def _br_session(text_len, sparse_first=True):
+    session = _br_bs.BrowserSession.__new__(_br_bs.BrowserSession)
+    waits = []
+
+    class _Page:
+        url = "https://h/x"
+
+        def evaluate(self, js):
+            return text_len if js == _br_bs._TEXT_LEN_JS else {"n": 0}
+
+    page = _Page()
+    session._page = page
+    session.last_nav_still_loading = False
+    session.last_extra = (0, 0)
+    session._call = lambda fn, timeout=None: fn()
+    session._collect = lambda: (([], [], [], [], []), 0, None)
+    reads = iter([sparse_first, True])
+    session._is_sparse = lambda _p, _g: next(reads)
+    session._wait_for_more = lambda _p, _base, secs: waits.append(secs)
+    session._empty_diagnosis = lambda *a: ("small", "")
+    return session, waits
+
+
+def test_an_empty_list_on_a_tiny_page_waits_one_short_retry():
+    session, waits = _br_session(text_len=60)
+    session.elements_text()
+    assert waits == [_br_bs.TINY_PAGE_WAIT_S] and _br_bs.TINY_PAGE_WAIT_S <= 1.0
+    for text_len in (5000, -1):                        # long text, or "Loading..." words
+        session, waits = _br_session(text_len=text_len)
+        session.elements_text()
+        assert waits == [_br_bs.EMPTY_WAIT_S]
+

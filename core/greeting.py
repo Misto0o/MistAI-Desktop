@@ -1,0 +1,761 @@
+# ============================================================
+# WELCOME HOME MODULE
+# ============================================================
+#
+# The "Welcome home" routine's pure parts: a user-configured trigger phrase
+# (one selected preset or a custom phrase) runs a fixed routine OUTSIDE the
+# agent (core/api.py WELCOME HOME section): a short greeting, VS Code on the
+# last workspace, and a recap of what the user was last working on. Nothing
+# here touches the agent, its action menu or its system prompt.
+#
+# Everything in this module is pure or read-only: settings validation,
+# phrase matching, the work-notes readers (VS Code's own storage file, VS
+# Code's window title, read-only git), the recap wording, and the double-clap
+# detector fed with raw microphone chunks (no audio is kept, nothing is sent).
+# Logs carry labels and numbers only, never the phrase, a project name, a
+# path, a branch or a commit subject.
+#
+# SECTION INDEX
+#   1. SETTINGS DEFAULTS
+#   2. SETTINGS VALIDATION
+#   3. TRIGGER PHRASE IN USE
+#   4. PHRASE NORMALIZATION
+#   5. PHRASE MATCHING
+#   6. WORK NOTES LIMITS
+#   7. VS CODE STORAGE READER
+#   8. VS CODE WINDOW TITLE
+#   9. READ-ONLY GIT SUMMARY
+#   10. WORK NOTES RECORD
+#   11. RECAP TEXT
+#   12. CLAP DETECTOR SETTINGS
+#   13. CLAP DETECTOR
+#   14. CLAP TAP STREAM
+#   15. CLAP COST METER
+# ============================================================
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import time
+import urllib.parse
+from datetime import datetime
+
+
+# ============================================================
+# SETTINGS DEFAULTS
+# ============================================================
+
+# One user_profile row (PROFILE_KEY) holds the whole section as JSON. The
+# trigger presets are the user's choice of words, not routing rules: only the
+# SELECTED one (or the custom phrase, when set) is listened for.
+PROFILE_KEY = "welcome_home"
+NOTES_KEY = "work_notes"
+
+PRESETS = {"home": "I'm home", "daddy": "Daddy's home", "mommy": "Mommy's home"}
+PRESET_ORDER = ("home", "daddy", "mommy")
+DEFAULT_RESPONSES = {
+    "home": "Welcome home. Good to have you back.",
+    "daddy": "Welcome home, Dad. Good to have you back.",
+    "mommy": "Welcome home, Mom. Good to have you back.",
+    "custom": "Welcome home. Good to have you back.",
+}
+CLAP_SENSITIVITIES = ("low", "medium", "high")
+
+DEFAULTS = {
+    "enabled": True,             # only fires when the phrase is typed or said
+    "preset": "home",
+    "custom_phrase": "",         # when set, it replaces the preset
+    "responses": {},             # edited spoken lines, by preset id or "custom"
+    "open_vscode": True,         # "Open VS Code and recap"
+    "speak_details": False,      # file/commit details on screen only by default
+    "listen_at_launch": False,   # "Start listening when MistAI starts"
+    "clap_only": False,          # claps only: nothing goes to the speech service
+    "clap_sensitivity": "medium",
+}
+_BOOL_KEYS = ("enabled", "open_vscode", "speak_details", "listen_at_launch", "clap_only")
+
+PHRASE_MAX_CHARS = 40
+RESPONSE_MAX_CHARS = 200
+PHRASE_MIN_WORDS = 2             # a one-word trigger would fire on ordinary speech
+
+
+# ============================================================
+# SETTINGS VALIDATION
+# ============================================================
+
+def _clean_line(text, limit):
+    """One line of plain text: newlines and runs of spaces collapsed, cut."""
+    return " ".join(str(text or "").split())[:limit]
+
+
+def settings_from_saved(raw):
+    """The full settings dict from the saved JSON text (or a dict). Anything
+    missing, unreadable or invalid takes its default. Never raises."""
+    data = {}
+    if isinstance(raw, dict):
+        data = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    out = dict(DEFAULTS)
+    out["responses"] = {}
+    for key in _BOOL_KEYS:
+        if isinstance(data.get(key), bool):
+            out[key] = data[key]
+    if data.get("preset") in PRESETS:
+        out["preset"] = data["preset"]
+    phrase = _clean_line(data.get("custom_phrase"), PHRASE_MAX_CHARS)
+    if phrase and phrase_problem(phrase) is None:
+        out["custom_phrase"] = phrase
+    if data.get("clap_sensitivity") in CLAP_SENSITIVITIES:
+        out["clap_sensitivity"] = data["clap_sensitivity"]
+    responses = data.get("responses")
+    if isinstance(responses, dict):
+        for key, value in responses.items():
+            if key in DEFAULT_RESPONSES:
+                line = _clean_line(value, RESPONSE_MAX_CHARS)
+                if line:
+                    out["responses"][key] = line
+    return out
+
+
+def phrase_problem(phrase):
+    """Why a custom phrase cannot be used, or None. Empty is allowed (the
+    preset is used then)."""
+    text = _clean_line(phrase, PHRASE_MAX_CHARS + 1)
+    if not text:
+        return None
+    if len(text) > PHRASE_MAX_CHARS:
+        return f"Keep the phrase under {PHRASE_MAX_CHARS} characters."
+    if len(phrase_tokens(text, strip_wake=False)) < PHRASE_MIN_WORDS:
+        return "Use at least two words, so ordinary speech does not set it off."
+    return None
+
+
+def apply_update(current, changes):
+    """(new_settings, error). ``changes`` is a dict from the Settings page;
+    unknown keys are ignored, a bad value refuses the whole update."""
+    new = settings_from_saved(current)
+    if not isinstance(changes, dict):
+        return new, "Nothing to save."
+    for key in _BOOL_KEYS:
+        if key in changes:
+            if not isinstance(changes[key], bool):
+                return settings_from_saved(current), "Could not save this setting."
+            new[key] = changes[key]
+    if "preset" in changes:
+        if changes["preset"] not in PRESETS:
+            return settings_from_saved(current), "Unknown preset."
+        new["preset"] = changes["preset"]
+    if "custom_phrase" in changes:
+        problem = phrase_problem(changes["custom_phrase"])
+        if problem:
+            return settings_from_saved(current), problem
+        new["custom_phrase"] = _clean_line(changes["custom_phrase"], PHRASE_MAX_CHARS)
+    if "clap_sensitivity" in changes:
+        if changes["clap_sensitivity"] not in CLAP_SENSITIVITIES:
+            return settings_from_saved(current), "Unknown sensitivity."
+        new["clap_sensitivity"] = changes["clap_sensitivity"]
+    if "response" in changes:
+        # The response box edits the line of the trigger in use (after any
+        # preset / custom change in the same update). Empty = the default.
+        line = _clean_line(changes["response"], RESPONSE_MAX_CHARS + 1)
+        if len(line) > RESPONSE_MAX_CHARS:
+            return settings_from_saved(current), (
+                f"Keep the response under {RESPONSE_MAX_CHARS} characters.")
+        key = trigger_key(new)
+        if line and line != DEFAULT_RESPONSES[key]:
+            new["responses"][key] = line
+        else:
+            new["responses"].pop(key, None)
+    return new, None
+
+
+# ============================================================
+# TRIGGER PHRASE IN USE
+# ============================================================
+
+def trigger_key(settings):
+    """"custom" when a custom phrase is set, else the selected preset id."""
+    return "custom" if settings.get("custom_phrase") else settings.get("preset", "home")
+
+
+def active_phrase(settings):
+    """The one phrase listened for: the custom phrase when set, else the
+    selected preset's (never the other presets)."""
+    return settings.get("custom_phrase") or PRESETS.get(settings.get("preset"), PRESETS["home"])
+
+
+def response_for(settings):
+    """The spoken response of the trigger in use (edited, else its default)."""
+    key = trigger_key(settings)
+    return (settings.get("responses") or {}).get(key) or DEFAULT_RESPONSES[key]
+
+
+# ============================================================
+# PHRASE NORMALIZATION
+# ============================================================
+
+# Typographic apostrophes and accents typed or returned by speech-to-text.
+_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "`": "'", "´": "'",
+                              "ʼ": "'", "′": "'"})
+# English contractions -> (full word, the letters a dropped apostrophe leaves
+# fused to the word before: "daddys", "im"). Grammar, not trigger phrases.
+_CONTRACTIONS = (("n't", "not"), ("'s", "is"), ("'m", "am"), ("'re", "are"),
+                 ("'ve", "have"), ("'ll", "will"), ("'d", "would"))
+_FUSED = {"is": "s", "am": "m", "are": "re", "have": "ve", "will": "ll",
+          "would": "d", "not": "nt"}
+
+
+def phrase_tokens(text, strip_wake=True):
+    """Words of ``text`` for comparison: lower case, apostrophe variants
+    unified, punctuation dropped, contractions expanded ("daddy's" ->
+    "daddy is"), and (``strip_wake``) a leading wake word ("Mist, ...",
+    "hey Mist ...") removed."""
+    t = str(text or "").translate(_APOSTROPHES).lower()
+    if strip_wake:
+        from .config import strip_wake_prefix
+
+        t = strip_wake_prefix(t)
+    t = re.sub(r"[^a-z0-9'\s]", " ", t)
+    out = []
+    for word in t.split():
+        word = word.strip("'")
+        if not word:
+            continue
+        for short, full in _CONTRACTIONS:
+            if word.endswith(short) and len(word) > len(short):
+                out.extend([word[: -len(short)], full])
+                break
+        else:
+            out.append(word.replace("'", ""))
+    return out
+
+
+# ============================================================
+# PHRASE MATCHING
+# ============================================================
+
+def tokens_match(phrase, heard):
+    """True when the heard words are exactly the phrase's words, allowing a
+    contraction written without its apostrophe ("daddys" = "daddy is", "im"
+    = "i am") on either side. Whole utterance only: "I'm home sick, email my
+    teacher" is not "I'm home"."""
+    i = j = 0
+    while i < len(phrase) and j < len(heard):
+        if phrase[i] == heard[j]:
+            i, j = i + 1, j + 1
+        elif (i + 1 < len(phrase) and phrase[i + 1] in _FUSED
+              and heard[j] == phrase[i] + _FUSED[phrase[i + 1]]):
+            i, j = i + 2, j + 1
+        elif (j + 1 < len(heard) and heard[j + 1] in _FUSED
+              and phrase[i] == heard[j] + _FUSED[heard[j + 1]]):
+            i, j = i + 1, j + 2
+        else:
+            return False
+    return i == len(phrase) and j == len(heard)
+
+
+def phrase_matches(settings, text):
+    """The trigger kind ("preset" or "custom") when ``text`` is the phrase in
+    use and the feature is on, else None."""
+    if not settings or not settings.get("enabled"):
+        return None
+    phrase = phrase_tokens(active_phrase(settings), strip_wake=False)
+    heard = phrase_tokens(text)
+    if phrase and heard and tokens_match(phrase, heard):
+        return "custom" if settings.get("custom_phrase") else "preset"
+    return None
+
+
+# ============================================================
+# WORK NOTES LIMITS
+# ============================================================
+
+# Size caps for every stored field (the whole record stays well under 1 KB).
+NOTE_PATH_MAX = 260
+NOTE_NAME_MAX = 80
+NOTE_BRANCH_MAX = 80
+NOTE_SUBJECT_MAX = 120
+NOTE_HASH_MAX = 12
+STORAGE_MAX_BYTES = 8 * 1024 * 1024      # VS Code's storage.json; bigger = skipped
+GIT_TIMEOUT_S = 3.0
+VSCODE_APP_DIR = "Code"                  # %APPDATA%\Code (stable VS Code)
+
+
+# ============================================================
+# VS CODE STORAGE READER
+# ============================================================
+
+def vscode_storage_path(appdata=None):
+    """%APPDATA%\\Code\\User\\globalStorage\\storage.json, or None without
+    APPDATA. Read-only."""
+    base = appdata if appdata is not None else os.environ.get("APPDATA", "")
+    if not base:
+        return None
+    return os.path.join(base, VSCODE_APP_DIR, "User", "globalStorage", "storage.json")
+
+
+def _file_uri_to_path(uri):
+    """A local folder path from a file:/// URI, else None (remote, WSL...)."""
+    if not isinstance(uri, str) or not uri.lower().startswith("file:///"):
+        return None
+    path = urllib.parse.unquote(urllib.parse.urlparse(uri).path or "")
+    if re.match(r"^/[A-Za-z]:/", path):
+        path = path[1:]
+    path = path.replace("/", os.sep)
+    return path[:NOTE_PATH_MAX] if path else None
+
+
+def vscode_folders(path=None):
+    """VS Code's own record of its windows: [last active folder, other open
+    folders...] as local paths (only the paths). [] when the file is
+    missing, too big or unreadable. Never writes, never raises."""
+    path = path or vscode_storage_path()
+    try:
+        if not path or not os.path.isfile(path) or os.path.getsize(path) > STORAGE_MAX_BYTES:
+            return []
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    state = data.get("windowsState") if isinstance(data, dict) else None
+    if not isinstance(state, dict):
+        return []
+    out = []
+    last = state.get("lastActiveWindow")
+    windows = [last] if isinstance(last, dict) else []
+    opened = state.get("openedWindows")
+    if isinstance(opened, list):
+        windows += [w for w in opened if isinstance(w, dict)]
+    for w in windows:
+        folder = _file_uri_to_path(w.get("folder") or w.get("folderUri"))
+        if folder and folder not in out:
+            out.append(folder)
+    return out[:10]
+
+
+# ============================================================
+# VS CODE WINDOW TITLE
+# ============================================================
+
+_TITLE_SEPARATORS = re.compile(r"\s+[-—–]\s+")
+
+
+def project_from_title(title):
+    """The workspace (folder) name from VS Code's default window title
+    "[file - ]<folder> - Visual Studio Code"; None for any other shape. Only
+    the folder name is kept, never the file name."""
+    parts = [p.strip() for p in _TITLE_SEPARATORS.split(str(title or "").strip()) if p.strip()]
+    if len(parts) < 2 or "visual studio code" not in parts[-1].lower():
+        return None
+    name = parts[-2].lstrip("● ").strip()          # "●" unsaved marker
+    name = re.sub(r"\s*\[[^\]]*\]\s*$", "", name)          # "[Administrator]", "[WSL...]"
+    if len(parts) == 2 and "." in name:
+        return None                    # "file.py - Visual Studio Code": no folder open
+    return name[:NOTE_NAME_MAX] or None
+
+
+def folder_for_project(project, folders):
+    """The folder among VS Code's own records whose name is ``project``
+    (None when none is: a title is never paired with another repo); with no
+    project, the last active one; else None."""
+    if project:
+        for folder in folders:
+            if os.path.basename(folder.rstrip("\\/")).lower() == project.lower():
+                return folder
+        return None
+    return folders[0] if folders else None
+
+
+# ============================================================
+# READ-ONLY GIT SUMMARY
+# ============================================================
+
+def _git_exe():
+    return shutil.which("git")
+
+
+def _git(repo, args, timeout):
+    """One read-only git call: --no-optional-locks (status never rewrites
+    the index), fsmonitor off, no prompts, no shell, no window. stdout, or
+    None on any failure or timeout."""
+    exe = _git_exe()
+    if not exe:
+        return None
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        done = subprocess.run(
+            [exe, "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", repo] + list(args),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, env=env, creationflags=flags,
+        )
+    except Exception:
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def git_summary(repo, timeout=GIT_TIMEOUT_S):
+    """{"branch", "commit", "subject", "dirty"} for a local repo, or None when
+    the folder or drive is gone, it is not a repo, git is missing or git
+    refuses (dubious ownership on a removable drive, a corrupt repo).
+    Read-only: three git reads, each with a short timeout; nothing is
+    written to .git."""
+    try:
+        if not repo or not os.path.isdir(repo) or not os.path.exists(os.path.join(repo, ".git")):
+            return None
+    except Exception:
+        return None
+    branch = _git(repo, ["rev-parse", "--abbrev-ref", "HEAD"], timeout)
+    if branch is None:
+        return None
+    out = {"branch": branch.strip()[:NOTE_BRANCH_MAX], "commit": "", "subject": "", "dirty": None}
+    log = _git(repo, ["log", "-1", "--format=%h%x1f%s"], timeout)
+    if log and "\x1f" in log:
+        commit, subject = log.strip().split("\x1f", 1)
+        out["commit"] = commit.strip()[:NOTE_HASH_MAX]
+        out["subject"] = " ".join(subject.split())[:NOTE_SUBJECT_MAX]
+    status = _git(repo, ["status", "--porcelain", "--untracked-files=normal"], timeout)
+    if status is not None:
+        out["dirty"] = sum(1 for line in status.splitlines() if line.strip())
+    return out
+
+
+# ============================================================
+# WORK NOTES RECORD
+# ============================================================
+
+def notes_from_saved(raw):
+    """The saved work notes as a dict ({} when none or unreadable)."""
+    try:
+        data = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+    except (ValueError, TypeError):
+        data = {}
+    return clean_notes(data) if isinstance(data, dict) else {}
+
+
+def clean_notes(data):
+    """Only the known fields, each capped; nothing else is ever stored."""
+    caps = {"folder": NOTE_PATH_MAX, "project": NOTE_NAME_MAX, "branch": NOTE_BRANCH_MAX,
+            "commit": NOTE_HASH_MAX, "subject": NOTE_SUBJECT_MAX, "updated": 32}
+    out = {}
+    for key, cap in caps.items():
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = " ".join(value.split())[:cap] if key != "folder" else value.strip()[:cap]
+    dirty = data.get("dirty")
+    if isinstance(dirty, int) and not isinstance(dirty, bool) and 0 <= dirty < 1_000_000:
+        out["dirty"] = dirty
+    return out
+
+
+def build_notes(previous, project=None, folders=None, git=None, now=None):
+    """New notes from the latest readings: the folder VS Code recorded (the
+    one named like the title's project when there is one), its project name
+    and git state. A reading that is missing keeps the previous value only
+    while the folder is the same."""
+    prev = clean_notes(previous or {})
+    folder = folder_for_project(project, folders or [])
+    if not folder and (not project or project == prev.get("project")):
+        folder = prev.get("folder")
+    same = folder == prev.get("folder") and (not project or project == prev.get("project"))
+    notes = {"folder": folder} if folder else {}
+    name = project or (os.path.basename(folder.rstrip("\\/")) if folder else None)
+    if name:
+        notes["project"] = name
+    if git:
+        notes.update({k: git[k] for k in ("branch", "commit", "subject") if git.get(k)})
+        if isinstance(git.get("dirty"), int):
+            notes["dirty"] = git["dirty"]
+    elif same:
+        notes.update({k: prev[k] for k in ("branch", "commit", "subject", "dirty") if k in prev})
+    if not notes:
+        return prev
+    notes["updated"] = (now or datetime.now()).isoformat(timespec="seconds")
+    return clean_notes(notes)
+
+
+# ============================================================
+# RECAP TEXT
+# ============================================================
+
+def _files(n):
+    return f"{n} file{'' if n == 1 else 's'}"
+
+
+def recap_text(notes):
+    """The on-screen recap: "Last time: <project> (<branch>). Last commit:
+    <subject> (<hash>). N files uncommitted." Parts that are unknown are left
+    out; "" with no project at all."""
+    notes = notes or {}
+    project = notes.get("project")
+    if not project:
+        return ""
+    parts = [f"Last time: {project}" + (f" ({notes['branch']})" if notes.get("branch") else "") + "."]
+    if notes.get("subject"):
+        parts.append(f"Last commit: {notes['subject']}"
+                     + (f" ({notes['commit']})" if notes.get("commit") else "") + ".")
+    dirty = notes.get("dirty")
+    if isinstance(dirty, int):
+        parts.append("No uncommitted files." if dirty == 0 else f"{_files(dirty)} uncommitted.")
+    return " ".join(parts)
+
+
+def spoken_line(response, notes, speak_details=False):
+    """What Mist says: the configured response, then "You were in
+    <project>." Only with ``speak_details`` the branch, last commit and
+    uncommitted count are spoken too (they are always on screen)."""
+    line = _clean_line(response, RESPONSE_MAX_CHARS)
+    notes = notes or {}
+    project = notes.get("project")
+    if not project:
+        return line
+    words = [line, f"You were in {project}."]
+    if speak_details:
+        if notes.get("branch"):
+            words.append(f"On branch {notes['branch']}.")
+        if notes.get("subject"):
+            words.append(f"Last commit: {notes['subject']}.")
+        dirty = notes.get("dirty")
+        if isinstance(dirty, int):
+            words.append("No uncommitted files." if dirty == 0 else f"{_files(dirty)} uncommitted.")
+    return " ".join(w for w in words if w)
+
+
+# ============================================================
+# CLAP DETECTOR SETTINGS
+# ============================================================
+
+# A clap: one short, sharp burst. Each 10 ms frame's RMS is compared with a
+# rolling noise floor; an onset needs a jump over the floor (ONSET_RATIO), a
+# sharp attack over the frame before (ATTACK_RATIO) and a loud enough peak
+# (MIN_PEAK_DBFS); it ends once the RMS falls below END_FRACTION of its own
+# peak (about -10 dB) or near the floor. Only bursts shorter than
+# MAX_CLAP_S count. A double clap: two of them GAP_MIN_S..GAP_MAX_S apart
+# (onset to onset), nothing else for LEAD_QUIET_S before the first and
+# TAIL_QUIET_S after the second (typing, applause and music make many
+# onsets). After a detection everything is ignored for REFRACTORY_S.
+FRAME_S = 0.010
+MAX_CLAP_S = 0.080
+GAP_MIN_S = 0.2
+GAP_MAX_S = 0.9
+LEAD_QUIET_S = 0.5
+TAIL_QUIET_S = 0.5
+REFRACTORY_S = 3.0
+ATTACK_RATIO = 3.0
+END_FRACTION = 0.3
+FLOOR_END_RATIO = 3.0
+MAX_EVENT_S = 2.0               # a longer event is closed (it is not a clap)
+RESYNC_GAP_S = 0.25             # a wall-clock gap this long restarts the sample clock
+CLAP_SENSITIVITY = {            # (ONSET_RATIO over the floor, MIN_PEAK_DBFS)
+    "low": (10.0, -14.0),
+    "medium": (6.0, -20.0),
+    "high": (4.0, -26.0),
+}
+
+
+# ============================================================
+# CLAP DETECTOR
+# ============================================================
+
+class ClapDetector:
+    """Double-clap detector over raw PCM chunks. feed() returns a dict
+    {"peak_db", "gap"} on a double clap, else None. Keeps only numbers (a
+    noise floor, two timestamps); no audio is stored."""
+
+    def __init__(self, sensitivity="medium"):
+        import audioop
+
+        self._rms, self._max = audioop.rms, audioop.max
+        self.sensitivity = sensitivity if sensitivity in CLAP_SENSITIVITY else "medium"
+        self.onset_ratio, self.min_peak_db = CLAP_SENSITIVITY[self.sensitivity]
+        self.clap_events = 0           # short events seen (for "claps only" clips)
+        self.other_events = 0          # longer events (speech, music...)
+        self.reset()
+
+    def reset(self):
+        self._floor = None
+        self._prev = 0.0
+        self._event = None             # {"t0", "peak_rms", "peak", "last_loud"}
+        self._first = None             # (onset time, peak dB) of an armed first clap
+        self._candidate = None         # (deadline, gap, peak dB): waiting for a quiet tail
+        self._last_end = -1e9
+        self._refractory_until = -1e9
+        self._rest = b""
+        self._t = 0.0
+
+    # -- one frame ---------------------------------------------------------
+
+    def _floor_update(self, r):
+        if self._floor is None:
+            self._floor = max(r, 1.0)
+        elif r < self._floor:
+            self._floor += (r - self._floor) * 0.3      # quiet comes back fast
+        else:
+            self._floor += (r - self._floor) * 0.005    # noise rises slowly (~2 s)
+        self._floor = max(self._floor, 1.0)
+
+    def _close_event(self, t_end, full):
+        ev, self._event = self._event, None
+        duration = ev["last_loud"] + FRAME_S - ev["t0"]
+        peak_db = 20.0 * math.log10(max(ev["peak"], 1) / full)
+        is_clap = duration <= MAX_CLAP_S + 1e-9 and peak_db >= self.min_peak_db
+        if is_clap:
+            self.clap_events += 1
+        else:
+            self.other_events += 1
+        t0 = ev["t0"]
+        if t0 < self._refractory_until:
+            self._last_end = t_end
+            return
+        if self._candidate is not None or not is_clap:
+            self._candidate = None      # something else in the tail, or not a clap
+            self._first = None
+        elif self._first is not None and GAP_MIN_S <= t0 - self._first[0] <= GAP_MAX_S:
+            self._candidate = (t_end + TAIL_QUIET_S, t0 - self._first[0],
+                               max(peak_db, self._first[1]))
+            self._first = None
+        elif t0 - self._last_end >= LEAD_QUIET_S:
+            self._first = (t0, peak_db)
+        else:
+            self._first = None          # part of a burst (typing, applause)
+        self._last_end = t_end
+
+    def _frame(self, buf, width, t, full):
+        r = float(self._rms(buf, width))
+        hit = None
+        if self._event is None:
+            floor = self._floor if self._floor is not None else r
+            if (t >= self._refractory_until and r > floor * self.onset_ratio
+                    and r > self._prev * ATTACK_RATIO):
+                self._event = {"t0": t, "peak_rms": r, "peak": self._max(buf, width),
+                               "last_loud": t}
+            else:
+                self._floor_update(r)
+                if self._candidate is not None and t >= self._candidate[0]:
+                    _deadline, gap, peak_db = self._candidate
+                    self._candidate = None
+                    self._first = None
+                    self._refractory_until = t + REFRACTORY_S
+                    hit = {"peak_db": round(peak_db, 1), "gap": round(gap, 2)}
+        else:
+            ev = self._event
+            ev["peak_rms"] = max(ev["peak_rms"], r)
+            ev["peak"] = max(ev["peak"], self._max(buf, width))
+            end = max(ev["peak_rms"] * END_FRACTION, (self._floor or 1.0) * FLOOR_END_RATIO)
+            if r >= end:
+                ev["last_loud"] = t
+            if r < end or t - ev["t0"] > MAX_EVENT_S:
+                self._close_event(t, full)
+        self._prev = r
+        return hit
+
+    # -- a chunk -----------------------------------------------------------
+
+    def feed(self, chunk, sample_width, sample_rate, now=None):
+        """Process one chunk (any size; a partial frame is carried over).
+        ``now`` = the time the chunk ended (time.monotonic()); without it the
+        detector counts time from the samples. Returns the detection or None."""
+        if not chunk or sample_width not in (1, 2, 3, 4) or not sample_rate:
+            return None
+        frame_bytes = max(1, int(sample_rate * FRAME_S)) * sample_width
+        data = self._rest + bytes(chunk)
+        n = len(data) // frame_bytes
+        self._rest = data[n * frame_bytes:]
+        # Time comes from the samples (exact even when chunks arrive in a
+        # burst); ``now`` only re-anchors it after a real gap (the stream was
+        # closed while Mist spoke or another listen had the mic).
+        t_end = self._t + len(chunk) / float(sample_rate * sample_width)
+        if now is not None and now - t_end > RESYNC_GAP_S:
+            t_end = now
+            self._event = None
+            self._rest = b""
+        self._t = t_end
+        full = float(2 ** (8 * sample_width - 1))
+        hit = None
+        for k in range(n):
+            t = t_end - (n - k) * FRAME_S
+            found = self._frame(data[k * frame_bytes:(k + 1) * frame_bytes], sample_width, t, full)
+            hit = hit or found
+        return hit
+
+
+# ============================================================
+# CLAP TAP STREAM
+# ============================================================
+
+class ClapTap:
+    """A pass-through wrapper on the wake loop's OWN microphone stream (the
+    _StoppableStream pattern): read() returns each chunk unchanged and feeds
+    a copy's numbers to the detector. After a double clap the stream ends
+    (b"") so the listen returns at once. No second stream, no audio kept,
+    nothing sent anywhere."""
+
+    def __init__(self, stream, detector, sample_width, sample_rate, meter=None,
+                 clock=time.monotonic):
+        self._stream, self._det = stream, detector
+        self._width, self._rate = sample_width, sample_rate
+        self._meter, self._clock = meter, clock
+        self.fired = None                # the detection dict, once heard
+        self._claps0 = detector.clap_events
+        self._other0 = detector.other_events
+
+    def read(self, size):
+        if self.fired:
+            return b""
+        buf = self._stream.read(size)
+        if buf:
+            t0 = time.perf_counter()
+            try:
+                hit = self._det.feed(buf, self._width, self._rate, now=self._clock())
+            except Exception:
+                hit = None
+            if self._meter is not None:
+                self._meter.add(time.perf_counter() - t0)
+            if hit:
+                self.fired = hit
+        return buf
+
+    def only_claps(self):
+        """True when every sound event in this listen was a short clap-like
+        burst (no speech): such a clip has nothing to transcribe."""
+        return (self._det.clap_events > self._claps0
+                and self._det.other_events == self._other0)
+
+    def close(self):
+        return self._stream.close()
+
+
+# ============================================================
+# CLAP COST METER
+# ============================================================
+
+class CostMeter:
+    """Average detector time per chunk, logged as numbers only: first after
+    FIRST_REPORT chunks, then every EVERY chunks (about a minute at 44.1 kHz)."""
+
+    FIRST_REPORT = 500
+    EVERY = 3000
+
+    def __init__(self):
+        self.count = 0
+        self.total = 0.0
+        self._next = self.FIRST_REPORT
+
+    def add(self, seconds):
+        self.count += 1
+        self.total += seconds
+        if self.count >= self._next:
+            self._next = self.count + self.EVERY
+            print(f"[Clap] cost: avg {self.average_ms():.3f} ms per chunk over {self.count} chunks")
+
+    def average_ms(self):
+        return (self.total / self.count * 1000.0) if self.count else 0.0

@@ -47,6 +47,13 @@
 #   40. CRASH LOG
 #   41. CRASH LOG TESTS
 #   42. APP NOTES
+#   43. WELCOME HOME SETTINGS
+#   44. WELCOME HOME SETTINGS HELPERS
+#   45. WELCOME HOME SETTINGS TESTS
+#   46. WELCOME HOME TYPED TRIGGER TESTS
+#   47. WELCOME HOME SETTINGS PAGE TESTS
+#   48. WELCOME HOME ROUTINE TESTS
+#   49. WELCOME HOME VS CODE TESTS
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -1011,12 +1018,15 @@ def test_orb_options_say_they_need_the_orb_and_dim_without_it():
     assert "beside the floating orb: current step" not in HTML
 
 
-def test_settings_has_the_five_sections_in_order_with_save_and_close():
+def test_settings_has_the_six_sections_in_order_with_save_and_close():
     order = [HTML.index(f'id="{s}"')
-             for s in ("sec-api", "sec-about", "sec-messages", "sec-signins", "sec-logs")]
+             for s in ("sec-api", "sec-about", "sec-messages", "sec-signins", "sec-welcome",
+                       "sec-logs")]
     assert order == sorted(order)
     titles = re.findall(r'<div class="card-title" id="sec-\w+">([^<]+)</div>', HTML)
-    assert titles == ["API key", "About me", "Messages", "Browser sign-ins", "Run logs"]
+    assert titles == ["API key", "About me", "Messages", "Browser sign-ins", "Welcome home",
+                      "Run logs"]
+    order = order[:4] + order[5:]
     assert order[0] < HTML.index('id="apiKeyInput"') < HTML.index('id="backend-row"') < order[1]
     assert "Your MistAI key lets Mist reach its AI service." in HTML
     assert HTML.index('id="sec-logs"') < HTML.index('onclick="saveAPIKey()"')
@@ -1041,7 +1051,7 @@ def test_settings_has_the_five_sections_in_order_with_save_and_close():
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REBOUND = ("wake_clips_enabled", "recipient_match", "_show_window_async", "HEARTBEAT_SECONDS")
-MIXIN_MODULES = ("core.api", "core.api", "core.api")
+MIXIN_MODULES = ("core.api", "core.api", "core.api", "core.api")
 
 
 # ============================================================
@@ -1957,3 +1967,421 @@ def test_the_note_changes_no_other_result_field(monkeypatch, tmp_path):
 
     assert SPECS["open_app"].result_chars == SPECS["switch_app"].result_chars == APP_RESULT_CHARS
     assert len(with_note.detail) < APP_RESULT_CHARS
+
+
+# ============================================================
+# WELCOME HOME SETTINGS
+# ============================================================
+
+# Settings > Welcome home (core/greeting.py; Api WELCOME HOME section): the
+# defaults the user asked for, validation, the typed trigger (the selected
+# phrase only, before the router), and the Settings section on the page.
+
+
+# ============================================================
+# WELCOME HOME SETTINGS HELPERS
+# ============================================================
+
+class _WelcomeMemory:
+    """user_profile rows in a dict (get_profile / set_profile)."""
+
+    def __init__(self, rows=None):
+        self.rows = dict(rows or {})
+        self.convo = []
+
+    def get_profile(self, key, default=None):
+        return self.rows.get(key, default)
+
+    def set_profile(self, key, value):
+        self.rows[key] = value
+
+    def add_conversation(self, *a):
+        self.convo.append(a)
+
+
+def _welcome_api(monkeypatch, saved=None, notes=None):
+    """A bare Api with a profile store, a scripted router (counts calls) and
+    recorders for speech and page notifications. VS Code is never opened."""
+    from test_planner import _routing_api
+
+    api = _routing_api(monkeypatch, '{"route": "chat", "reply": "Hi."}')
+    rows = {}
+    if saved is not None:
+        rows["welcome_home"] = json.dumps(saved)
+    if notes is not None:
+        rows["work_notes"] = json.dumps(notes)
+    api.memory = _WelcomeMemory(rows)
+    api.js = []
+    api._notify_js = api.js.append
+    api.opened = []
+
+    def open_vscode(folder):
+        api.opened.append(folder)
+        return True, ""
+
+    api._welcome_open_vscode = open_vscode
+    api._sync_work_notes_recorder = lambda: None
+    return api
+
+
+# ============================================================
+# WELCOME HOME SETTINGS TESTS
+# ============================================================
+
+def test_welcome_home_defaults_are_the_requested_ones():
+    from core import greeting
+
+    s = greeting.settings_from_saved(None)
+    assert s["enabled"] is True                  # fires only on the phrase
+    assert s["listen_at_launch"] is False        # the wake switch stays off at launch
+    assert s["clap_only"] is False
+    assert s["speak_details"] is False           # details on screen only
+    assert s["open_vscode"] is True
+    assert s["preset"] == "home" and s["custom_phrase"] == ""
+    assert s["clap_sensitivity"] == "medium"
+    assert greeting.active_phrase(s) == "I'm home"
+    assert greeting.PRESETS == {"home": "I'm home", "daddy": "Daddy's home",
+                                "mommy": "Mommy's home"}
+
+
+@pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", '{"enabled": "yes", "preset": "x", '
+                                 '"clap_sensitivity": "max", "custom_phrase": "hi"}'])
+def test_welcome_home_unreadable_or_bad_saved_values_fall_back_to_defaults(raw):
+    from core import greeting
+
+    assert greeting.settings_from_saved(raw) == greeting.settings_from_saved(None)
+
+
+def test_welcome_home_update_validates_every_field_and_saves_nothing_on_error():
+    from core import greeting
+
+    base = greeting.settings_from_saved(None)
+    for bad in ({"enabled": "on"}, {"preset": "grandpa"}, {"custom_phrase": "home"},
+                {"custom_phrase": "x" * 41}, {"clap_sensitivity": "max"},
+                {"response": "y" * 201}):
+        new, error = greeting.apply_update(base, bad)
+        assert error and new == base, bad
+    new, error = greeting.apply_update(base, {"preset": "daddy", "response": "Hey Dad!"})
+    assert error is None and greeting.response_for(new) == "Hey Dad!"
+    assert new["responses"] == {"daddy": "Hey Dad!"}
+    # The response belongs to its trigger: another preset keeps its default.
+    other, _ = greeting.apply_update(new, {"preset": "mommy"})
+    assert greeting.response_for(other) == greeting.DEFAULT_RESPONSES["mommy"]
+    # An empty response goes back to the default; newlines are flattened.
+    back, _ = greeting.apply_update(new, {"response": ""})
+    assert greeting.response_for(back) == greeting.DEFAULT_RESPONSES["daddy"]
+    flat, _ = greeting.apply_update(base, {"custom_phrase": "  Honey\nI'm   home ",
+                                           "response": "Hi\nthere"})
+    assert flat["custom_phrase"] == "Honey I'm home"
+    assert greeting.active_phrase(flat) == "Honey I'm home"
+    assert greeting.response_for(flat) == "Hi there" and "custom" in flat["responses"]
+
+
+def test_welcome_home_api_round_trip_and_clear_notes(monkeypatch):
+    api = _welcome_api(monkeypatch, notes={"project": "Proj", "updated": "2026-12-04T10:00:00"})
+    state = api.get_welcome_home()
+    assert state["enabled"] is True and state["phrase"] == "I'm home"
+    assert [p["id"] for p in state["presets"]] == ["home", "daddy", "mommy"]
+    assert state["notes"] == {"has": True, "updated": "2026-12-04T10:00:00"}
+    assert "Proj" not in json.dumps(state["notes"])          # the page never gets the notes
+    r = api.set_welcome_home({"clap_only": True, "clap_sensitivity": "high"})
+    assert r["success"] and r["clap_only"] is True and r["clap_sensitivity"] == "high"
+    assert json.loads(api.memory.rows["welcome_home"])["clap_only"] is True
+    bad = api.set_welcome_home({"custom_phrase": "go"})
+    assert bad["success"] is False and "two words" in bad["error"]
+    assert api.clear_work_notes() == {"success": True}
+    assert api.get_welcome_home()["notes"]["has"] is False
+
+
+def test_bare_api_without_a_database_has_the_feature_off():
+    bare = Api.__new__(Api)
+    assert bare._welcome_settings() is None
+    assert bare._welcome_match("I'm home") is None
+    assert bare.set_welcome_home({"enabled": False})["success"] is False
+
+
+# ============================================================
+# WELCOME HOME TYPED TRIGGER TESTS
+# ============================================================
+
+def test_typed_phrase_runs_the_routine_instead_of_the_router(monkeypatch):
+    api = _welcome_api(monkeypatch)
+    res = api.ask_mistai("I'm home!")
+    assert res["success"] and res["command"]["speech"] == "Welcome home. Good to have you back."
+    assert api.rec["router"] == [] and api.rec["minimized"] == 0
+    assert api.rec["spoken"] == ["Welcome home. Good to have you back."]
+    assert api.opened == [None]                     # VS Code (no notes: no folder)
+    assert res["recap"] == ""
+
+
+@pytest.mark.parametrize("text", ["Daddy's home", "Mommy's home", "I'm home sick, email my teacher",
+                                  "home", "I'm home now"])
+def test_other_presets_and_longer_sentences_go_to_the_router(monkeypatch, text):
+    api = _welcome_api(monkeypatch)
+    api.ask_mistai(text)
+    assert len(api.rec["router"]) == 1 and api.opened == []
+
+
+def test_selected_preset_only_and_custom_phrase_replaces_it(monkeypatch):
+    api = _welcome_api(monkeypatch, saved={"preset": "daddy"})
+    assert api.ask_mistai("Mist, daddys home")["command"]["speech"].startswith("Welcome home, Dad.")
+    assert api.ask_mistai("I'm home")["command"]["speech"] == "Hi."          # the router's reply
+    api = _welcome_api(monkeypatch, saved={"preset": "daddy", "custom_phrase": "the eagle has landed"})
+    assert api.ask_mistai("The eagle has landed.")["success"] and api.rec["router"] == []
+    api.ask_mistai("Daddy's home")
+    assert len(api.rec["router"]) == 1
+
+
+def test_feature_off_changes_nothing(monkeypatch):
+    api = _welcome_api(monkeypatch, saved={"enabled": False})
+    assert api.ask_mistai("I'm home")["command"]["speech"] == "Hi."
+    assert len(api.rec["router"]) == 1 and api.opened == []
+
+
+def test_typed_phrase_while_a_task_runs_is_refused_plainly(monkeypatch):
+    api = _welcome_api(monkeypatch)
+    api._agent_lock.acquire()
+    try:
+        res = api.ask_mistai("I'm home")
+    finally:
+        api._agent_lock.release()
+    assert res["error"] == "busy" and api.opened == []
+    assert api.rec["spoken"] == [api_mod.WELCOME_BUSY_SPEECH]
+
+
+def test_routine_logs_labels_only(monkeypatch, capsys):
+    api = _welcome_api(monkeypatch, saved={"custom_phrase": "secret words here"},
+                       notes={"project": "PrivateProj", "folder": "C:\\x\\PrivateProj",
+                              "branch": "feature-x", "subject": "Hidden subject"})
+    api.ask_mistai("secret words here")
+    out = capsys.readouterr().out
+    assert "[WelcomeHome] matched (custom) via typed" in out
+    for secret in ("secret words", "PrivateProj", "feature-x", "Hidden subject"):
+        assert secret not in out
+
+
+# ============================================================
+# WELCOME HOME SETTINGS PAGE TESTS
+# ============================================================
+
+def test_settings_page_has_the_welcome_home_controls():
+    sec = HTML[HTML.index('id="sec-welcome"'):HTML.index('id="sec-logs"')]
+    for el in ('id="sw-wh"', 'id="sel-wh-preset"', 'id="wh-phrase"', 'id="wh-response"',
+               'id="sw-wh-vscode"', 'id="sw-wh-details"', 'id="sw-wh-launch"',
+               'id="sw-wh-clap"', 'id="sel-wh-sens"', 'id="btn-wh-clear"'):
+        assert el in sec, el
+    for text in ("Open VS Code and recap", "Speak recap details",
+                 "Start listening when MistAI starts", "Clap-only mode", "Clear work notes"):
+        assert text in sec, text
+    assert 'maxlength="40"' in sec and 'maxlength="200"' in sec
+    assert "runStep('welcome',loadWelcome)" in HTML
+    assert "runStep('wake',loadWakeState)" in HTML
+
+
+def test_wake_switch_has_the_privacy_disclosure_under_it():
+    side = HTML[HTML.index('id="sw-wake"'):HTML.index('id="sw-cap"')]
+    assert "While listening, loud sounds are sent to the speech service to detect the phrase." in side
+    assert Api.WAKE_DISCLOSURE in side
+    assert "nothing is sent to the speech service" in Api.CLAP_ONLY_DISCLOSURE
+
+
+
+# ============================================================
+# WELCOME HOME ROUTINE TESTS
+# ============================================================
+
+NOTES = {"project": "MistAI Desktop", "folder": "D:\\MistAI Desktop", "branch": "agent-fixes",
+         "commit": "4333b7d", "subject": "Ownership check", "dirty": 3}
+
+
+def _routine_api(monkeypatch, saved=None, notes=NOTES):
+    api = _welcome_api(monkeypatch, saved=saved, notes=notes)
+    api._welcome_recap_notes = api._welcome_notes                # no git in these tests
+    api.notes_shown = []
+    api._orb = SimpleNamespace(show_note=api.notes_shown.append)
+    return api
+
+
+def test_routine_speaks_the_short_line_and_shows_the_recap(monkeypatch):
+    api = _routine_api(monkeypatch)
+    res = api.ask_mistai("I'm home")
+    assert api.rec["spoken"] == ["Welcome home. Good to have you back. You were in MistAI Desktop."]
+    recap = ("Last time: MistAI Desktop (agent-fixes). Last commit: Ownership check (4333b7d). "
+             "3 files uncommitted.")
+    assert res["recap"] == recap and api.notes_shown == [recap]
+    assert api.opened == ["D:\\MistAI Desktop"]                   # VS Code on the noted workspace
+    assert "Ownership" not in " ".join(api.rec["spoken"])
+    # Typed: the reply and the recap come back in the result (no extra chat message).
+    assert not any(js.startswith("handleGreeting(") for js in api.js)
+
+
+def test_speak_recap_details_speaks_them_too(monkeypatch):
+    api = _routine_api(monkeypatch, saved={"speak_details": True})
+    api.ask_mistai("I'm home")
+    spoken = api.rec["spoken"][0]
+    assert "On branch agent-fixes." in spoken and "Last commit: Ownership check." in spoken
+    assert "3 files uncommitted." in spoken
+
+
+def test_no_notes_yet_greets_and_opens_vscode_only(monkeypatch):
+    api = _routine_api(monkeypatch, notes=None)
+    res = api.ask_mistai("I'm home")
+    assert api.rec["spoken"] == ["Welcome home. Good to have you back."]
+    assert res["recap"] == "" and api.notes_shown == [] and api.opened == [None]
+
+
+def test_vscode_problem_is_said_plainly(monkeypatch):
+    api = _routine_api(monkeypatch)
+    api._welcome_open_vscode = lambda folder: (False, "I couldn't find VS Code on this PC.")
+    res = api.ask_mistai("I'm home")
+    assert api.rec["spoken"][-1] == "I couldn't find VS Code on this PC."
+    assert res["command"]["speech"].endswith("I couldn't find VS Code on this PC.")
+    assert res["recap"]                                         # the recap still shows
+
+
+def test_open_vscode_off_skips_it(monkeypatch):
+    api = _routine_api(monkeypatch, saved={"open_vscode": False})
+    api.ask_mistai("I'm home")
+    assert api.opened == [] and api.notes_shown
+
+
+def test_wake_and_clap_triggers_show_the_line_and_recap_in_the_chat(monkeypatch):
+    api = _routine_api(monkeypatch)
+    api.run_welcome_home(source="clap")
+    greet = [js for js in api.js if js.startswith("handleGreeting(")]
+    assert len(greet) == 1 and "You were in MistAI Desktop." in greet[0]
+    assert "Last commit: Ownership check" in greet[0]
+    api.js.clear()
+    api.run_welcome_home(source="voice")                        # push-to-talk: the recap only
+    greet = [js for js in api.js if js.startswith("handleGreeting(")]
+    assert greet == ['handleGreeting("","' + api_mod.esc(api.notes_shown[-1]) + '")']
+
+
+def test_the_routine_never_reaches_the_agent_or_its_prompt(monkeypatch):
+    api = _routine_api(monkeypatch)
+    api.ask_mistai("I'm home")
+    assert api.agent.runs == [] and api.agent.callbacks is None
+    assert not api._agent_lock.locked() and api.rec["minimized"] == 0
+    from core.tools import SPECS
+
+    assert not any("welcome" in name or "vscode" in name.replace("_", "") and name != "open_project_in_vscode"
+                   for name in SPECS)
+    import inspect
+    import core.agent as agent_mod
+
+    assert "welcome" not in inspect.getsource(agent_mod).lower()
+
+
+# ============================================================
+# WELCOME HOME VS CODE TESTS
+# ============================================================
+
+def _vscode_api(state, exe=None, window=True, candidates=()):
+    api = Api.__new__(Api)
+    api.calls = []
+    api.app_window_state = lambda name: (state, "t")
+    api.switch_to_app = lambda name: api.calls.append(("switch", name)) or True
+    api._vscode_exe = lambda: exe
+    api._wait_for_app_window = lambda name, timeout=0: api.calls.append(("wait", name)) or window
+    api._start_app_candidates = lambda name: list(candidates)
+    api._act_open_app = lambda name: api.calls.append(("open_app", name)) or True
+    return api
+
+
+def test_vscode_in_front_or_open_is_just_brought_forward(monkeypatch):
+    popen = []
+    monkeypatch.setattr(api_mod.subprocess, "Popen", lambda *a, **k: popen.append(a))
+    api = _vscode_api("foreground")
+    assert api._welcome_open_vscode("D:\\P") == (True, "") and api.calls == [] and popen == []
+    api = _vscode_api("visible")
+    assert api._welcome_open_vscode("D:\\P") == (True, "")
+    assert api.calls == [("switch", "code")] and popen == []
+
+
+def test_vscode_is_launched_on_the_noted_folder_and_its_window_awaited(monkeypatch, tmp_path):
+    popen = []
+    monkeypatch.setattr(api_mod.subprocess, "Popen", lambda args, **k: popen.append(args))
+    api = _vscode_api("not_running", exe="C:\\VS\\Code.exe")
+    assert api._welcome_open_vscode(str(tmp_path)) == (True, "")
+    assert popen == [["C:\\VS\\Code.exe", str(tmp_path)]]       # an argument list, no shell
+    assert api.calls == [("wait", "code"), ("switch", "code")]
+    popen.clear()
+    api._welcome_open_vscode(str(tmp_path / "gone"))             # a missing folder is not passed
+    assert popen == [["C:\\VS\\Code.exe"]]
+
+
+def test_vscode_launch_problems_are_plain_sentences(monkeypatch):
+    def boom(*a, **k):
+        raise OSError("x")
+
+    monkeypatch.setattr(api_mod.subprocess, "Popen", boom)
+    assert _vscode_api("not_running", exe="C:\\Code.exe")._welcome_open_vscode(None) == (
+        False, "VS Code didn't start.")
+    monkeypatch.setattr(api_mod.subprocess, "Popen", lambda *a, **k: None)
+    assert _vscode_api("not_running", exe="C:\\Code.exe", window=False)._welcome_open_vscode(None) == (
+        False, "VS Code didn't open a window.")
+    api = _vscode_api("not_running")
+    assert api._welcome_open_vscode(None) == (False, "I couldn't find VS Code on this PC.")
+    assert api.calls == []                                      # never the Start-menu typing route
+    api = _vscode_api("not_running", candidates=[{"app_id": "x"}])
+    assert api._welcome_open_vscode(None) == (True, "")
+    assert api.calls == [("open_app", "Visual Studio Code")]
+
+
+def _refused_vscode(monkeypatch, comes_forward, exe="C:\VS\Code.exe"):
+    """VS Code open behind another window; switch_to_app refused by Windows.
+    comes_forward: the state after the --reuse-window launch."""
+    popen, flashed = [], []
+    monkeypatch.setattr(api_mod.subprocess, "Popen", lambda args, **k: popen.append(args))
+    monkeypatch.setattr(api_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(api_mod, "flash_taskbar_button", lambda h: flashed.append(h) or True)
+    api = _vscode_api("visible", exe=exe)
+    api.switch_to_app = lambda name: api.calls.append(("switch", name)) or False
+    states = iter(["visible"] + (["foreground"] if comes_forward else []))
+    api.app_window_state = lambda name: (next(states, "visible"), "t")
+    api._find_hwnd_by_process_name = lambda name: 4242
+    api.WELCOME_VSCODE_REFOCUS_S = 0.05
+    return api, popen, flashed
+
+
+def test_vscode_refused_focus_is_reopened_with_reuse_window(monkeypatch, tmp_path, capsys):
+    api, popen, flashed = _refused_vscode(monkeypatch, comes_forward=True)
+    assert api._welcome_open_vscode(str(tmp_path)) == (True, "")
+    assert popen == [["C:\VS\Code.exe", "--reuse-window", str(tmp_path)]] and flashed == []
+    assert "[WelcomeHome] vscode: in front after reuse-window" in capsys.readouterr().out
+
+
+def test_vscode_still_refused_flashes_its_button_and_says_so(monkeypatch, tmp_path, capsys):
+    api, popen, flashed = _refused_vscode(monkeypatch, comes_forward=False)
+    ok, problem = api._welcome_open_vscode(str(tmp_path))
+    assert not ok and problem == "VS Code is open but Windows wouldn't bring it forward."
+    assert flashed == [4242] and len(popen) == 1
+    out = capsys.readouterr().out
+    assert "taskbar button flashed" in out and "Windows refused focus" in out
+    assert str(tmp_path) not in out
+
+
+def test_vscode_refused_focus_still_shows_the_recap(monkeypatch):
+    shown, said = [], []
+    api = Api.__new__(Api)
+    monkeypatch.setattr(api_mod.greeting, "recap_text", lambda notes: "Last time: P (main).")
+    api._welcome_settings = lambda fresh=False: dict(api_mod.greeting.DEFAULTS, open_vscode=True)
+    api._welcome_recap_notes = lambda: {"folder": "D:\P"}
+    api.speak = said.append
+    api._welcome_open_vscode = lambda folder: (False, Api.VSCODE_NO_FOCUS_SPEECH)
+    api._welcome_show = lambda chat, recap, source: shown.append((chat, recap))
+    r = api.run_welcome_home(source="typed")
+    assert shown and shown[0][1] == "Last time: P (main)."
+    assert Api.VSCODE_NO_FOCUS_SPEECH in shown[0][0] and Api.VSCODE_NO_FOCUS_SPEECH in said
+    assert r["recap"] == "Last time: P (main)."
+
+
+def test_vscode_exe_is_found_next_to_the_code_command(monkeypatch, tmp_path):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "Code.exe").write_text("", encoding="utf-8")
+    api = Api.__new__(Api)
+    api._resolve_app_exe = lambda name: None
+    monkeypatch.setattr(api_mod.shutil, "which", lambda name: str(tmp_path / "bin" / "code.cmd"))
+    assert api._vscode_exe() == str(tmp_path / "Code.exe")
+    monkeypatch.setattr(api_mod.shutil, "which", lambda name: None)
+    assert api._vscode_exe() is None

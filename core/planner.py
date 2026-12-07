@@ -70,6 +70,9 @@ from . import planner, live_state as events
 from .floating_orb import signal_scope, orb_signal, task_finished
 from .config import (
     describe_api_error,
+    PROVIDERS,
+    SERVER_RETRY_BACKOFF_S,
+    provider_name,
     model_chain,
     model_failover_line,
     confirmation_answer,
@@ -250,31 +253,53 @@ def _llm(api, prompt, model, timeout=PLANNING_TIMEOUT, label="Planner", fallback
     # model_chain: the first model (Nova) on every URL (a 429 skips the rest), then
     # the next model once on the first URL -- only after an HTTP error, never
     # after a timeout or network failure.
+    # config PROVIDER HEALTH: a route that rejected the key is skipped for
+    # the session; each failure is logged with its category; a 5xx from the
+    # very first route is retried once after SERVER_RETRY_BACKOFF_S (not for
+    # the router: its own timeout/retry rules keep it fast).
     chain = model_chain(model)
+    primary = urls[:1]
     for attempt, attempt_model in enumerate(chain):
         payload["model"] = attempt_model
         status = None
-        for url in (urls if attempt == 0 else urls[:1]):
-            try:
-                r = requests.post(
-                    url,
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout,
-                )
+        for url in (urls if attempt == 0 else primary):
+            name = provider_name(attempt_model, fallback_url=url not in primary)
+            if PROVIDERS.skip(name):
+                print(f"[{label}] {name} skipped (it rejected the key earlier)")
+                status = status or 403
+                continue
+            retried = False
+            while True:
+                try:
+                    r = requests.post(
+                        url,
+                        json=payload,
+                        headers=headers,
+                        timeout=timeout,
+                    )
+                except Exception as e:
+                    # The URL and message only under verbose logs (the message can quote the URL).
+                    print(f"[{label}] LLM call failed: "
+                          f"{(f'via {url}: {e}') if verbose_logs() else type(e).__name__}")
+                    PROVIDERS.failed(label, name, exc=e)
+                    status = None
+                    break
                 if r.ok:
                     return r.json().get("response", "")
                 # Logged only: planning and routing fail over to their safe paths
                 # (one phase / the agent), which then report the same error.
                 print(f"[{label}] {describe_api_error(r)}")
                 status = r.status_code
-                if status == 429:
-                    break
-            except Exception as e:
-                # The URL and message only under verbose logs (the message can quote the URL).
-                print(f"[{label}] LLM call failed: "
-                      f"{(f'via {url}: {e}') if verbose_logs() else type(e).__name__}")
-                status = None
+                kind = PROVIDERS.failed(label, name, status)
+                if (kind == "server error" and not retried and attempt == 0
+                        and url in primary and label != "Conversation"):
+                    retried = True
+                    print(f"[{label}] retrying {name} once after {SERVER_RETRY_BACKOFF_S:.1f}s")
+                    time.sleep(SERVER_RETRY_BACKOFF_S)
+                    continue
+                break
+            if status == 429:
+                break
         if status is None or attempt + 1 >= len(chain):
             break
         print(model_failover_line(label, attempt_model, status, chain[attempt + 1]))
@@ -425,17 +450,21 @@ def make_plan(api, goal, model):
             api._single_shot_goal = None
         except Exception:
             pass
+    if CONTINUE_MARK in goal:
+        # "continue": the unfinished task's goal + its progress (one phase).
+        print("[Planner] skipped (continue)")
+        return Plan([PlanNode("main", goal)]), ""
     if (
         len(goal.split()) < 2
         or _is_browser_task_goal(goal)
         or _is_trivially_simple(goal)
         or _is_question_goal(goal)
     ):
-        print("[Planner] Simple goal -- running directly, no decomposition")
+        print("[Planner] skipped (simple goal)")
         return Plan([PlanNode("main", goal)]), ""
     if (single_shot_enabled() and isinstance(hinted, str)
             and hinted.strip().strip("\"\u201c\u201d'\u2018\u2019") == goal):
-        print("[Planner] Router: one deliverable -- running directly, no planning call")
+        print("[Planner] skipped (router: one deliverable)")
         return Plan([PlanNode("main", goal)]), ""
 
     try:
@@ -652,8 +681,9 @@ class PlanRunner:
         plan, name = make_plan(self.api, goal, model)
         if len(plan.nodes) <= 1:
             # Exact parity with the pre-DAG behavior for simple tasks:
-            # no record, no overhead.
-            return self.agent._loop(goal, model, gender, input_mode, on_step)
+            # no record, no overhead. An unfinished end gets its summary.
+            return attach_progress_summary(
+                self.agent, self.agent._loop(goal, model, gender, input_mode, on_step))
         record = self.api.task_store.create(name or goal[:48], goal, plan.to_dict())
         return self._drive(record, plan, model, gender, input_mode, on_step)
 
@@ -970,7 +1000,7 @@ Use "task" for everything else: anything about this computer, its screen, files,
 In a chat reply, never claim you did, opened, checked, saw or changed anything on the computer."""
 
 
-# MISTAI_SINGLE_SHOT only: the extra field and its rule (the default prompt is unchanged).
+# MISTAI_SINGLE_SHOT (default on; 0 = off): the extra field and its rule.
 _REPLY_FIELD = '"reply": "your spoken answer, empty for task"}'
 _SINGLE_RULE = ('\nFor "task", "single" is true only when the message asks for ONE deliverable '
                 "that one run can finish (one answer, one app action, one file); false for "
@@ -1205,6 +1235,10 @@ def try_chat(api, message, gender="none", model=None):
 # TASK END MESSAGE
 # ============================================================
 
+# Put by Api._continue_goal between an unfinished task's goal and its
+# progress summary ("continue"); make_plan runs such a goal as one phase.
+CONTINUE_MARK = "\n\n[CONTINUING AN UNFINISHED TASK"
+
 # Every task ends with something the user can see or hear. A result with
 # no answer and no speech (a stop, the step budget, an agent call or model
 # reply that failed, an unanswered question, a crash) gets one short
@@ -1236,7 +1270,12 @@ def end_message(result):
 
 def ensure_visible_end(api, result, input_mode):
     """``result`` with a speech when it had none (see the section comment);
-    shows and, in voice mode, speaks it. Never raises; logs a label only."""
+    shows and, in voice mode, speaks it. A result with a progress ``summary``
+    (agent.py TASK PROGRESS: a stop, the step cap, a failed agent call) shows
+    its lead sentence plus the summary instead. Never raises; logs a label only."""
+    if (isinstance(result, dict) and not result.get("success")
+            and str(result.get("summary") or "").strip()):
+        return _with_summary(api, result, input_mode)
     if isinstance(result, dict) and (result.get("success")
                                      or str(result.get("speech") or "").strip()):
         return result
@@ -1255,5 +1294,58 @@ def ensure_visible_end(api, result, input_mode):
             api.speak(msg)
     except Exception as e:
         print(f"[Task] end message failed ({type(e).__name__})")
+    return result
+
+
+def wants_progress_summary(result):
+    """A result that ends unfinished with a progress summary: a stop, the
+    step cap, or an agent call that failed (network, HTTP, every model)."""
+    if not isinstance(result, dict) or result.get("success"):
+        return False
+    err = str(result.get("error") or "").lower()
+    return ("stopped by user" in err or "max steps" in err
+            or "couldn't reach my server" in err or err.startswith("agent call failed")
+            or err.startswith("the service") or "model service" in err)
+
+
+def attach_progress_summary(agent, result):
+    """``result`` + ``summary`` from the phase's agent.ProgressLog when it
+    ends unfinished (one-phase tasks; a plan's phases keep their own pause
+    and finish messages)."""
+    progress = getattr(agent, "_progress", None)
+    if progress is None or not wants_progress_summary(result):
+        return result
+    try:
+        result = dict(result)
+        result["summary"] = progress.summary()
+    except Exception as e:
+        print(f"[Task] progress summary failed ({type(e).__name__})")
+    return result
+
+
+def _with_summary(api, result, input_mode):
+    """The lead sentence (the speech already said, else end_message) + the
+    progress summary as the result's speech; the summary is captioned and,
+    in voice mode, spoken (the lead too when nothing spoke it yet). The task
+    is remembered for "continue" (Api._remember_unfinished)."""
+    try:
+        from .floating_orb import task_outcome
+
+        result = dict(result)
+        said = str(result.get("speech") or "").strip()
+        lead = said or end_message(result)
+        summary = str(result["summary"]).strip()
+        result["speech"] = f"{lead} {summary}".strip()
+        outcome, reason = task_outcome(result)
+        print(f"[Task] ended unfinished -- progress summary shown ({reason or outcome})")
+        if getattr(api, "caption_window", None) and getattr(api, "captions_enabled", False):
+            api.caption_window.show_error(result["speech"], 8)
+        if input_mode == "voice":
+            api.speak(summary if said else result["speech"])
+        remember = getattr(api, "_remember_unfinished", None)
+        if callable(remember):
+            remember(summary)
+    except Exception as e:
+        print(f"[Task] end summary failed ({type(e).__name__})")
     return result
 

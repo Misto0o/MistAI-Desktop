@@ -1320,7 +1320,7 @@ def _bare_api():
 def test_withheld_output_tells_the_model_not_to_show_or_offer_it(monkeypatch, tmp_path):
     api = _bare_api()
     monkeypatch.setattr(
-        "core.api.subprocess.run",
+        "core.api.run_bounded",
         lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "KEY=1", ""),
     )
     Api._act_run_command(api, "Get-Content .env")

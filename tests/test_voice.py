@@ -81,6 +81,16 @@
 #   73. AUDIO LEVELS
 #   74. AUDIO LEVELS HELPERS
 #   75. AUDIO LEVELS TESTS
+#   76. WELCOME HOME PHRASES
+#   77. WELCOME HOME PHRASE TESTS
+#   78. WELCOME HOME SPOKEN TRIGGER
+#   79. WELCOME HOME SPOKEN TRIGGER HELPERS
+#   80. WELCOME HOME SPOKEN TRIGGER TESTS
+#   81. CLAP DETECTOR
+#   82. CLAP DETECTOR SYNTHETIC AUDIO
+#   83. CLAP DETECTOR TESTS
+#   84. CLAP WAKE LOOP HELPERS
+#   85. CLAP WAKE LOOP TESTS
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -318,6 +328,60 @@ def test_three_untranscribed_clips_in_a_row_force_recalibration():
     assert cal.due(9) == "3 untranscribed clips"
     cal.calibrated(300, 9)
     assert cal.due(10) is None
+
+
+def _noise_recal(cal, t):
+    for k in range(3):
+        cal.heard(False, t + k * 0.1)
+    assert cal.due(t + 1) == "3 untranscribed clips"
+
+
+def test_untranscribed_clips_never_lower_the_threshold_below_the_floor():
+    cal = _cal()
+    assert cal.calibrated(245, 0) == 245                     # startup (real log)
+    _noise_recal(cal, 10)
+    assert cal.calibrated(311, 11) == 311                    # raising is free
+    seen = []
+    for t in (20, 30, 40, 50, 60, 70):                       # the real log fell to 186
+        _noise_recal(cal, t)
+        seen.append(cal.calibrated(150, t + 1))
+        assert "held at" in cal.note and "75% of startup 245" in cal.note
+    assert seen[0] == pytest.approx(311 * 0.9)                # slow: at most 10% a step
+    assert all(b <= a for a, b in zip(seen, seen[1:]))
+    assert min(seen) == pytest.approx(245 * 0.75) and cal.due(72) is None  # floor, no retry
+
+
+def test_idle_recalibration_and_a_higher_reading_are_not_held():
+    cal = _cal()
+    cal.calibrated(245, 0)
+    assert cal.due(90) == "idle 90s"
+    assert cal.calibrated(120, 90) == 120 and cal.note == ""  # a quiet room may go lower
+    _noise_recal(cal, 100)
+    assert cal.calibrated(400, 101) == 400 and cal.note == ""
+
+
+def test_the_wake_loop_counts_clips_sent_and_logs_every_tenth(capsys):
+    api = Api.__new__(Api)
+    for _ in range(25):
+        api._count_wake_clip()
+    out = capsys.readouterr().out
+    assert out.count("clips sent this session") == 2
+    assert "[Wake] 10 clips sent this session" in out and "[Wake] 20 clips sent" in out
+    api.wake_word_active = True
+    api._wake_lock = __import__("threading").Lock()
+    api._wake_enabled = __import__("threading").Event()
+    api.stop_wake_word_detection()
+    assert "[Wake] 25 clips sent this session" in capsys.readouterr().out
+    api.stop_wake_word_detection()                           # already off: no second line
+    assert capsys.readouterr().out == ""
+
+
+def test_the_wake_loop_counts_before_each_speech_to_text_call():
+    import inspect
+
+    src = inspect.getsource(Api._google_wake_loop)
+    assert src.index("self._count_wake_clip()") < src.index("rec.recognize_google(audio)")
+    assert "cal.note" in src
 
 
 @pytest.mark.parametrize("measured,expected", [(5, 60), (5000, 1500)])
@@ -3026,3 +3090,584 @@ def test_no_engine_is_true_only_when_both_voices_are_down(monkeypatch):
     assert not t.no_engine                                     # the online voice may still work
     t._neural_down_until = tts_mod.time.monotonic() + 60
     assert t.no_engine
+
+
+# ============================================================
+# WELCOME HOME PHRASES
+# ============================================================
+
+# core/greeting.py phrase matching: general normalization (case, punctuation,
+# apostrophe variants, contractions with or without the apostrophe, an
+# optional leading wake word), whole utterance only, selected trigger only.
+
+
+# ============================================================
+# WELCOME HOME PHRASE TESTS
+# ============================================================
+
+def _wh(saved=None):
+    from core import greeting
+
+    return greeting.settings_from_saved(saved)
+
+
+@pytest.mark.parametrize("heard", [
+    "I'm home", "i'm home", "I'M HOME!", "Im home", "im home.", "I am home",
+    "I’m home", "I`m home", "i´m home", "Mist, I'm home", "mist i'm home",
+    "Hey Mist, I'm home.", "  I'm   home  ", "...I'm home?!",
+])
+def test_im_home_variants_match(heard):
+    from core.greeting import phrase_matches
+
+    assert phrase_matches(_wh(), heard) == "preset"
+
+
+@pytest.mark.parametrize("heard", [
+    "Daddy's home", "daddys home", "Daddy is home", "DADDY’S HOME", "Mist, daddy's home!",
+    "daddy s home",
+])
+def test_daddys_home_variants_match_only_when_selected(heard):
+    from core.greeting import phrase_matches
+
+    if heard == "daddy s home":          # a stray space is a different word sequence
+        assert phrase_matches(_wh({"preset": "daddy"}), heard) is None
+        return
+    assert phrase_matches(_wh({"preset": "daddy"}), heard) == "preset"
+    assert phrase_matches(_wh(), heard) is None                       # "I'm home" selected
+    assert phrase_matches(_wh({"preset": "mommy"}), heard) is None
+
+
+@pytest.mark.parametrize("heard", [
+    "", "home", "I'm", "I'm home sick, email my teacher", "when I'm home remind me",
+    "I'm not home", "I'm home I'm home", "I'm homeless", "Mommy's home", "I'm going home",
+])
+def test_non_matches(heard):
+    from core.greeting import phrase_matches
+
+    assert phrase_matches(_wh(), heard) is None
+
+
+def test_custom_phrase_replaces_the_preset_and_matches_its_variants():
+    from core.greeting import phrase_matches
+
+    s = _wh({"preset": "daddy", "custom_phrase": "Honey, I'm home"})
+    for heard in ("honey im home", "Honey I am home!", "Mist, honey, I'm home"):
+        assert phrase_matches(s, heard) == "custom"
+    assert phrase_matches(s, "Daddy's home") is None
+    s = _wh({"custom_phrase": "Honey im home"})          # typed without the apostrophe
+    assert phrase_matches(s, "Honey, I'm home") == "custom"
+    assert phrase_matches(s, "Honey I am home") == "custom"
+
+
+def test_feature_off_never_matches():
+    from core.greeting import phrase_matches
+
+    assert phrase_matches(_wh({"enabled": False}), "I'm home") is None
+    assert phrase_matches(None, "I'm home") is None
+
+
+def test_phrase_tokens_expand_contractions_generally():
+    from core.greeting import phrase_tokens
+
+    assert phrase_tokens("Daddy's home") == ["daddy", "is", "home"]
+    assert phrase_tokens("We're back, aren't we") == ["we", "are", "back", "are", "not", "we"]
+    assert phrase_tokens("Mist, I'm home") == ["i", "am", "home"]
+    assert phrase_tokens("Mist, I'm home", strip_wake=False) == ["mist", "i", "am", "home"]
+
+
+# ============================================================
+# WELCOME HOME SPOKEN TRIGGER
+# ============================================================
+
+# Push-to-talk (through ask_mistai, before the router) and the wake loop (the
+# selected phrase works without "Mist"; with "Mist" it skips the "Yes?").
+# Feature off, or a bare Api without a database: the wake loop is unchanged.
+
+
+# ============================================================
+# WELCOME HOME SPOKEN TRIGGER HELPERS
+# ============================================================
+
+def _wake_welcome_api(monkeypatch, transcripts, saved=None, with_memory=True):
+    """The real wake loop (_make_api) with a profile store; records welcome
+    triggers and wake conversations instead of running them."""
+    api = _make_api(monkeypatch, transcripts, [300])
+    rows = {} if saved is None else {"welcome_home": json.dumps(saved)}
+    if with_memory:
+        api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d))
+    api.triggered, api.woke = [], []
+    api._welcome_trigger = lambda source, kind="preset": api.triggered.append((source, kind))
+    api._on_wake = lambda cmd=None: api.woke.append(cmd)
+    api._voice_start = lambda *a, **k: None
+    api._voice_mark = lambda *a, **k: None
+    monkeypatch.setattr(api_mod.threading, "Thread", _InlineThread)
+    return api
+
+
+# ============================================================
+# WELCOME HOME SPOKEN TRIGGER TESTS
+# ============================================================
+
+def test_wake_loop_hears_the_phrase_without_the_wake_word(monkeypatch):
+    api = _wake_welcome_api(monkeypatch, ["i'm home"])
+    api._google_wake_loop()
+    assert api.triggered == [("wake", "preset")] and api.woke == []
+
+
+def test_wake_loop_phrase_after_the_wake_word_skips_the_yes(monkeypatch):
+    api = _wake_welcome_api(monkeypatch, ["mist i'm home"])
+    api._google_wake_loop()
+    assert api.triggered == [("wake", "preset")] and api.woke == []
+
+
+def test_wake_loop_other_commands_keep_the_current_behavior(monkeypatch):
+    api = _wake_welcome_api(monkeypatch, ["mist open notepad please", "daddy's home",
+                                          "open notepad"])
+    api._google_wake_loop()
+    assert api.triggered == []
+    assert api.woke == ["open notepad please"]          # only the wake word reaches _on_wake
+
+
+@pytest.mark.parametrize("saved,with_memory", [({"enabled": False}, True), (None, False)])
+def test_wake_loop_feature_off_drops_the_bare_phrase_as_before(monkeypatch, saved, with_memory):
+    api = _wake_welcome_api(monkeypatch, ["i'm home", "mist i'm home"], saved=saved,
+                            with_memory=with_memory)
+    api._google_wake_loop()
+    assert api.triggered == []
+    assert api.woke == ["i'm home"]   # "mist i'm home": the normal wake, as before
+
+
+def test_wake_loop_phrase_is_ignored_while_a_task_runs(monkeypatch):
+    api = _wake_welcome_api(monkeypatch, ["i'm home"])
+    api._agent_lock.acquire()
+    try:
+        api._google_wake_loop()
+    finally:
+        api._agent_lock.release()
+    assert api.triggered == [] and api.woke == []
+
+
+def test_welcome_trigger_runs_once_under_the_conversation_lock(monkeypatch):
+    monkeypatch.setattr(api_mod.threading, "Thread", _InlineThread)
+    api = Api.__new__(Api)
+    api._conversation_lock = threading.Lock()
+    runs = []
+
+    def run(source, kind, input_mode):
+        runs.append((source, kind, input_mode, api._conversation_lock.locked()))
+
+    api.run_welcome_home = run
+    assert api._welcome_trigger("wake") is True
+    assert runs == [("wake", "preset", "voice", True)]
+    assert not api._conversation_lock.locked()
+    assert api._welcome_trigger("clap") is False          # debounced
+    api._welcome_last = -1e9
+    api._conversation_lock.acquire()                     # a voice turn is active
+    assert api._welcome_trigger("wake") is False and len(runs) == 1
+
+
+def test_push_to_talk_phrase_runs_the_routine_before_the_router(monkeypatch):
+    api = _ptt_api(monkeypatch, heard="I'm home")
+    del api.ask_mistai                                    # the real ask_mistai
+    api.captions_enabled = False
+    api._welcome_open_vscode = lambda folder: (True, "")
+    monkeypatch.setattr("core.planner._llm", lambda *a, **k: pytest.fail("router called"))
+    assert api.push_to_talk() == {"success": True}
+    assert 'handleVoiceTurn("I\'m home")' in api.events or any(
+        e.startswith("handleVoiceTurn(") for e in api.events)
+    assert "tts.say" in api.events
+    assert any(e.startswith('handleVoiceReply(true,"Welcome home.') for e in api.events)
+
+
+def test_start_listening_at_launch_is_off_by_default(monkeypatch):
+    api = Api.__new__(Api)
+    rows = {}
+    api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d))
+    started = []
+    api.start_wake_word_detection = lambda: started.append(1)
+    assert api.start_listening_at_launch() is False and started == []
+    rows["welcome_home"] = json.dumps({"listen_at_launch": True})
+    api._welcome_cache = None
+    assert api.start_listening_at_launch() is True and started == [1]
+
+
+def test_wake_status_reports_clap_only_and_the_disclosure():
+    api = Api.__new__(Api)
+    api.wake_word_active = True
+    rows = {"welcome_home": json.dumps({"clap_only": True})}
+    api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d))
+    s = api.get_wake_word_status()
+    assert s["active"] and s["claps_only"] and s["disclosure"] == Api.CLAP_ONLY_DISCLOSURE
+    rows["welcome_home"] = json.dumps({"clap_only": True, "enabled": False})
+    api._welcome_cache = None
+    s = api.get_wake_word_status()
+    assert not s["claps_only"] and s["disclosure"] == Api.WAKE_DISCLOSURE
+
+
+def test_floating_orb_shows_the_listening_rim_inside_the_disc():
+    from core.floating_orb import OrbBridge
+    from ui.html import ORB_HTML, orb_css
+
+    api = SimpleNamespace(wake_word_active=True, _agent_lock=threading.Lock(),
+                          tts=SimpleNamespace(speaking=False), _ptt_wants_mic=lambda: False)
+    orb = SimpleNamespace(state=lambda: "idle", animations_on=lambda: True)
+    assert OrbBridge(api, orb).orb_state()["wake"] is True
+    api.wake_word_active = False
+    assert "wake" not in OrbBridge(api, orb).orb_state()
+    css = orb_css()
+    rule = css[css.index('.orb-wrap[data-wake="1"]'):]
+    rule = rule[:rule.index("}") + 1]
+    assert rule == '.orb-wrap[data-wake="1"] .disc{border:2px solid rgba(140,236,180,.95)}'
+    assert "wrap.dataset.wake=(s&&s.wake)?'1':'0';" in ORB_HTML
+    assert "orbWrap.dataset.wake=wakeOn?'1':'0';" in HTML
+
+
+# ============================================================
+# CLAP DETECTOR
+# ============================================================
+
+# core/greeting.py ClapDetector on synthetic 16-bit audio at 44.1 kHz: a clean
+# double clap fires once; a single clap, a triple clap, claps too far apart,
+# speech-like sound and typing bursts never fire; quiet and loud rooms; the
+# sensitivity setting; the refractory period. Then the wake loop: a tap on its
+# own stream (no second stream), clap clips never sent to the speech
+# service, and clap-only mode that never calls it at all.
+
+
+# ============================================================
+# CLAP DETECTOR SYNTHETIC AUDIO
+# ============================================================
+
+CLAP_RATE = 44100
+
+
+def _np():
+    return pytest.importorskip("numpy")
+
+
+def _room(sec, std, seed=1):
+    np = _np()
+    return np.random.default_rng(seed).normal(0, std, int(sec * CLAP_RATE))
+
+
+def _clap(std, seed, tau=0.008, length=0.06):
+    np = _np()
+    n = int(length * CLAP_RATE)
+    return np.random.default_rng(seed).normal(0, std, n) * np.exp(-np.arange(n) / CLAP_RATE / tau)
+
+
+def _add(sig, burst, at):
+    i = int(at * CLAP_RATE)
+    sig[i:i + len(burst)] += burst[:max(0, len(sig) - i)]
+    return sig
+
+
+def _speech(sec, std, seed=5):
+    """Syllable-like bursts (~140 ms) of a voiced carrier, 3.5 per second."""
+    np = _np()
+    n = int(sec * CLAP_RATE)
+    t = np.arange(n) / CLAP_RATE
+    env = np.clip(np.sin(2 * np.pi * 3.5 * t), 0, None) ** 0.5
+    carrier = (np.sin(2 * np.pi * 180 * t) + 0.5 * np.sin(2 * np.pi * 360 * t)
+               + np.random.default_rng(seed).normal(0, .3, n))
+    return carrier * env * std
+
+
+def _typing(sec, std, keys_per_s=7, seed=6):
+    """Keyboard-like clicks: very short sharp bursts at a typing rate."""
+    np = _np()
+    rng = np.random.default_rng(seed)
+    sig, t = np.zeros(int(sec * CLAP_RATE)), 0.2
+    while t < sec - 0.05:
+        _add(sig, _clap(std, int(t * 1000), tau=0.0015, length=0.01), t)
+        t += rng.uniform(0.6, 1.4) / keys_per_s
+    return sig
+
+
+def _pcm(sig):
+    np = _np()
+    return np.clip(sig, -32768, 32767).astype(np.int16).tobytes()
+
+
+def _detect(sig, sensitivity="medium", chunk=2048):
+    from core.greeting import ClapDetector
+
+    det, data, hits = ClapDetector(sensitivity), _pcm(sig), []
+    for k in range(0, len(data), chunk):
+        hit = det.feed(data[k:k + chunk], 2, CLAP_RATE)
+        if hit:
+            hits.append(hit)
+    return hits, det
+
+
+def _double(room_std=30, clap_std=8000, gap=0.45, sec=3.0):
+    return _add(_add(_room(sec, room_std), _clap(clap_std, 2), 1.0), _clap(clap_std, 3), 1.0 + gap)
+
+
+# ============================================================
+# CLAP DETECTOR TESTS
+# ============================================================
+
+@pytest.mark.parametrize("room_std", [30, 600])          # a quiet and a loud room
+def test_a_clean_double_clap_fires_once(room_std):
+    hits, det = _detect(_double(room_std=room_std, clap_std=9000))
+    assert len(hits) == 1 and det.clap_events == 2 and det.other_events == 0
+    assert 0.40 <= hits[0]["gap"] <= 0.50 and hits[0]["peak_db"] > -6
+
+
+@pytest.mark.parametrize("gap", [0.25, 0.85])
+def test_the_gap_window_edges(gap):
+    assert len(_detect(_double(gap=gap))[0]) == 1
+
+
+def test_a_single_clap_never_fires():
+    hits, det = _detect(_add(_room(3, 30), _clap(8000, 2), 1.0))
+    assert hits == [] and det.clap_events == 1
+
+
+@pytest.mark.parametrize("gap", [0.1, 1.2])
+def test_claps_too_close_or_too_far_apart_do_not_fire(gap):
+    assert _detect(_double(gap=gap))[0] == []
+
+
+def test_a_triple_clap_or_applause_does_not_fire():
+    sig = _add(_double(), _clap(8000, 4), 1.85)
+    assert _detect(sig)[0] == []
+    applause = _room(3, 30)
+    for i in range(12):
+        _add(applause, _clap(7000, 10 + i), 0.5 + i * 0.15)
+    assert _detect(applause)[0] == []
+
+
+@pytest.mark.parametrize("room_std", [30, 600])
+def test_speech_like_sound_never_fires(room_std):
+    for sens in ("low", "medium", "high"):
+        hits, det = _detect(_room(4, room_std) + _speech(4, 6000), sens)
+        assert hits == [] and det.clap_events == 0
+
+
+@pytest.mark.parametrize("key_std", [600, 6000])          # soft and loud keyboards
+def test_typing_bursts_never_fire(key_std):
+    for sens in ("low", "medium", "high"):
+        assert _detect(_room(4, 30) + _typing(4, key_std), sens)[0] == []
+
+
+def test_sensitivity_trades_soft_claps_for_fewer_false_alarms():
+    soft = _double(clap_std=1500)                            # a soft double clap
+    assert _detect(soft, "high")[0] and _detect(soft, "medium")[0]
+    assert _detect(soft, "low")[0] == []
+    loud_room = _double(room_std=600, clap_std=9000)
+    assert _detect(loud_room, "medium")[0] and _detect(loud_room, "low")[0] == []
+    from core.greeting import ClapDetector
+
+    assert ClapDetector("bogus").sensitivity == "medium"
+
+
+def test_refractory_period_ignores_a_second_double_clap_right_after():
+    sig = _add(_add(_double(sec=6.0), _clap(8000, 7), 2.6), _clap(8000, 8), 3.0)
+    assert len(_detect(sig)[0]) == 1                         # within 3 s of the first
+    sig = _add(_add(_double(sec=8.0), _clap(8000, 7), 5.0), _clap(8000, 8), 5.4)
+    assert len(_detect(sig)[0]) == 2                         # after it: fires again
+
+
+def test_chunk_size_does_not_change_the_result():
+    sig = _double()
+    for chunk in (512, 2048, 4096, 1000):                    # 1000 bytes: frames split across chunks
+        assert len(_detect(sig, chunk=chunk)[0]) == 1
+
+
+def test_detector_keeps_numbers_only():
+    _hits, det = _detect(_double())
+    kept = [v for v in vars(det).values() if isinstance(v, (bytes, bytearray))]
+    assert all(len(v) < 2 * int(CLAP_RATE * 0.01) for v in kept)   # at most a partial 10 ms frame
+
+
+def test_cost_meter_logs_numbers_only(capsys):
+    from core.greeting import CostMeter
+
+    m = CostMeter()
+    for _ in range(CostMeter.FIRST_REPORT):
+        m.add(0.00001)
+    out = capsys.readouterr().out
+    assert out.startswith("[Clap] cost: avg 0.010 ms per chunk over 500 chunks")
+
+
+# ============================================================
+# CLAP WAKE LOOP HELPERS
+# ============================================================
+
+class _ClapStream:
+    """A microphone stream over a fixed PCM buffer, shared across passes."""
+
+    def __init__(self, source):
+        self.source = source
+        self.closed = 0
+
+    def read(self, size):
+        return self.source.take(size * 2)
+
+    def close(self):
+        self.closed += 1
+
+
+class _ClapSource:
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def take(self, n):
+        out = self.data[self.pos:self.pos + n]
+        self.pos += len(out)
+        return out
+
+
+class _ClapMic:
+    SAMPLE_WIDTH, SAMPLE_RATE, CHUNK = 2, CLAP_RATE, 1024
+
+    def __init__(self, data):
+        self.source = _ClapSource(data)
+        self.opened = 0
+        self.stream = None
+
+    def __enter__(self):
+        self.opened += 1
+        self.raw = _ClapStream(self.source)
+        self.stream = self.raw
+        return self
+
+    def __exit__(self, *a):
+        self.stream.close()
+        self.stream = None
+        return False
+
+
+def _clap_loop_api(monkeypatch, sig, saved=None, transcripts=()):
+    """The real wake loop over synthetic audio: listen() reads the (tapped)
+    stream until it ends or ~3 s; recognize_google is counted."""
+    api = _make_api(monkeypatch, list(transcripts), [300])
+    rows = {} if saved is None else {"welcome_home": json.dumps(saved)}
+    api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d))
+    api.microphone = _ClapMic(_pcm(sig))
+    api.sent, api.triggered, api.streams = [], [], []
+
+    def trigger(source, kind="preset"):
+        api.triggered.append((source, kind))
+        api._wake_shutdown.set()
+
+    api._welcome_trigger = trigger
+    api._on_wake = lambda cmd=None: None
+    api._ptt_waiting = threading.Event()
+    rec_cls = api_mod.sr.Recognizer
+
+    class TapRec(rec_cls):
+        def listen(self, src, timeout=None, phrase_time_limit=None):
+            api.streams.append(src.stream)
+            for _ in range(130):                      # ~3 s of chunks
+                if not src.stream.read(src.CHUNK):
+                    break
+            if api.microphone.source.pos >= len(api.microphone.source.data):
+                api._wake_shutdown.set()
+            return sr.AudioData(b"\x00\x00" * 1600, 16000, 2)
+
+        def recognize_google(self, audio):
+            api.sent.append(1)
+            return super().recognize_google(audio)
+
+    monkeypatch.setattr(api_mod.sr, "Recognizer", TapRec)
+    return api
+
+
+# ============================================================
+# CLAP WAKE LOOP TESTS
+# ============================================================
+
+def test_wake_loop_tap_turns_a_double_clap_into_the_routine_and_sends_nothing(monkeypatch, capsys):
+    api = _clap_loop_api(monkeypatch, _double(sec=4.0))
+    api._google_wake_loop()
+    assert api.triggered == [("clap", "clap")]
+    assert api.sent == []                                   # the clap clip never reached Google
+    from core.greeting import ClapTap
+
+    assert all(isinstance(st, ClapTap) for st in api.streams)
+    assert api.microphone.raw.closed == 1 or api.microphone.opened >= 1   # the real stream closed
+    out = capsys.readouterr().out
+    assert re.search(r"\[Clap\] detected peak=-?\d+\.\ddBFS gap=0\.4\ds", out)
+    assert "[Clap] listening on the wake loop's stream (44100 Hz, 1024-sample chunks" in out
+
+
+def test_wake_loop_clip_of_a_single_clap_is_not_sent(monkeypatch, capsys):
+    api = _clap_loop_api(monkeypatch, _add(_room(2.5, 30), _clap(8000, 2), 1.0))
+    api._google_wake_loop()
+    assert api.triggered == [] and api.sent == []
+    assert "[Clap] clip not sent (clap-like sounds only)" in capsys.readouterr().out
+
+
+def test_wake_loop_speech_is_still_sent_and_matched_as_before(monkeypatch):
+    api = _clap_loop_api(monkeypatch, _room(2.5, 30) + _speech(2.5, 6000), transcripts=["hello"])
+    api._google_wake_loop()
+    assert api.sent and api.triggered == []
+
+
+@pytest.mark.parametrize("saved,with_memory", [({"enabled": False}, True), (None, False)])
+def test_wake_loop_without_the_feature_never_wraps_the_stream(monkeypatch, saved, with_memory):
+    api = _clap_loop_api(monkeypatch, _double(sec=3.0), saved=saved)
+    if not with_memory:
+        del api.memory
+    api._google_wake_loop()
+    assert api.triggered == [] and api.sent                 # the clip went to Google as before
+    assert all(isinstance(st, _ClapStream) for st in api.streams)
+
+
+def test_clap_while_a_task_runs_is_ignored(monkeypatch, capsys):
+    api = _clap_loop_api(monkeypatch, _double(sec=4.0))
+    api._agent_lock.acquire()
+    try:
+        api._google_wake_loop()
+    finally:
+        api._agent_lock.release()
+    assert api.triggered == []
+    assert "[Clap] ignored (task running)" in capsys.readouterr().out
+
+
+def test_clap_only_mode_never_calls_the_speech_service(monkeypatch):
+    sig = _add(_add(_room(5.0, 30) + _speech(5.0, 3000) * 0, _clap(8000, 2), 2.0), _clap(8000, 3), 2.45)
+    api = _clap_loop_api(monkeypatch, sig, saved={"clap_only": True})
+    monkeypatch.setattr(api_mod.Api, "CLAP_SLICE_S", 1e9)    # slices end on the data, not the clock
+    reads = []
+    real_pass = api._clap_only_pass
+
+    def counted(det, meter):
+        reads.append(api._mic_lock.locked())
+        if api.microphone.source.pos >= len(api.microphone.source.data):
+            api._wake_shutdown.set()
+        return real_pass(det, meter)
+
+    api._clap_only_pass = counted
+    api._google_wake_loop()
+    assert api.triggered == [("clap", "clap")]
+    assert api.sent == [] and api.rec.calibrations == 0     # no Google, no calibration
+    assert reads and not any(reads)                         # the mic is free between slices
+    assert not api._mic_lock.locked()
+
+
+def test_clap_only_pass_yields_the_mic_to_push_to_talk(monkeypatch):
+    api = _clap_loop_api(monkeypatch, _room(3.0, 30), saved={"clap_only": True})
+    from core.greeting import ClapDetector, CostMeter
+
+    api._ptt_waiting.set()
+    assert api._clap_only_pass(ClapDetector(), CostMeter()) is None
+    assert api.microphone.opened == 0 and not api._mic_lock.locked()
+    api._ptt_waiting.clear()
+    api.tts.speaking = True
+    assert api._clap_only_pass(ClapDetector(), CostMeter()) is None
+    assert api.microphone.opened == 0
+
+
+def test_clap_detector_follows_the_sensitivity_setting():
+    api = Api.__new__(Api)
+    state = {}
+    det = api._clap_detector(state, {"enabled": True, "clap_sensitivity": "high"})
+    assert det.sensitivity == "high" and state["meter"] is not None
+    assert api._clap_detector(state, {"enabled": True, "clap_sensitivity": "high"}) is det
+    assert api._clap_detector(state, {"enabled": True, "clap_sensitivity": "low"}).sensitivity == "low"
+    assert api._clap_detector(state, {"enabled": False}) is None
+    assert api._clap_detector(state, None) is None

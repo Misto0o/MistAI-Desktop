@@ -86,6 +86,8 @@
 #   79. ORB BEHAVIOR FULLSCREEN TESTS
 #   80. ORB BEHAVIOR PANEL TESTS
 #   81. ORB BEHAVIOR SETTINGS TESTS
+#   82. WELCOME HOME NOTE PANEL
+#   83. WELCOME HOME NOTE PANEL TESTS
 # ============================================================
 
 """The floating orb: window, states, layout geometry, motion and panels."""
@@ -1752,6 +1754,28 @@ class TestOrbFixes:
         assert orb.dock == "inner-edge" and s == 28
         assert 0 <= x and x + s <= 1920 and 0 <= y and y + s <= 1040
         assert "target maximized-edge rect -8,-8,1928,1048" in capsys.readouterr().out
+
+    def test_a_flapping_target_is_logged_only_once_it_holds(self, capsys):
+        orb, _ = _task(fg=10)
+        now = [100.0]
+        orb._clock = lambda: now[0]
+        a = {"rect": (1, 1, 50, 50), "element": None}
+        b = {"rect": (2, 2, 60, 60), "element": None}
+        orb._log_target(a, "foreground")
+        capsys.readouterr()
+        for i in range(6):                               # a/b every 0.25 s tick: never stable
+            now[0] += 0.25
+            orb._log_target(b if i % 2 == 0 else a, "foreground")
+        assert "[FloatingOrb] target" not in capsys.readouterr().out
+        now[0] += 0.25
+        orb._log_target(b, "foreground")
+        now[0] += 0.5
+        orb._log_target(b, "foreground")
+        out = capsys.readouterr().out
+        assert out.count("[FloatingOrb] target") == 1
+        assert "target foreground rect 2,2,60,60 (" in out and "short changes skipped)" in out
+        _step(orb, "click_on_text", fg=30)               # a step's own change: at once
+        assert "target none (no-window)" in capsys.readouterr().out
 
     def test_every_step_is_followed_by_fast_polling(self):
         orb, _ = _task(fg=10)
@@ -3537,7 +3561,8 @@ def test_the_status_panels_cannot_be_dismissed_and_kinds_stay_put():
     assert op.PanelBridge(panels, "error").dismiss() == {"ok": False}
     assert op.PanelBridge(panels, "steps").dismiss() == {"ok": True}
     assert op.KINDS == ("steps", "answer")
-    assert op.ALL_KINDS == ("waiting", "error", "steps", "answer")
+    assert op.ALL_KINDS == ("waiting", "error", "note", "steps", "answer")
+    assert op.PanelBridge(panels, "note").dismiss() == {"ok": True}   # Welcome home's recap
 
 
 def test_the_waiting_panel_window_appears_through_the_real_bus(monkeypatch):
@@ -4905,3 +4930,105 @@ def test_point_at_releases_on_arrival_before_the_spring_settles():
     assert orb.point_at((900, 500, 1000, 540)) is True
     assert orb.last_point["landed"] and goal[0][1] == ob.POINT_MOTION == "point"
     assert orb.pulse == 1
+
+
+# ============================================================
+# WELCOME HOME NOTE PANEL
+# ============================================================
+
+# The "note" panel kind (Welcome home's recap): text only, closable, shown
+# NOTE_S without a task, not cleared by a task starting, shown even with Task
+# panels off (alone), never focused, hidden with the orb for a fullscreen app.
+
+
+# ============================================================
+# WELCOME HOME NOTE PANEL TESTS
+# ============================================================
+
+def test_note_shows_for_note_s_and_is_closable():
+    clock = _OrbPanelsClock()
+    model = op.PanelModel(clock)
+    assert not model.visible("note", False)
+    model.set_note("Last time: P (main). 2 files uncommitted.")
+    assert model.visible("note", False) and model.visible("note", True)
+    assert model.state("note") == {"kind": "note", "text": "Last time: P (main). 2 files uncommitted."}
+    clock.t += op.NOTE_S - 0.5
+    assert model.visible("note", False)
+    clock.t += 1.0
+    assert not model.visible("note", False)                    # auto-hidden after ~20 s
+    model.set_note("again")
+    panels = SimpleNamespace(model=model, side="top-right")
+    assert op.PanelBridge(panels, "note").dismiss() == {"ok": True}   # closable (unlike status kinds)
+    assert not model.visible("note", False)
+
+
+def test_note_survives_a_task_starting_and_an_answer_expiring():
+    clock = _OrbPanelsClock()
+    model = op.PanelModel(clock)
+    model.set_note("recap")
+    model.reset()                                              # a task started / answer expired
+    assert model.visible("note", True) and model.note == "recap"
+    model.close("steps")
+    assert model.visible("note", True)
+
+
+def test_note_alone_when_task_panels_are_off(monkeypatch):
+    panels, bus, wv, win, clock = _panels(monkeypatch)
+    panels.model.set_note("recap text")
+    panels.update(ORB, None, ORB_PANELS_WORK, 1.0, busy=True, only=op.NOTE_KINDS)
+    bus.publish(events.AGENT_STEP, {"action": "open_app"})
+    panels.update(ORB, None, ORB_PANELS_WORK, 1.0, busy=True, only=op.NOTE_KINDS)
+    assert len(wv.created) == 1 and panels.shown == {"note": True}
+    kw = wv.created[0].kw
+    assert kw["focus"] is False and kw["on_top"] and kw["frameless"]   # never steals focus
+    assert kw["js_api"]._kind == "note"
+    panels.update(ORB, None, ORB_PANELS_WORK, 1.0, busy=True)      # Task panels on: both
+    assert panels.shown.get("steps") and panels.shown.get("note")
+
+
+def test_floating_orb_routes_a_note_even_with_task_panels_off():
+    api = SimpleNamespace(orb_option=lambda n: False, bus=_Bus())
+    orb = fo.FloatingOrb(api, webview=_OrbPanelsWebview(), html="<p>")
+    orb.show_note("ignored while hidden")
+    assert orb._note_req is None
+    orb.visible = True
+    orb.show_note("Last time: P.")
+    assert orb._note_req == "Last time: P."
+    calls = []
+
+    class _Panels:
+        def __init__(self):
+            self.model = op.PanelModel(_OrbPanelsClock())
+
+        def update(self, *a, **k):
+            calls.append(k.get("only"))
+
+        def hide_all(self):
+            calls.append("hide_all")
+
+    orb.panels = _Panels()
+    orb._cur_target = {"rect": (0, 0, 10, 10), "work": ORB_PANELS_WORK, "scale": 1.0,
+                       "inside": False}
+    orb._sync_panels(False)
+    assert orb.panels.model.note == "Last time: P." and calls == [op.NOTE_KINDS]
+    orb._sync_panels(False)                                    # still showing: still only the note
+    assert calls[-1] == op.NOTE_KINDS
+    orb.panels.model.close("note")
+    orb._sync_panels(False)
+    assert calls[-1] == "hide_all"
+
+
+def test_a_note_waits_while_the_orb_is_hidden_for_a_fullscreen_app():
+    win = _BehaviorWin(fg_rect=(0, 0, 1920, 1080))
+    orb = _behavior_orb(options=("orb_panels",), win=win)
+    orb._fs = ob.FullscreenWatch(orb._fullscreen_facts, interval=0.0, confirm=1)
+    orb.show_note("recap")
+    orb.tick()
+    assert orb.fs_hidden and orb.panels is None                # nothing shown over the fullscreen app
+
+
+def test_panel_page_draws_the_note_as_text_with_its_close_button():
+    assert ".panel.note{" in PANEL_HTML
+    assert "panel.className='panel'+(s.kind==='note'?' note':'');" in PANEL_HTML
+    assert "body.textContent=String(s.text||'');" in PANEL_HTML
+    assert "note" not in op.STATUS_KINDS                       # status kinds lose the close button

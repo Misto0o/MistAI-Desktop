@@ -20,7 +20,8 @@
 #   10. WINDOW ACTIONS
 #   11. WINDOW ACTION HANDLERS
 #   12. SAVE AS DIALOG HANDLER
-#   13. API CLASS
+#   13. WELCOME HOME
+#   14. API CLASS
 # ============================================================
 
 """
@@ -50,8 +51,9 @@ import pyautogui
 import requests
 import speech_recognition as sr
 
-from .agent import NOT_VISIBLE_ON_SCREEN, AgentLoop
+from .agent import NOT_VISIBLE_ON_SCREEN, AgentLoop, CONTINUE_MARK, CONTINUE_OFFER
 from .config import (
+    WAKE_CLIPS_LOG_EVERY,
     app_note,
     BROWSER_NOTE,
     BROWSER_PRESTART_DELAY_S,
@@ -62,6 +64,8 @@ from .config import (
     spelled_key_name,
     APIKeyManager,
     describe_api_error,
+    PROVIDERS,
+    provider_name,
     model_chain,
     model_failover_line,
     ASK_BEFORE_SENDING_CHOICES,
@@ -128,10 +132,11 @@ from .click_handler import CoordinateValidator, ImprovedClickHandler, EnhancedUI
 from . import planner as conversation, workspace as file_search, live_state as clip
 from .live_state import EventBus, LiveStateTracker, window_belongs_to, FileWatcher, StateWatcher
 from .executor import Executor
+from . import greeting
 from .floating_orb import signal_scope, waiting_scope
 from .memory import Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS
 from .screen import WindowWatch, CohereVision
-from .tools import ToolRegistry
+from .tools import ToolRegistry, command_timeout, RUN_COMMAND_MAX_TIMEOUT_S
 from .tts import NeuralTTS, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
 from .workspace import Workspace
 
@@ -282,6 +287,130 @@ def mic_level(rms, sample_width):
 
 
 # ============================================================
+# TASKBAR FLASH
+# ============================================================
+
+FLASHW_TRAY = 0x2
+FLASHW_TIMERNOFG = 0xC      # until the window comes to the front
+
+
+def flash_taskbar_button(hwnd):
+    """Flash a window's taskbar button until the user brings it forward
+    (FlashWindowEx). True when sent. Never raises."""
+    try:
+        import win32gui
+        win32gui.FlashWindowEx(int(hwnd), FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0)
+        return True
+    except Exception:
+        return False
+
+
+# ============================================================
+# BOUNDED COMMAND RUNNER (timeout, Stop, whole process tree)
+# ============================================================
+# run_command's process: its output is read by two reader threads, so a
+# program the command launched that keeps the output pipes open (a browser,
+# an editor) can never hold the step: once the shell itself exits, the pipes
+# get COMMAND_PIPE_GRACE_S and are then left behind (the launched program
+# keeps running). A timeout or a Stop kills the shell's whole process tree
+# (psutil, else taskkill /T) and returns at once: CommandStopped for a Stop,
+# subprocess.TimeoutExpired (with what was read so far) for a timeout. Same
+# return value as subprocess.run (a CompletedProcess with text).
+
+COMMAND_PIPE_GRACE_S = 0.5
+COMMAND_POLL_S = 0.1
+
+
+class CommandStopped(Exception):
+    """run_bounded ended because the user pressed Stop."""
+
+    def __init__(self, stdout="", stderr=""):
+        super().__init__("stopped by the user")
+        self.stdout, self.stderr = stdout, stderr
+
+
+def kill_process_tree(pid):
+    """Kill pid and everything it started. Never raises; True when the shell
+    process is gone afterwards."""
+    try:
+        root = psutil.Process(pid)
+        procs = root.children(recursive=True) + [root]
+    except Exception:
+        procs = []
+    for p in procs:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    if not procs:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=5)
+        except Exception:
+            pass
+    try:
+        _gone, alive = psutil.wait_procs(procs, timeout=2) if procs else ([], [])
+        return not alive
+    except Exception:
+        return True
+
+
+def run_bounded(args, timeout, stop_event=None):
+    """Run args (no stdin) for at most ``timeout`` seconds; see the section
+    comment. Polls ``stop_event`` every COMMAND_POLL_S."""
+    import locale
+
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    chunks = {"out": [], "err": []}
+
+    def _reader(stream, key):
+        try:
+            while True:
+                data = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+                if not data:
+                    break
+                chunks[key].append(data)
+        except Exception:
+            pass
+
+    readers = [threading.Thread(target=_reader, args=(proc.stdout, "out"), daemon=True),
+               threading.Thread(target=_reader, args=(proc.stderr, "err"), daemon=True)]
+    for t in readers:
+        t.start()
+    encoding = locale.getpreferredencoding(False) or "utf-8"
+
+    def _text(key):
+        return b"".join(chunks[key]).decode(encoding, errors="replace")
+
+    deadline = time.monotonic() + float(timeout)
+    ended = None
+    while proc.poll() is None:
+        if stop_event is not None and stop_event.is_set():
+            ended = "stopped"
+            break
+        if time.monotonic() >= deadline:
+            ended = "timeout"
+            break
+        time.sleep(COMMAND_POLL_S)
+    if ended:
+        kill_process_tree(proc.pid)
+    for t in readers:
+        t.join(timeout=COMMAND_PIPE_GRACE_S if not ended else 1.0)
+    for stream in (proc.stdout, proc.stderr):
+        if not any(t.is_alive() for t in readers):
+            try:
+                stream.close()
+            except Exception:
+                pass
+    if ended == "stopped":
+        raise CommandStopped(_text("out"), _text("err"))
+    if ended == "timeout":
+        raise subprocess.TimeoutExpired(args, timeout, output=_text("out"), stderr=_text("err"))
+    return subprocess.CompletedProcess(args, proc.returncode, _text("out"), _text("err"))
+
+
+# ============================================================
 # BROWSER ACTIONS
 # ============================================================
 
@@ -316,6 +445,79 @@ class BrowserActionsMixin:
             return "the URL is a file download, not a page"
         first = text.splitlines()[0].strip()
         return first[:200] + ("..." if len(first) > 200 else "")
+
+    # ------------------------------------------------------------
+    # BROWSER FAILURE CATEGORIES AND RECOVERY
+    # ------------------------------------------------------------
+    # Every failed browser action logs one fixed category: no page, window
+    # gone, timeout, element not found, navigation blocked, other (never the
+    # error text or a URL). browser_search / browser_navigate (any failure but
+    # a slow start, a missing element or a block) and browser_click (only when
+    # the page or window was gone, so no click can have landed) recover the
+    # browser the way browser_open does -- start or reopen it, restore a
+    # minimized window -- and try once more before reporting the failure.
+
+    BROWSER_RETRY_PAUSE_S = 0.3
+
+    @staticmethod
+    def _browser_failure_kind(e):
+        name = type(e).__name__
+        text = str(e or "").lower()
+        if name in ("BrowserStarting",) or "timeout" in name.lower() or "timed out" in text \
+                or "timeout" in text:
+            return "timeout"
+        if name == "FillError" or any(k in text for k in (
+                "no match", "not found", "no longer on the page", "no element", "not a field",
+                "covered by", "is covered")):
+            return "element not found"
+        if name == "BrowserClosed" or any(k in text for k in (
+                "has been closed", "target closed", "browser closed", "disconnected",
+                "no window", "browser is gone", "worker stopped")):
+            return "window gone"
+        if any(k in text for k in ("nonetype", "no page", "about:blank", "frame was detached",
+                                   "detached", "navigation interrupted", "ns_binding_aborted")):
+            return "no page"
+        if "blocked" in text or "ns_error_blocked" in text:
+            return "navigation blocked"
+        return "other"
+
+    def _browser_failed(self, action, kind):
+        print(f"[Browser] {action} failed ({kind})")
+
+    def _browser_recover(self):
+        """What browser_open does before it navigates: start (or reopen) the
+        browser and restore a minimized window. True when it is running."""
+        browser = self.browser
+        try:
+            browser.ensure_started()
+        except Exception:
+            return False
+        restore = getattr(browser, "_restore_if_minimized", None)
+        if callable(restore):
+            try:
+                restore()
+            except Exception:
+                pass
+        time.sleep(self.BROWSER_RETRY_PAUSE_S)
+        return not getattr(browser, "_start_error", "")
+
+    def _browser_retry(self, action, fn, retry_kinds=None):
+        """fn() once more after a recovery when its failure's kind allows it
+        (retry_kinds; default: anything but timeout, element not found and
+        navigation blocked). The second failure is raised as is."""
+        try:
+            return fn()
+        except Exception as e:
+            kind = self._browser_failure_kind(e)
+            allowed = (retry_kinds if retry_kinds is not None
+                       else ("no page", "window gone", "other"))
+            stop = self.__dict__.get("_stop_requested")
+            if kind not in allowed or (stop is not None and stop.is_set()):
+                raise
+            print(f"[Browser] {action} failed ({kind}) -- recovering the browser, one retry")
+            if not self._browser_recover():
+                raise
+        return fn()
 
     def _browser_note(self, text):
         """The session's one-shot note (the browser was reopened) before text."""
@@ -474,6 +676,7 @@ class BrowserActionsMixin:
                     self.last_result_text += self._elements_block()
             return True
         except Exception as e:
+            self._browser_failed("browser_open", self._browser_failure_kind(e))
             self.last_result_text = f"browser_open failed: {self._browser_error(e)}"
             return False
 
@@ -482,7 +685,8 @@ class BrowserActionsMixin:
             self.last_result_text = "browser_navigate needs a URL"
             return False
         try:
-            url, title = self.browser.navigate(param)
+            url, title = self._browser_retry("browser_navigate",
+                                             lambda: self.browser.navigate(param))
             download = getattr(self.browser, "last_nav_download", None)
             if download:
                 self.last_result_text = self._browser_note(
@@ -495,11 +699,13 @@ class BrowserActionsMixin:
             reason = blocked_page_reason(url, title, text)
             if reason:
                 print(f"[Browser] browser_navigate: block page ({reason})")
+                self._browser_failed("browser_navigate", "navigation blocked")
                 self.last_result_text = (
                     f"BLOCKED: {reason}. This is a block/CAPTCHA page, not the content; "
                     f"do not try to solve it. Use browser_search for the information instead.")
                 return False
             if stopped and not text.strip():
+                self._browser_failed("browser_navigate", "timeout")
                 self.last_result_text = self._browser_note(
                     f"browser_navigate: the page did not load within {NAV_LIMIT_S}s (the load "
                     "was stopped; nothing is shown yet). Try again later or use browser_search.")
@@ -507,6 +713,7 @@ class BrowserActionsMixin:
             problem = self._page_problem()
             if problem and page_problem_stops(problem[0]):
                 print(f"[Browser] browser_navigate: page problem ({problem[0]})")
+                self._browser_failed("browser_navigate", "navigation blocked")
                 self.last_result_text = self._browser_note(
                     f"Navigated to {url} ({title}), but it is not usable here. {problem[1]}")
                 return False
@@ -532,6 +739,7 @@ class BrowserActionsMixin:
             self.speak(f"Navigating to {url}")
             return True
         except Exception as e:
+            self._browser_failed("browser_navigate", self._browser_failure_kind(e))
             self.last_result_text = f"browser_navigate failed: {self._browser_error(e)}"
             return False
 
@@ -541,7 +749,9 @@ class BrowserActionsMixin:
         blocked = []  # (route name, fixed reason) of each route that was blocked or empty
         try:
             for name, base in search_routes():
-                url, title = self.browser.navigate(search_url(base, param))
+                target = search_url(base, param)
+                url, title = self._browser_retry("browser_search",
+                                                 lambda: self.browser.navigate(target))
                 text = self._page_text()
                 reason = blocked_page_reason(url, title, text) or (
                     "the results page was empty" if not text.strip() else None)
@@ -564,8 +774,10 @@ class BrowserActionsMixin:
                 self.speak(f"Searching for {param}")
                 return True
         except Exception as e:
+            self._browser_failed("browser_search", self._browser_failure_kind(e))
             self.last_result_text = f"browser_search failed: {self._browser_error(e)}"
             return False
+        self._browser_failed("browser_search", "navigation blocked")
         self.last_result_text = (
             "BLOCKED: the search was blocked ("
             + "; ".join(f"{n}: {r}" for n, r in blocked)
@@ -580,17 +792,20 @@ class BrowserActionsMixin:
             self.speak("Browser closed")
             return True
         except Exception as e:
+            self._browser_failed("browser_close", self._browser_failure_kind(e))
             self.last_result_text = f"browser_close failed: {self._browser_error(e)}"
             return False
 
     def _act_browser_elements(self, param=""):
         """browser_elements: a fresh numbered list (never starts the browser)."""
         if not getattr(self.browser, "running", False):
+            self._browser_failed("browser_elements", "no page")
             self.last_result_text = ("browser_elements: MistAI's browser is not open; use "
                                      "browser_navigate or browser_search first.")
             return False
         block = self._elements_block()
         if not block:
+            self._browser_failed("browser_elements", "no page")
             self.last_result_text = self._browser_note(
                 "browser_elements: no page is open (blank tab); use browser_navigate first.")
             return False
@@ -607,13 +822,19 @@ class BrowserActionsMixin:
                                      "(or the visible text to click)")
             return False
         m = self._BROWSER_REF_RX.match(str(param))
-        try:
+
+        def _click():
             if m:
-                res = self.browser.click(ref=int(m.group(1) or m.group(2)))
-            else:
-                text, _, role = str(param).partition("|")
-                res = self.browser.click(text.strip(), role=(role.strip() or None))
+                return self.browser.click(ref=int(m.group(1) or m.group(2)))
+            text, _, role = str(param).partition("|")
+            return self.browser.click(text.strip(), role=(role.strip() or None))
+
+        try:
+            # Retried only when the page/window was gone: no click landed.
+            res = self._browser_retry("browser_click", _click,
+                                      retry_kinds=("no page", "window gone"))
         except Exception as e:
+            self._browser_failed("browser_click", self._browser_failure_kind(e))
             self.last_result_text = self._browser_note(
                 f"browser_click failed: {self._browser_error(e)}")
             return False
@@ -630,8 +851,12 @@ class BrowserActionsMixin:
             print(f"[Browser] browser_click: page problem ({problem[0]})")
             text += " " + problem[1]
             if page_problem_stops(problem[0]):
+                self._browser_failed("browser_click", "navigation blocked")
                 self.last_result_text = text
                 return False
+        if not res.get("ok"):
+            self._browser_failed("browser_click", self._browser_failure_kind(
+                RuntimeError(str(res.get("message") or ""))))
         if not res.get("ok") or res.get("changed"):
             text += self._elements_block()
         self.last_result_text = text
@@ -646,6 +871,7 @@ class BrowserActionsMixin:
         try:
             moved, pct = self.browser.scroll(d)
         except Exception as e:
+            self._browser_failed("browser_scroll", self._browser_failure_kind(e))
             self.last_result_text = f"browser_scroll failed: {self._browser_error(e)}"
             return False
         text = (f"Scrolled {d}; the bottom of the screen is now at about {pct}% of the page."
@@ -661,6 +887,7 @@ class BrowserActionsMixin:
         try:
             done = self.browser.fill(field.strip(), text)
         except Exception as e:
+            self._browser_failed("browser_fill", self._browser_failure_kind(e))
             self.last_result_text = self._browser_note(f"browser_fill failed: {self._browser_error(e)}")
             return False
         what = done if isinstance(done, str) else f"'{field.strip()}'"
@@ -719,6 +946,7 @@ class BrowserActionsMixin:
                 return not page_problem_stops(problem[0])
             return True
         except Exception as e:
+            self._browser_failed("browser_press_key", self._browser_failure_kind(e))
             self.last_result_text = f"browser_press_key failed: {self._browser_error(e)}"
             return False
 
@@ -1326,10 +1554,578 @@ class WindowActionsMixin:
 
 
 # ============================================================
+# WELCOME HOME
+# ============================================================
+
+# Settings > Welcome home (pure parts in core/greeting.py). A user-configured
+# trigger phrase (the selected preset or a custom phrase; typed, push-to-talk
+# or the wake loop) or a double clap runs a FIXED routine outside the agent:
+# the configured spoken response, VS Code on the last noted workspace (the
+# existing verified launch path, not an agent action) and a recap of the work
+# notes on screen (chat + the orb's "note" panel). Nothing is added to the
+# agent's action menu or system prompt. Logs: labels and counts only, never
+# the phrase, a project name, a path, a branch or a commit subject.
+
+WELCOME_BUSY_SPEECH = "I'm working on a task right now. Say it again when I'm done."
+WELCOME_DEBOUNCE_S = 10.0          # a spoken/clap trigger again this soon is ignored
+WELCOME_CACHE_S = 2.0              # the wake loop re-reads the settings at most this often
+WORK_NOTES_POLL_S = 20.0           # how often the recorder looks for VS Code in front
+WORK_NOTES_SAVE_S = 300.0          # ...and saves at most this often (sooner on a new project)
+WORK_NOTES_TRIGGER_GIT_S = 2.0     # each git read when the routine runs
+
+
+class WelcomeHomeActionsMixin:
+
+    # ------------------------------------------------------------
+    # WELCOME HOME SETTINGS
+    # ------------------------------------------------------------
+
+    def _welcome_settings(self, fresh=False):
+        """The saved Welcome home settings (core/greeting.py defaults for
+        anything missing), or None when there is no database (a bare test
+        Api): then the feature is off and nothing changes. Cached briefly
+        for the wake loop."""
+        memory = getattr(self, "memory", None)
+        if memory is None:
+            return None
+        cached = self.__dict__.get("_welcome_cache")
+        now = time.monotonic()
+        if not fresh and cached and now - cached[0] < WELCOME_CACHE_S:
+            return cached[1]
+        try:
+            raw = memory.get_profile(greeting.PROFILE_KEY, None)
+        except Exception:
+            raw = None
+        settings = greeting.settings_from_saved(raw)
+        self.__dict__["_welcome_cache"] = (now, settings)
+        return settings
+
+    def _welcome_notes(self):
+        memory = getattr(self, "memory", None)
+        if memory is None:
+            return {}
+        try:
+            return greeting.notes_from_saved(memory.get_profile(greeting.NOTES_KEY, ""))
+        except Exception:
+            return {}
+
+    def get_welcome_home(self):
+        """Everything the Settings section shows: the settings, the presets,
+        the phrase and response in use, whether work notes exist and when
+        they were last updated (not what they say), and the wake word state."""
+        s = self._welcome_settings(fresh=True) or greeting.settings_from_saved(None)
+        key = greeting.trigger_key(s)
+        notes = self._welcome_notes()
+        return dict(
+            s,
+            presets=[{"id": p, "label": greeting.PRESETS[p]} for p in greeting.PRESET_ORDER],
+            sensitivities=list(greeting.CLAP_SENSITIVITIES),
+            phrase=greeting.active_phrase(s),
+            response=greeting.response_for(s),
+            default_response=greeting.DEFAULT_RESPONSES[key],
+            notes={"has": bool(notes), "updated": notes.get("updated", "")},
+            listening=bool(getattr(self, "wake_word_active", False)),
+        )
+
+    def set_welcome_home(self, changes):
+        """Save a change from the Settings page (core/greeting.apply_update
+        validates every field; a bad value saves nothing)."""
+        memory = getattr(self, "memory", None)
+        if memory is None:
+            return {"success": False, "error": "Could not save this setting"}
+        current = self._welcome_settings(fresh=True)
+        new, error = greeting.apply_update(current, changes)
+        if error:
+            return dict(self.get_welcome_home(), success=False, error=error)
+        try:
+            memory.set_profile(greeting.PROFILE_KEY, json.dumps(new))
+        except Exception as e:
+            print(f"[WelcomeHome] settings not saved ({type(e).__name__})")
+            return dict(self.get_welcome_home(), success=False,
+                        error="Could not save this setting")
+        self.__dict__.pop("_welcome_cache", None)
+        print(f"[WelcomeHome] settings saved (enabled {'on' if new['enabled'] else 'off'}, "
+              f"trigger {'custom' if new['custom_phrase'] else 'preset'}, "
+              f"vscode {'on' if new['open_vscode'] else 'off'}, "
+              f"details {'on' if new['speak_details'] else 'off'}, "
+              f"listen at launch {'on' if new['listen_at_launch'] else 'off'}, "
+              f"clap-only {'on' if new['clap_only'] else 'off'}, "
+              f"sensitivity {new['clap_sensitivity']})")
+        self._sync_work_notes_recorder()
+        return dict(self.get_welcome_home(), success=True)
+
+    def clear_work_notes(self):
+        """Settings "Clear work notes": the saved record is wiped."""
+        memory = getattr(self, "memory", None)
+        if memory is None:
+            return {"success": False, "error": "Could not clear the notes"}
+        try:
+            memory.set_profile(greeting.NOTES_KEY, "")
+        except Exception as e:
+            print(f"[WorkNotes] not cleared ({type(e).__name__})")
+            return {"success": False, "error": "Could not clear the notes"}
+        print("[WorkNotes] cleared")
+        return {"success": True}
+
+    # ------------------------------------------------------------
+    # WELCOME HOME TRIGGER MATCH
+    # ------------------------------------------------------------
+
+    def _welcome_match(self, text, settings=None):
+        """"preset" / "custom" when ``text`` is the trigger phrase in use and
+        the feature is on, else None. Never raises."""
+        try:
+            s = settings if settings is not None else self._welcome_settings()
+            return greeting.phrase_matches(s, text) if s else None
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------
+    # WELCOME HOME ROUTINE
+    # ------------------------------------------------------------
+
+    def run_welcome_home(self, source="typed", kind="preset", input_mode="text"):
+        """The fixed routine: speak the configured response (plus "You were
+        in <project>."), open VS Code on the noted workspace, show the recap.
+        Refused while a task runs. Returns an ask_mistai-shaped result whose
+        "recap" is the on-screen recap text."""
+        print(f"[WelcomeHome] matched ({kind}) via {source}")
+        lock = getattr(self, "_agent_lock", None)
+        if lock is not None and lock.locked():
+            print("[WelcomeHome] skipped (task running)")
+            if source in ("typed", "voice"):
+                self.speak(WELCOME_BUSY_SPEECH)
+            return {"success": False, "error": "busy", "busy": True, "steps": 0,
+                    "command": {"action": "done", "parameter": "", "speech": WELCOME_BUSY_SPEECH}}
+        running = self.__dict__.setdefault("_welcome_running", threading.Lock())
+        if not running.acquire(blocking=False):
+            print("[WelcomeHome] skipped (already running)")
+            return {"success": True, "steps": 0, "error": "",
+                    "command": {"action": "done", "parameter": "", "speech": ""}}
+        try:
+            self.__dict__["_welcome_last"] = time.monotonic()
+            settings = self._welcome_settings(fresh=True) or greeting.settings_from_saved(None)
+            notes = self._welcome_recap_notes()
+            recap = greeting.recap_text(notes)
+            speech = greeting.spoken_line(greeting.response_for(settings), notes,
+                                          settings["speak_details"])
+            self.speak(speech)
+            problem = ""
+            if settings["open_vscode"]:
+                ok, problem = self._welcome_open_vscode(notes.get("folder"))
+                if problem:
+                    self.speak(problem)
+            chat = speech + (" " + problem if problem else "")
+            self._welcome_show(chat, recap, source)
+            print(f"[WelcomeHome] done (notes {'yes' if notes else 'no'}, "
+                  f"recap {'shown' if recap else 'none'}, vscode "
+                  f"{'off' if not settings['open_vscode'] else 'failed' if problem else 'ok'})")
+            return {"success": True, "steps": 0, "error": "", "recap": recap,
+                    "command": {"action": "done", "parameter": "", "speech": chat}}
+        finally:
+            running.release()
+
+    def _welcome_trigger(self, source, kind="preset"):
+        """A spoken (wake loop) or clap trigger: run the routine on its own
+        thread under the conversation lock, so it never overlaps a voice
+        turn, and not again within WELCOME_DEBOUNCE_S. True when started."""
+        last = self.__dict__.get("_welcome_last", -1e9)
+        if time.monotonic() - last < WELCOME_DEBOUNCE_S:
+            print(f"[WelcomeHome] skipped via {source} (just ran)")
+            return False
+        convo = getattr(self, "_conversation_lock", None)
+        if convo is None or not convo.acquire(blocking=False):
+            print(f"[WelcomeHome] skipped via {source} (conversation active)")
+            return False
+        self.__dict__["_welcome_last"] = time.monotonic()
+
+        def worker():
+            try:
+                self.run_welcome_home(source=source, kind=kind, input_mode="voice")
+            except Exception as e:
+                print(f"[WelcomeHome] routine failed ({type(e).__name__})")
+            finally:
+                convo.release()
+
+        try:
+            threading.Thread(target=worker, daemon=True, name="WelcomeHome").start()
+        except Exception:
+            convo.release()
+            raise
+        return True
+
+    def start_listening_at_launch(self):
+        """main(): with "Start listening when MistAI starts" on, the wake loop
+        starts now (the page's switch and both orbs show it); off = the wake
+        switch stays off at launch, as before. Returns True when started."""
+        settings = self._welcome_settings(fresh=True)
+        if not (settings and settings.get("listen_at_launch")):
+            return False
+        self.start_wake_word_detection()
+        print("[WelcomeHome] listening at launch: on"
+              + (" (clap-only)" if self._welcome_claps_only(settings) else ""))
+        return True
+
+    # ------------------------------------------------------------
+    # CLAP DETECTION ON THE WAKE LOOP
+    # ------------------------------------------------------------
+    # core/greeting.py ClapDetector behind a ClapTap on the wake loop's own
+    # microphone stream (the _StoppableStream pattern): no second stream, no
+    # audio kept, nothing sent. Clap-only mode reads the mic in short slices
+    # under _mic_lock (released between slices, so push-to-talk and
+    # confirmations get it at once) and never calls the speech service.
+    # Logs: numbers only ("[Clap] detected peak=.. gap=..", the per-chunk cost).
+
+    CLAP_SLICE_S = 1.0
+
+    def _clap_detector(self, state, settings):
+        """The loop's detector while Welcome home is on (rebuilt when the
+        sensitivity changes), else None. ``state`` holds it between passes."""
+        if not (settings and settings.get("enabled")):
+            return None
+        sens = settings.get("clap_sensitivity", "medium")
+        det = state.get("detector")
+        if det is None or det.sensitivity != sens:
+            det = state["detector"] = greeting.ClapDetector(sens)
+            state["meter"] = state.get("meter") or greeting.CostMeter()
+            state["logged"] = False
+        return det
+
+    def _clap_tap(self, src, detector, meter):
+        """Wrap the open microphone's stream in a ClapTap (None without a
+        stream). Logs the stream format once per detector."""
+        stream = getattr(src, "stream", None)
+        if stream is None:
+            return None
+        width = getattr(src, "SAMPLE_WIDTH", 2) or 2
+        rate = getattr(src, "SAMPLE_RATE", 16000) or 16000
+        if not getattr(detector, "_format_logged", False):
+            detector._format_logged = True
+            print(f"[Clap] listening on the wake loop's stream ({rate} Hz, "
+                  f"{getattr(src, 'CHUNK', 0)}-sample chunks, sensitivity {detector.sensitivity})")
+        tap = greeting.ClapTap(stream, detector, width, rate, meter)
+        src.stream = tap
+        return tap
+
+    def _clap_only_pass(self, detector, meter):
+        """One clap-only slice: hold the mic at most CLAP_SLICE_S, feeding the
+        detector; yield at once to push-to-talk, Mist's voice or a switch off.
+        Never calls the speech service."""
+        tts = getattr(self, "tts", None)
+        if getattr(tts, "speaking", False):
+            tts.wait_until_done(timeout=1.0)
+            return None
+        if self._ptt_wants_mic():
+            time.sleep(0.1)
+            return None
+        if not self._mic_lock.acquire(blocking=False):
+            time.sleep(0.2)
+            return None
+        hit = None
+        try:
+            with self.microphone as src:
+                tap = self._clap_tap(src, detector, meter)
+                if tap is None:
+                    return None
+                chunk = getattr(src, "CHUNK", 1024) or 1024
+                end = time.monotonic() + self.CLAP_SLICE_S
+                while (time.monotonic() < end and self._wake_enabled.is_set()
+                       and not self._ptt_wants_mic() and not getattr(tts, "speaking", False)):
+                    if not tap.read(chunk) and not tap.fired:
+                        break
+                    if tap.fired:
+                        hit = tap.fired
+                        break
+        except Exception as e:
+            print(f"[Clap] listen error ({type(e).__name__})")
+            time.sleep(0.5)
+        finally:
+            self._mic_lock.release()
+        if hit:
+            self._on_clap(hit)
+        return hit
+
+    def _on_clap(self, hit):
+        """A double clap was heard: the same routine as the phrase, unless a
+        task runs. Numbers only in the log."""
+        print(f"[Clap] detected peak={hit.get('peak_db', 0):.1f}dBFS gap={hit.get('gap', 0):.2f}s")
+        lock = getattr(self, "_agent_lock", None)
+        if lock is not None and lock.locked():
+            print("[Clap] ignored (task running)")
+            return False
+        return self._welcome_trigger("clap", "clap")
+
+    def _welcome_show(self, chat, recap, source):
+        """The routine on screen: wake/clap triggers add Mist's line and the
+        recap to the chat (typed/voice turns show the line themselves); the
+        recap also goes to the caption and the orb's note panel."""
+        if source in ("wake", "clap"):
+            self._notify_js(f'handleGreeting("{esc(chat)}","{esc(recap)}")')
+        elif source == "voice" and recap:
+            self._notify_js(f'handleGreeting("","{esc(recap)}")')
+        if recap:
+            if getattr(self, "captions_enabled", False) and getattr(self, "caption_window", None):
+                try:
+                    self.caption_window.show_status(recap, 8)
+                except Exception:
+                    pass
+            orb = getattr(self, "_orb", None)
+            if orb is not None:
+                try:
+                    orb.show_note(recap)
+                except Exception as e:
+                    print(f"[WelcomeHome] note panel failed ({type(e).__name__})")
+
+    def _welcome_recap_notes(self):
+        """The saved notes with the noted repo's git state read again now
+        (read-only, short timeouts); the saved values when git cannot be
+        read (drive or repo gone)."""
+        notes = self._welcome_notes()
+        folder = notes.get("folder")
+        if folder:
+            git = greeting.git_summary(folder, timeout=WORK_NOTES_TRIGGER_GIT_S)
+            if git:
+                notes.update({k: git[k] for k in ("branch", "commit", "subject") if git.get(k)})
+                if isinstance(git.get("dirty"), int):
+                    notes["dirty"] = git["dirty"]
+        return notes
+
+    # ------------------------------------------------------------
+    # WORK NOTES RECORDER
+    # ------------------------------------------------------------
+    # Only while Welcome home is on: every WORK_NOTES_POLL_S a daemon thread
+    # looks at the foreground window's PROCESS; only when it is VS Code is
+    # its title read, and only the workspace (folder) name kept. At most every
+    # WORK_NOTES_SAVE_S (sooner when the project changes), and at exit, the
+    # notes are saved: that name, the matching folder from VS Code's own
+    # storage.json, and the repo's branch / last commit / uncommitted count
+    # (read-only git). No screenshots, page or file contents, typed text or
+    # other apps' titles. Logs: counts and yes/no only.
+
+    def _vscode_foreground_project(self):
+        """(True, workspace name or None) when VS Code's window is in front,
+        else (False, None). Another app's title is never read."""
+        try:
+            import win32gui
+            import win32process
+
+            hwnd = win32gui.GetForegroundWindow()
+            if not hwnd:
+                return False, None
+            pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+            name = psutil.Process(pid).name()
+        except Exception:
+            return False, None
+        if not process_matches("code", name):
+            return False, None
+        try:
+            title = win32gui.GetWindowText(hwnd)
+        except Exception:
+            title = ""
+        return True, greeting.project_from_title(title)
+
+    # Notes equal to the saved ones but for their "updated" time are not
+    # written again; "[WorkNotes] unchanged (N checks)" is logged at most every
+    # WORK_NOTES_QUIET_LOG_S, counting the checks skipped since the last line.
+    WORK_NOTES_QUIET_LOG_S = 600.0
+
+    def _work_notes_unchanged(self, prev, notes, reason):
+        def bare(n):
+            return {k: v for k, v in (n or {}).items() if k != "updated"}
+
+        if bare(prev) != bare(notes):
+            return False
+        n = self.__dict__.get("_notes_same", 0) + 1
+        last = self.__dict__.get("_notes_same_logged", -1e9)
+        if time.monotonic() - last >= self.WORK_NOTES_QUIET_LOG_S:
+            print(f"[WorkNotes] unchanged ({reason}; {n} check{'s' if n != 1 else ''}, not saved)")
+            self.__dict__["_notes_same_logged"] = time.monotonic()
+            n = 0
+        self.__dict__["_notes_same"] = n
+        return True
+
+    def _record_work_notes(self, project=None, reason="poll"):
+        """Save new notes from VS Code's storage, the project name and git.
+        Never raises; returns the saved notes (or None)."""
+        memory = getattr(self, "memory", None)
+        if memory is None:
+            return None
+        try:
+            prev = self._welcome_notes()
+            folders = greeting.vscode_folders()
+            folder = greeting.folder_for_project(project, folders)
+            if not folder and (not project or project == prev.get("project")):
+                folder = prev.get("folder")
+            git = greeting.git_summary(folder) if folder else None
+            notes = greeting.build_notes(prev, project=project, folders=folders, git=git)
+            if not notes:
+                return None
+            if self._work_notes_unchanged(prev, notes, reason):
+                return notes
+            memory.set_profile(greeting.NOTES_KEY, json.dumps(notes))
+            print(f"[WorkNotes] saved ({reason}; project {'yes' if notes.get('project') else 'no'}, "
+                  f"folder {'yes' if notes.get('folder') else 'no'}, git {'yes' if git else 'no'}, "
+                  f"uncommitted {notes.get('dirty', 'na')})")
+            return notes
+        except Exception as e:
+            print(f"[WorkNotes] not saved ({type(e).__name__})")
+            return None
+
+    def _sync_work_notes_recorder(self):
+        """Run the recorder while Welcome home is on (started on first use;
+        it idles while off). Returns the thread or None."""
+        settings = self._welcome_settings(fresh=True)
+        on = bool(settings and settings.get("enabled"))
+        active = self.__dict__.setdefault("_notes_active", threading.Event())
+        if not on:
+            active.clear()
+            return None
+        active.set()
+        thread = self.__dict__.get("_notes_thread")
+        if thread is not None and thread.is_alive():
+            return thread
+        self.__dict__.setdefault("_notes_stop", threading.Event()).clear()
+        thread = threading.Thread(target=self._work_notes_loop, daemon=True, name="WorkNotes")
+        self.__dict__["_notes_thread"] = thread
+        thread.start()
+        return thread
+
+    start_work_notes = _sync_work_notes_recorder
+
+    def _work_notes_loop(self):
+        stop = self.__dict__.setdefault("_notes_stop", threading.Event())
+        active = self.__dict__.setdefault("_notes_active", threading.Event())
+        last_save, last_project = -1e9, None
+        while not stop.wait(WORK_NOTES_POLL_S):
+            if not active.is_set():
+                continue
+            front, project = self._vscode_foreground_project()
+            if not front:
+                continue
+            self.__dict__["_notes_seen"] = project or last_project or True
+            now = time.monotonic()
+            if project != last_project or now - last_save >= WORK_NOTES_SAVE_S:
+                if self._record_work_notes(project, "vscode in front") is not None:
+                    last_save, last_project = now, project
+
+    def save_work_notes_at_exit(self):
+        """At exit (main()'s cleanup): one last save when VS Code was in front
+        this session and Welcome home is on; then the recorder stops."""
+        stop = self.__dict__.get("_notes_stop")
+        if stop is not None:
+            stop.set()
+        seen = self.__dict__.get("_notes_seen")
+        settings = self._welcome_settings(fresh=True)
+        if not (seen and settings and settings.get("enabled")):
+            return None
+        return self._record_work_notes(seen if isinstance(seen, str) else None, "exit")
+
+    # ------------------------------------------------------------
+    # WELCOME HOME VS CODE
+    # ------------------------------------------------------------
+    # The existing verified launch path, not an agent action: a VS Code
+    # window already open is brought to the front (switch_to_app); else
+    # Code.exe (App Paths, or next to the `code` command) is started on the
+    # noted folder and its window awaited (_wait_for_app_window); else the
+    # Start-apps chain of open_app, only when the Start menu lists VS Code
+    # (never the Start-menu typing fallback). Problems come back as one plain
+    # sentence for Mist to say.
+
+    WELCOME_VSCODE_WAIT_S = 10.0
+
+    def _vscode_exe(self):
+        """Code.exe from App Paths, else next to the `code` command
+        (<install>\\bin\\code.cmd -> <install>\\Code.exe), else None."""
+        exe = self._resolve_app_exe("code")
+        if exe:
+            return exe
+        cli = shutil.which("code")
+        if cli:
+            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "Code.exe")
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
+    # ------------------------------------------------------------------
+    # WELCOME HOME: VS CODE FOCUS FALLBACK
+    # ------------------------------------------------------------------
+    # Windows may refuse to bring VS Code forward (focus-stealing rules). Then:
+    # 1) open the folder again through VS Code's own launcher with
+    #    --reuse-window (its running instance raises its window), wait up to
+    #    WELCOME_VSCODE_REFOCUS_S; 2) flash its taskbar button; 3) say so plainly
+    #    (VSCODE_NO_FOCUS_SPEECH). The recap panel is shown by the caller anyway.
+    WELCOME_VSCODE_REFOCUS_S = 3.0
+    VSCODE_NO_FOCUS_SPEECH = "VS Code is open but Windows wouldn't bring it forward."
+
+    def _vscode_focus_fallback(self, folder):
+        """(ok, problem) after switch_to_app could not bring VS Code forward."""
+        exe = self._vscode_exe()
+        if exe:
+            args = [exe, "--reuse-window"] + ([folder] if folder and os.path.isdir(folder) else [])
+            try:
+                subprocess.Popen(args)
+            except Exception as e:
+                print(f"[WelcomeHome] vscode: reuse-window launch failed ({type(e).__name__})")
+            else:
+                deadline = time.monotonic() + self.WELCOME_VSCODE_REFOCUS_S
+                while time.monotonic() < deadline:
+                    if self.app_window_state("code")[0] == "foreground":
+                        print("[WelcomeHome] vscode: in front after reuse-window")
+                        return True, ""
+                    time.sleep(0.2)
+        hwnd = self._find_hwnd_by_process_name("code")
+        if hwnd and flash_taskbar_button(hwnd):
+            print("[WelcomeHome] vscode: taskbar button flashed")
+        print("[WelcomeHome] vscode: Windows refused focus")
+        return False, self.VSCODE_NO_FOCUS_SPEECH
+
+    def _welcome_open_vscode(self, folder):
+        """(ok, problem): VS Code in front, on ``folder`` when it is launched
+        here. Never raises; logs labels only."""
+        try:
+            state, _title = self.app_window_state("code")
+            if state == "foreground":
+                print("[WelcomeHome] vscode: already in front")
+                return True, ""
+            if state == "visible":
+                if self.switch_to_app("code"):
+                    print("[WelcomeHome] vscode: brought to the front")
+                    return True, ""
+                return self._vscode_focus_fallback(folder)
+            exe = self._vscode_exe()
+            if exe:
+                args = [exe] + ([folder] if folder and os.path.isdir(folder) else [])
+                try:
+                    subprocess.Popen(args)
+                except Exception as e:
+                    print(f"[WelcomeHome] vscode: launch failed ({type(e).__name__})")
+                    return False, "VS Code didn't start."
+                if self._wait_for_app_window("code", timeout=self.WELCOME_VSCODE_WAIT_S):
+                    print(f"[WelcomeHome] vscode: opened ({'workspace' if len(args) > 1 else 'no workspace'})")
+                    if (not self.switch_to_app("code")
+                            and self.app_window_state("code")[0] != "foreground"):
+                        return self._vscode_focus_fallback(folder)
+                    return True, ""
+                print("[WelcomeHome] vscode: no window")
+                return False, "VS Code didn't open a window."
+            if self._start_app_candidates("Visual Studio Code"):
+                if self._act_open_app("Visual Studio Code"):
+                    print("[WelcomeHome] vscode: opened (start apps)")
+                    return True, ""
+                return False, "VS Code didn't open."
+            print("[WelcomeHome] vscode: not found")
+            return False, "I couldn't find VS Code on this PC."
+        except Exception as e:
+            print(f"[WelcomeHome] vscode: failed ({type(e).__name__})")
+            return False, "I couldn't open VS Code."
+
+
+
+# ============================================================
 # API CLASS
 # ============================================================
 
-class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
+class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
     _BROWSER_APP_NAMES = {"firefox", "chrome", "edge", "browser"}
 
     _DEFAULT_HOTKEY = "ctrl+k"  # fallback only if the LLM genuinely can't answer
@@ -1366,6 +2162,8 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         self.browser = BrowserSession(firefox_signins=self.get_firefox_signins)
         self.browser.pointer_fn = self._orb_point_page
         self.browser.pointer_active_fn = self._orb_pointer_active
+        # Stop ends a wait for the browser's start within half a second.
+        self.browser.stop_fn = self._stop_requested.is_set
         self._pending_answer = None
         self._pending_source = None     # "button" or "typed", with _pending_answer
         self._answer_event = threading.Event()
@@ -1767,22 +2565,44 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
 
     def stop_wake_word_detection(self):
         with self._wake_lock:
+            was_on = self.wake_word_active
             self.wake_word_active = False
             self._wake_enabled.clear()
+        if was_on:
+            self._log_wake_clips()
         return {"success": True}
 
     def shutdown_wake_word_detection(self):
         """Permanently end the wake worker during application teardown."""
         with self._wake_lock:
+            was_on = self.wake_word_active
             self.wake_word_active = False
             self._wake_enabled.clear()
             self._wake_shutdown.set()
+        if was_on:
+            self._log_wake_clips()
         return {"success": True}
 
     # Said on its own (or right after the wake word) while a task is running,
     # these halt the agent. Whole-utterance only -- "stop the music" is a task.
     _VOICE_STOP_WORDS = {"stop", "mist stop", "hey mist stop", "cancel",
                          "mist cancel", "stop it", "abort", "halt"}
+
+    # ------------------------------------------------------------------
+    # WAKE CLIPS SENT COUNTER
+    # ------------------------------------------------------------------
+    # Every wake-loop clip handed to speech-to-text (network) is counted; the
+    # count is logged every WAKE_CLIPS_LOG_EVERY clips and when listening
+    # stops. Numbers only.
+    def _count_wake_clip(self):
+        n = self.__dict__.get("_wake_clips_sent", 0) + 1
+        self.__dict__["_wake_clips_sent"] = n
+        if n % WAKE_CLIPS_LOG_EVERY == 0:
+            print(f"[Wake] {n} clips sent this session")
+        return n
+
+    def _log_wake_clips(self):
+        print(f"[Wake] {self.__dict__.get('_wake_clips_sent', 0)} clips sent this session")
 
     def _google_wake_loop(self):
         rec = sr.Recognizer()
@@ -1801,10 +2621,21 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             print(f"[Wake] MISTAI_WAKE_SAVE_CLIPS=1: saving raw mic clips to "
                   f"{wake_clip_dir()} (room audio; skim before sharing)")
 
+        claps = {"detector": None, "meter": None}    # Welcome home's clap detector
+
         while not self._wake_shutdown.is_set():
             # While off, own no microphone resource. A later enable wakes this
             # same worker rather than racing a replacement worker into life.
             if not self._wake_enabled.wait(timeout=0.2):
+                continue
+
+            # Welcome home on: claps are listened for on this loop's own
+            # stream (a tap, no second stream). Clap-only mode: this pass only
+            # reads the mic for claps; nothing goes to the speech service.
+            welcome = self._welcome_settings()
+            detector = self._clap_detector(claps, welcome)
+            if detector is not None and self._welcome_claps_only(welcome):
+                self._clap_only_pass(detector, claps["meter"])
                 continue
 
             # Calibrate when due, never over TTS, and under the same mic lock
@@ -1827,6 +2658,8 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                         rec.energy_threshold = cal.calibrated(measured, time.monotonic())
                         clamped = (f" (measured {measured:.0f}, clamped to band)"
                                    if rec.energy_threshold != measured else "")
+                        if cal.note:            # untranscribed clips: floor / slow step
+                            clamped = f" (clamped: {cal.note})"
                         print(
                             f"[Wake] Calibrated energy threshold ({reason}): "
                             f"{rec.energy_threshold:.0f}{clamped}"
@@ -1848,10 +2681,12 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 time.sleep(0.2)   # a conversation/ask_user listen owns the mic
                 continue
 
-            audio = None
+            audio = tap = None
             try:
                 if self._wake_enabled.is_set():
                     with self.microphone as src:
+                        if detector is not None:
+                            tap = self._clap_tap(src, detector, claps["meter"])
                         audio = rec.listen(src, timeout=2, phrase_time_limit=6)
             except sr.WaitTimeoutError:
                 pass
@@ -1860,6 +2695,14 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             finally:
                 self._mic_lock.release()
 
+            # A double clap ends the listen at once; a clip of clap-like
+            # bursts only has nothing to transcribe: neither is sent.
+            if tap is not None and tap.fired:
+                self._on_clap(tap.fired)
+                continue
+            if tap is not None and audio is not None and tap.only_claps():
+                print("[Clap] clip not sent (clap-like sounds only)")
+                continue
             if audio is None or self.tts.speaking or not self._wake_enabled.is_set():
                 continue
             clip_end = time.monotonic()
@@ -1871,6 +2714,7 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             clip_s = self._clip_seconds(audio)
             stats = f"(threshold {threshold:.0f}, {clip_s:.1f}s)"
             text = error = None
+            self._count_wake_clip()
             try:
                 text = rec.recognize_google(audio).lower()
                 print(f"[Wake] Heard: {log_text(text, unit='words')} {stats}")
@@ -1908,6 +2752,15 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                     self.speak("Stopping.", interrupt=True)
                 else:
                     self._log_mic_compete(compete, text, "ignored (task running)")
+                continue
+
+            # -- Welcome home: the selected trigger phrase works without the
+            # wake word (and with it, without the "Yes?"); everything else
+            # below is unchanged. Feature off = no match = nothing changes.
+            welcome = self._welcome_match(text)
+            if welcome:
+                self._log_mic_compete(compete, text, "welcome home")
+                self._welcome_trigger("wake", welcome)
                 continue
 
             ww, cmd = fuzzy_wake(text)
@@ -2517,8 +3370,23 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
     def toggle_proactive_mode(self, enabled):
         return {"success": True}
 
+    # The wake word's privacy line (sidebar, under the switch, and in the
+    # release docs). Clap-only mode sends nothing, so it says that instead.
+    WAKE_DISCLOSURE = ("While listening, loud sounds are sent to the speech service "
+                       "to detect the phrase.")
+    CLAP_ONLY_DISCLOSURE = ("Clap-only mode: while listening, Mist only listens for a "
+                            "double clap on this PC; nothing is sent to the speech service.")
+
     def get_wake_word_status(self):
-        return {"active": self.wake_word_active, "wake_words": WAKE_WORDS}
+        claps = self._welcome_claps_only()
+        return {"active": self.wake_word_active, "wake_words": WAKE_WORDS,
+                "claps_only": claps,
+                "disclosure": self.CLAP_ONLY_DISCLOSURE if claps else self.WAKE_DISCLOSURE}
+
+    def _welcome_claps_only(self, settings=None):
+        """Clap-only mode is in effect: Welcome home on with clap-only on."""
+        s = settings if settings is not None else self._welcome_settings()
+        return bool(s and s.get("enabled") and s.get("clap_only"))
 
     def get_proactive_status(self):
         return {"enabled": False}
@@ -3436,6 +4304,14 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                         "error": "",
                     }
 
+            # -- Welcome home: the user's own trigger phrase (Settings) runs
+            # the fixed routine instead of reaching the router or the agent.
+            welcome = self._welcome_match(message)
+            if welcome:
+                return self.run_welcome_home(
+                    source="voice" if input_mode == "voice" else "typed",
+                    kind=welcome, input_mode=input_mode)
+
             # "Mist, resume PortfolioSite" -- intercept before anything else
             # touches the message, and route straight to the saved TaskRecord.
             resume_rec = None
@@ -3452,8 +4328,17 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                         "error": "no such task",
                     }
 
+            # -- "continue": the last task that ended unfinished (a stop, the
+            # step cap, a failed agent call) runs again with its goal and its
+            # progress summary; straight to the agent (no router, no planner).
+            original_goal = message
+            continued = None if resume_rec else self._continue_goal(message)
+            if continued:
+                original_goal = self.__dict__["_unfinished"]["goal"]
+                message = continued
+
             # -- Filler / acknowledgement: answer conversationally, no agent.
-            if self._is_non_actionable(message):
+            if not continued and self._is_non_actionable(message):
                 t = self._normalize_utterance(message)
                 reply = ("You're welcome." if "thank" in t or t in ("ty", "thx")
                          else "Hey. What do you need?" if t in ("hi", "hello", "hey")
@@ -3471,7 +4356,7 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             # -- Conversation layer: pure chat gets one small model call, with
             # no gate, screen, planning or tools. Any doubt or failure falls
             # through to the agent unchanged. Skipped while an agent is busy.
-            if not resume_rec and not self._agent_lock.locked():
+            if not resume_rec and not continued and not self._agent_lock.locked():
                 reply = conversation.try_chat(self, message, gender, model=model)
                 if input_mode == "voice":
                     self._voice_mark("router_done", end=bool(reply))
@@ -3501,6 +4386,11 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                     my_gen = self._agent_generation
                     self._agent_task = message
                     self._agent_started_at = time.time()
+                    # "continue" keeps the original goal; any other task
+                    # replaces the unfinished one it could have continued.
+                    self._task_goal = original_goal
+                    if not continued:
+                        self.__dict__.pop("_unfinished", None)
 
             if gate_taken:
                 self._trusted_project_roots = set()
@@ -3572,7 +4462,8 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 self._restore_after_task(my_gen)
                 done_event.set()
 
-            self.memory.add_conversation("user", message)
+            self.memory.add_conversation("user", original_goal if not continued
+                                         else "continue")
 
             if input_mode == "voice":
                 heartbeat = self._start_heartbeat(my_gen)
@@ -3619,6 +4510,8 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             speech = result_holder.get("speech", "")
             if speech:
                 self.memory.add_conversation("assistant", speech)
+            if result_holder.get("success"):
+                self.__dict__.pop("_unfinished", None)     # nothing left to continue
 
             return {
                 "success": result_holder.get("success", False),
@@ -3641,6 +4534,41 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 if minimized:
                     self._restore_after_task(my_gen)
             return {"success": False, "error": str(e)}
+
+    # ------------------------------------------------------------
+    # CONTINUE AN UNFINISHED TASK
+    # ------------------------------------------------------------
+    # A task that ended with a progress summary (agent.py TASK PROGRESS) is
+    # kept for UNFINISHED_KEEP_S; saying one of CONTINUE_UTTERANCES runs its
+    # goal again with the summary as context (in the goal text, never the
+    # system prompt). Any other task drops it. Logs labels only.
+
+    CONTINUE_UTTERANCES = {"continue", "mist continue", "keep going", "go on", "carry on",
+                           "continue please", "please continue", "continue the task",
+                           "pick up where you left off", "continue where you left off"}
+    UNFINISHED_KEEP_S = 1800
+
+    def _remember_unfinished(self, summary):
+        goal = self.__dict__.get("_task_goal")
+        if not goal:
+            return
+        self.__dict__["_unfinished"] = {"goal": goal, "summary": str(summary or ""),
+                                        "at": time.monotonic()}
+        print("[Continue] unfinished task kept for 'continue'")
+
+    def _continue_goal(self, message):
+        """The goal text for a "continue", or None (not a continue, nothing
+        unfinished, or it is older than UNFINISHED_KEEP_S)."""
+        if self._normalize_utterance(message) not in self.CONTINUE_UTTERANCES:
+            return None
+        kept = self.__dict__.get("_unfinished")
+        if not kept or time.monotonic() - kept["at"] > self.UNFINISHED_KEEP_S:
+            print("[Continue] nothing unfinished to continue")
+            return None
+        summary = kept["summary"].replace(CONTINUE_OFFER, "").strip()
+        print("[Continue] picking up the unfinished task")
+        return (f"{kept['goal']}{CONTINUE_MARK}: {summary} Pick up from where it stopped; "
+                "do not redo steps that already worked.]")
 
     def execute_action(self, action_type, parameter, speech=""):
         if speech:
@@ -4147,10 +5075,13 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         register a process well before they have anything to show."""
         deadline = time.time() + timeout
         watched = getattr(getattr(self, "live", None), "window_events", None)
+        stop = self.__dict__.get("_stop_requested")
         while time.time() < deadline:
             state, _ = self.app_window_state(app_lower)
             if state in ("foreground", "visible"):
                 return True
+            if stop is not None and stop.is_set():
+                return False        # Stop: no more waiting (within one poll)
             if isinstance(watched, clip.WindowEvents) and watched.healthy():
                 # Wake on the next window event instead of a blind 0.4 s
                 # (the same check, the same timeout).
@@ -5436,9 +6367,15 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 f"exactly 'unknown'."
             )
             model = self.current_model()
-            # model_chain: the model, then the next one once after an HTTP error.
+            # model_chain: the model, then the next one once after an HTTP error;
+            # a route that rejected the key is skipped (config PROVIDER HEALTH).
             chain = model_chain(model)
+            r = None
             for attempt, attempt_model in enumerate(chain):
+                name = provider_name(attempt_model)
+                if PROVIDERS.skip(name):
+                    print(f"[Hotkey] {name} skipped (it rejected the key earlier)")
+                    continue
                 r = requests.post(
                     url,
                     json={"message": prompt, "model": attempt_model},
@@ -5448,10 +6385,11 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 if r.ok:
                     break
                 print(f"[Hotkey] {describe_api_error(r)}")
+                PROVIDERS.failed("Hotkey", name, r.status_code)
                 if attempt + 1 < len(chain):
                     print(model_failover_line("Hotkey", attempt_model, r.status_code,
                                               chain[attempt + 1]))
-            if not r.ok:
+            if r is None or not r.ok:
                 return None
             raw = r.json().get("response", "").strip().lower()
             if "unknown" in raw:
@@ -6021,13 +6959,15 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
         return os.path.join(os.path.expanduser("~"), fallback_subdir)
 
     def _act_run_command(self, param):
+        # "[timeout=N] command": N seconds (capped); the gate already asked
+        # when N is over the default (tools.command_timeout).
+        limit, param, _asked = command_timeout(param)
         param = self._resolve_path_placeholders(param)
         try:
-            result = subprocess.run(
+            result = run_bounded(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", param],
-                capture_output=True,
-                text=True,
-                timeout=15,
+                limit,
+                stop_event=getattr(self, "_stop_requested", None),
             )
             stdout = (result.stdout or "").strip()
             stderr = (result.stderr or "").strip()
@@ -6095,7 +7035,10 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 "has_warnings": False,
                 "status": "COMMAND TIMED OUT",
             }
-            details = ["COMMAND TIMED OUT (15 seconds)."]
+            print(f"[Command] timed out after {limit}s -- stopped it (process tree)")
+            details = [f"COMMAND TIMED OUT: timed out after {limit}s, stopped it (the command and "
+                       "everything it started). If it needs longer, start the command with "
+                       f"[timeout=N] (at most {RUN_COMMAND_MAX_TIMEOUT_S}s; the user is asked)."]
             withheld = secret_output_reason(param, f"{stdout}\n{stderr}")
             if withheld:
                 self.last_command_result["stdout"] = ""
@@ -6107,6 +7050,17 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
                 if stderr:
                     details.append(f"STDERR: {stderr}")
             self.last_result_text = "\n".join(details)[:_RESULT_MEMORY_CHARS]
+            return False
+        except CommandStopped:
+            # Output read before the stop is not shown: the task is ending.
+            self.last_command_result = {
+                "command": param, "completed": False, "timed_out": False, "stopped": True,
+                "success": False, "exit_code": None, "stdout": "", "stderr": "",
+                "has_warnings": False, "status": "COMMAND STOPPED",
+            }
+            print("[Command] stopped by the user -- process tree killed")
+            self.last_result_text = ("COMMAND STOPPED: the user pressed Stop; the command and "
+                                     "everything it started were stopped.")
             return False
         except Exception as e:
             self.last_command_result = {
@@ -6815,5 +7769,6 @@ class Api(WindowActionsMixin, SystemActionsMixin, BrowserActionsMixin):
             self.last_result_text = (text or "")[:_RESULT_MEMORY_CHARS]
             return True
         except Exception as e:
+            self._browser_failed("browser_get_text", self._browser_failure_kind(e))
             self.last_result_text = f"browser_get_text failed: {e}"
             return False

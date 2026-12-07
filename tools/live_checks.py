@@ -1077,7 +1077,9 @@ def chk_network_down(ctx):
     fails = []
     if r.success:
         fails.append("the task reported success with the network down")
-    if r.speech != NETWORK_FAILURE_SPEECH and NETWORK_FAILURE_SPEECH not in r.spoken:
+    # The sentence leads; the local progress summary (agent.ProgressLog) may follow it.
+    if (not str(r.speech or "").startswith(NETWORK_FAILURE_SPEECH)
+            and NETWORK_FAILURE_SPEECH not in r.spoken):
         fails.append("the fixed network sentence was not the answer")
     if getattr(ctx.runner, "tee", None) and canary in ctx.runner.tee.text[log_start:]:
         fails.append("the request text reached the log")

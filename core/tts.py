@@ -52,6 +52,8 @@ from .config import (
     WAKE_RECAL_AFTER_FAILURES,
     WAKE_RECAL_IDLE_S,
     WAKE_RECAL_RETRY_S,
+    WAKE_FLOOR_SHARE,
+    WAKE_RECOVER_STEP,
 )
 
 
@@ -591,6 +593,10 @@ class VoiceTimer:
 #     opening clips: the threshold is too low),
 #   * once, WAKE_RECAL_RETRY_S after a result outside the band (it is clamped
 #     meanwhile; a second out-of-band result is kept, clamped, to avoid a loop).
+# A recalibration forced by untranscribed clips never lowers the threshold
+# below WAKE_FLOOR_SHARE of the startup one and lowers it at most
+# WAKE_RECOVER_STEP per calibration (raising is free); ``note`` then says why
+# (numbers only) for the caller's log line.
 # Pure bookkeeping: the caller owns the microphone, TTS and lock checks.
 
 # ============================================================
@@ -600,8 +606,13 @@ class VoiceTimer:
 class WakeCalibration:
     def __init__(self, low=WAKE_ENERGY_MIN, high=WAKE_ENERGY_MAX,
                  idle_s=WAKE_RECAL_IDLE_S, max_failures=WAKE_RECAL_AFTER_FAILURES,
-                 retry_s=WAKE_RECAL_RETRY_S):
+                 retry_s=WAKE_RECAL_RETRY_S, floor_share=WAKE_FLOOR_SHARE,
+                 recover_step=WAKE_RECOVER_STEP):
         self.low, self.high = low, high
+        self.floor_share, self.recover_step = floor_share, recover_step
+        self.baseline = None        # the startup calibration (after the band)
+        self.current = None         # the threshold in use
+        self.note = ""              # why the last result was held up, or ""
         self.idle_s, self.max_failures, self.retry_s = idle_s, max_failures, retry_s
         self._forced = "startup"
         self._retry_at = None
@@ -621,7 +632,22 @@ class WakeCalibration:
     def calibrated(self, measured, now):
         """Record a finished calibration; return the threshold to use."""
         was_retry = self._retry_at is not None
+        from_clips = "untranscribed" in str(self._forced or "")
         threshold = min(max(measured, self.low), self.high)
+        self.note = ""
+        if self.baseline is None:
+            self.baseline = threshold
+        elif from_clips and self.current is not None and threshold < self.current:
+            floor = self.baseline * self.floor_share
+            slow = self.current * (1.0 - self.recover_step)
+            held = max(threshold, floor, slow)
+            if held != threshold:
+                self.note = (f"measured {measured:.0f}, held at {held:.0f} (floor {floor:.0f} = "
+                             f"{self.floor_share:.0%} of startup {self.baseline:.0f}, "
+                             f"step {self.recover_step:.0%})")
+                threshold = held
+                measured = threshold            # a held value is not out of band
+        self.current = threshold
         self._forced = None
         self._failures = 0
         self._last_activity = now

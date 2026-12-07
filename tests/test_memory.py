@@ -37,6 +37,12 @@
 #   30. PROJECT STATE SAFETY TESTS
 #   31. PROJECT STATE SAFETY HELPERS
 #   32. PROJECT STATE SAFETY TESTS (2)
+#   33. WORK NOTES
+#   34. WORK NOTES HELPERS
+#   35. WORK NOTES GIT TESTS
+#   36. WORK NOTES VS CODE TESTS
+#   37. WORK NOTES RECORD TESTS
+#   38. RUN_COMMAND TIMEOUT AND STOP
 # ============================================================
 
 """Memory, stored content and project/workspace safety."""
@@ -1353,7 +1359,7 @@ def test_patch_json_preserves_package_scripts_and_dependencies(tmp_path):
 def test_command_result_preserves_stdout_stderr_and_warning_status(monkeypatch, tmp_path):
     api = _api_with_workspace(tmp_path)
     monkeypatch.setattr(
-        "core.api.subprocess.run",
+        "core.api.run_bounded",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(
             _args[0], 0, "installed package\nwarning optional dependency", "stderr note"
         ),
@@ -1371,7 +1377,7 @@ def test_command_result_preserves_stdout_stderr_and_warning_status(monkeypatch, 
 def test_command_result_handles_nonzero_timeout_and_empty_output(monkeypatch, tmp_path):
     api = _api_with_workspace(tmp_path)
     monkeypatch.setattr(
-        "core.api.subprocess.run",
+        "core.api.run_bounded",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(_args[0], 7, "useful stdout", "failure"),
     )
     assert not Api._act_run_command(api, "failing-command")
@@ -1381,7 +1387,7 @@ def test_command_result_handles_nonzero_timeout_and_empty_output(monkeypatch, tm
     assert "COMMAND FAILED" in api.last_result_text
 
     monkeypatch.setattr(
-        "core.api.subprocess.run",
+        "core.api.run_bounded",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             subprocess.TimeoutExpired("slow-command", 15, output="partial", stderr="still running")
         ),
@@ -1391,7 +1397,7 @@ def test_command_result_handles_nonzero_timeout_and_empty_output(monkeypatch, tm
     assert "COMMAND TIMED OUT" in api.last_result_text
 
     monkeypatch.setattr(
-        "core.api.subprocess.run",
+        "core.api.run_bounded",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(_args[0], 0, "", ""),
     )
     assert Api._act_run_command(api, "quiet-command")
@@ -1405,7 +1411,7 @@ def test_command_result_handles_nonzero_timeout_and_empty_output(monkeypatch, tm
 
 def _fake_run(monkeypatch, code, stdout="", stderr=""):
     monkeypatch.setattr(
-        "core.api.subprocess.run",
+        "core.api.run_bounded",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(_args[0], code, stdout, stderr),
     )
 
@@ -1623,3 +1629,545 @@ def test_move_and_copy_log_no_names_or_paths(tmp_path, monkeypatch, capsys):
     assert log.count("[Exec] move_files(<") == 1 and log.count("[Exec] copy_files(<") == 2
     for word in ("mess", "texts", "a.txt", "c.jpg", "pics", "content", str(tmp_path)):
         assert word not in log, word
+
+
+# ============================================================
+# WORK NOTES
+# ============================================================
+
+# Welcome home's work notes (core/greeting.py WORK NOTES sections, Api WORK
+# NOTES RECORDER): VS Code's own storage.json (paths only), the workspace name
+# from VS Code's title, and read-only git (--no-optional-locks, short
+# timeouts) for a temporary repo: clean, dirty, missing, locked. Nothing is
+# ever written to .git.
+
+
+# ============================================================
+# WORK NOTES HELPERS
+# ============================================================
+
+needs_git = pytest.mark.skipif(not __import__("shutil").which("git"), reason="git not installed")
+
+
+def _git_run(repo, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                    "-c", "init.defaultBranch=main", "-C", str(repo)] + list(args),
+                   check=True, capture_output=True)
+
+
+def _repo(tmp_path, name="proj"):
+    repo = tmp_path / name
+    repo.mkdir()
+    _git_run(repo, "init", "-q")
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    _git_run(repo, "add", "a.txt")
+    _git_run(repo, "commit", "-q", "-m", "First commit: add a.txt")
+    return repo
+
+
+def _git_dir_state(repo):
+    """Every file under .git with its size and mtime (what a write would change)."""
+    out = {}
+    for root, _dirs, files in os.walk(repo / ".git"):
+        for f in files:
+            st = os.stat(os.path.join(root, f))
+            out[os.path.relpath(os.path.join(root, f), repo)] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+# ============================================================
+# WORK NOTES GIT TESTS
+# ============================================================
+
+@needs_git
+def test_git_summary_clean_repo(tmp_path):
+    from core.greeting import git_summary
+
+    g = git_summary(str(_repo(tmp_path)))
+    assert g["branch"] == "main" and g["dirty"] == 0
+    assert g["subject"] == "First commit: add a.txt" and 4 <= len(g["commit"]) <= 12
+
+
+@needs_git
+def test_git_summary_dirty_repo_counts_changed_and_untracked_files(tmp_path):
+    from core.greeting import git_summary
+
+    repo = _repo(tmp_path)
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")
+    (repo / "b.txt").write_text("new\n", encoding="utf-8")
+    assert git_summary(str(repo))["dirty"] == 2
+
+
+def test_git_summary_missing_folder_or_not_a_repo_is_none(tmp_path):
+    from core.greeting import git_summary
+
+    assert git_summary(str(tmp_path / "gone")) is None
+    assert git_summary(str(tmp_path)) is None
+    assert git_summary("") is None and git_summary(None) is None
+
+
+def test_git_summary_without_git_is_none(tmp_path, monkeypatch):
+    from core import greeting
+
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(greeting, "_git_exe", lambda: None)
+    assert greeting.git_summary(str(tmp_path)) is None
+
+
+@needs_git
+def test_git_summary_on_a_locked_stale_repo_reads_and_writes_nothing(tmp_path):
+    from core.greeting import git_summary
+
+    repo = _repo(tmp_path)
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")       # stale index: plain status would refresh it
+    lock = repo / ".git" / "index.lock"
+    lock.write_text("", encoding="utf-8")                        # another git is "running"
+    before = _git_dir_state(repo)
+    g = git_summary(str(repo))
+    assert g is not None and g["dirty"] == 1 and g["branch"] == "main"
+    assert _git_dir_state(repo) == before                        # not one byte written to .git
+    assert lock.exists()
+
+
+@needs_git
+def test_git_calls_are_read_only_and_bounded(tmp_path, monkeypatch):
+    from core import greeting
+
+    calls = []
+    real = subprocess.run
+
+    def spy(cmd, **kw):
+        calls.append((cmd, kw))
+        return real(cmd, **kw)
+
+    repo = _repo(tmp_path)
+    monkeypatch.setattr(greeting.subprocess, "run", spy)
+    greeting.git_summary(str(repo), timeout=2.5)
+    assert len(calls) == 3
+    for cmd, kw in calls:
+        assert cmd[1:4] == ["--no-optional-locks", "-c", "core.fsmonitor=false"]
+        assert cmd[6] in ("rev-parse", "log", "status")
+        assert kw["timeout"] == 2.5 and "shell" not in kw
+        assert kw["env"]["GIT_OPTIONAL_LOCKS"] == "0"
+
+
+def test_git_timeout_is_skipped_quietly(tmp_path, monkeypatch):
+    from core import greeting
+
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(greeting, "_git_exe", lambda: "git")
+
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired("git", 1)
+
+    monkeypatch.setattr(greeting.subprocess, "run", slow)
+    assert greeting.git_summary(str(tmp_path)) is None
+
+
+# ============================================================
+# WORK NOTES VS CODE TESTS
+# ============================================================
+
+def _storage(tmp_path, data):
+    path = tmp_path / "storage.json"
+    path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def test_vscode_folders_reads_only_the_window_folders(tmp_path):
+    from core.greeting import vscode_folders
+
+    path = _storage(tmp_path, {
+        "windowsState": {
+            "lastActiveWindow": {"folder": "file:///d%3A/MistAI%20Desktop", "backupPath": "x"},
+            "openedWindows": [{"folder": "file:///c%3A/Users/u/proj"},
+                              {"folder": "vscode-remote://wsl+Ubuntu/home/u/x"},
+                              {"workspace": {"id": "1"}}],
+        },
+        "telemetry.machineId": "secret-ish",
+    })
+    assert vscode_folders(path) == [os.path.join("d:", os.sep + "MistAI Desktop"),
+                                    os.path.join("c:", os.sep + "Users", "u", "proj")]
+
+
+@pytest.mark.parametrize("data", ["{not json", "[]", {"windowsState": "x"}, {}])
+def test_vscode_folders_unreadable_storage_is_empty(tmp_path, data):
+    from core.greeting import vscode_folders
+
+    assert vscode_folders(_storage(tmp_path, data)) == []
+    assert vscode_folders(str(tmp_path / "missing.json")) == []
+
+
+def test_vscode_folders_skips_an_oversized_file(tmp_path, monkeypatch):
+    from core import greeting
+
+    path = _storage(tmp_path, {"windowsState": {"lastActiveWindow": {"folder": "file:///c%3A/p"}}})
+    monkeypatch.setattr(greeting, "STORAGE_MAX_BYTES", 10)
+    assert greeting.vscode_folders(path) == []
+
+
+def test_vscode_storage_path_comes_from_appdata_not_a_fixed_drive(monkeypatch):
+    from core.greeting import vscode_storage_path
+
+    monkeypatch.setenv("APPDATA", os.path.join("Z:", os.sep, "AppData", "Roaming"))
+    assert vscode_storage_path().startswith(os.path.join("Z:", os.sep, "AppData"))
+    monkeypatch.delenv("APPDATA")
+    assert vscode_storage_path() is None
+
+
+@pytest.mark.parametrize("title,project", [
+    ("api.py - MistAI Desktop - Visual Studio Code", "MistAI Desktop"),
+    ("\u25cf api.py - MistAI Desktop - Visual Studio Code", "MistAI Desktop"),
+    ("MistAI Desktop - Visual Studio Code", "MistAI Desktop"),
+    ("api.py \u2014 proj [Administrator] \u2014 Visual Studio Code", "proj"),
+    ("notes.md - Visual Studio Code", None),
+    ("Untitled - Notepad", None),
+    ("", None),
+])
+def test_project_from_title_keeps_only_the_folder_name(title, project):
+    from core.greeting import project_from_title
+
+    assert project_from_title(title) == project
+
+
+# ============================================================
+# WORK NOTES RECORD TESTS
+# ============================================================
+
+def test_build_notes_pairs_the_title_with_its_own_folder_only():
+    from core.greeting import build_notes
+
+    folders = [os.path.join("C:", os.sep, "a", "Other"), os.path.join("C:", os.sep, "a", "Proj")]
+    git = {"branch": "main", "commit": "abc1234", "subject": "Fix", "dirty": 3}
+    n = build_notes({}, project="Proj", folders=folders, git=git)
+    assert n["folder"] == folders[1] and n["project"] == "Proj" and n["dirty"] == 3
+    # A project VS Code has no folder for is never paired with another repo.
+    n = build_notes({}, project="Elsewhere", folders=folders, git=None)
+    assert "folder" not in n and n["project"] == "Elsewhere"
+    # No title: the last active folder; no git now = the old git values for the same folder.
+    prev = {"folder": folders[0], "project": "Other", "branch": "dev", "dirty": 1}
+    n = build_notes(prev, project=None, folders=folders, git=None)
+    assert n["folder"] == folders[0] and n["branch"] == "dev" and n["dirty"] == 1
+
+
+def test_notes_are_capped_and_hold_only_known_fields():
+    from core import greeting
+
+    n = greeting.clean_notes({"project": "p" * 500, "subject": "s" * 500, "commit": "c" * 40,
+                              "branch": "b" * 200, "folder": "f" * 900, "dirty": 5,
+                              "screenshot": "x", "title": "secret.txt - App"})
+    assert set(n) == {"project", "subject", "commit", "branch", "folder", "dirty"}
+    assert len(n["project"]) == greeting.NOTE_NAME_MAX and len(n["subject"]) == greeting.NOTE_SUBJECT_MAX
+    assert len(n["commit"]) == greeting.NOTE_HASH_MAX and len(n["folder"]) == greeting.NOTE_PATH_MAX
+    assert len(json.dumps(n)) < 1200
+    assert greeting.notes_from_saved("not json") == {} and greeting.notes_from_saved("") == {}
+
+
+def test_recap_and_spoken_line():
+    from core.greeting import recap_text, spoken_line
+
+    notes = {"project": "MistAI Desktop", "branch": "agent-fixes", "subject": "Ownership check",
+             "commit": "4333b7d", "dirty": 3}
+    assert recap_text(notes) == ("Last time: MistAI Desktop (agent-fixes). Last commit: "
+                                 "Ownership check (4333b7d). 3 files uncommitted.")
+    assert recap_text({"project": "P", "dirty": 1}) == "Last time: P. 1 file uncommitted."
+    assert recap_text({"project": "P", "dirty": 0}) == "Last time: P. No uncommitted files."
+    assert recap_text({}) == ""
+    short = spoken_line("Welcome back.", notes)
+    assert short == "Welcome back. You were in MistAI Desktop."
+    assert "Ownership" not in short and "agent-fixes" not in short
+    full = spoken_line("Welcome back.", notes, speak_details=True)
+    assert full == ("Welcome back. You were in MistAI Desktop. On branch agent-fixes. "
+                    "Last commit: Ownership check. 3 files uncommitted.")
+    assert spoken_line("Welcome back.", {}) == "Welcome back."
+
+
+def _notes_api(rows=None):
+    from core.api import Api
+
+    api = Api.__new__(Api)
+    api.memory = SimpleNamespace(rows=dict(rows or {}))
+    api.memory.get_profile = lambda k, d=None: api.memory.rows.get(k, d)
+    api.memory.set_profile = lambda k, v: api.memory.rows.__setitem__(k, v)
+    return api
+
+
+def test_record_work_notes_saves_counts_only_in_the_log(monkeypatch, capsys):
+    from core import greeting
+
+    folder = os.path.join("C:", os.sep, "w", "SecretProj")
+    monkeypatch.setattr(greeting, "vscode_folders", lambda path=None: [folder])
+    monkeypatch.setattr(greeting, "git_summary", lambda repo, timeout=3.0: {
+        "branch": "hidden-branch", "commit": "abc", "subject": "Hidden subject", "dirty": 2})
+    api = _notes_api()
+    notes = api._record_work_notes("SecretProj", "vscode in front")
+    saved = json.loads(api.memory.rows["work_notes"])
+    assert saved == notes and saved["folder"] == folder and saved["dirty"] == 2
+    out = capsys.readouterr().out
+    assert "[WorkNotes] saved (vscode in front; project yes, folder yes, git yes, uncommitted 2)" in out
+    for secret in ("SecretProj", "hidden-branch", "Hidden subject", folder):
+        assert secret not in out
+
+
+def test_record_work_notes_skips_unchanged_notes_and_rate_limits_the_line(monkeypatch, capsys):
+    from core import greeting
+    import core.api as api_mod
+
+    folder = os.path.join("C:", os.sep, "w", "Proj")
+    git = {"branch": "main", "commit": "abc", "subject": "s", "dirty": 1}
+    monkeypatch.setattr(greeting, "vscode_folders", lambda path=None: [folder])
+    monkeypatch.setattr(greeting, "git_summary", lambda repo, timeout=3.0: dict(git))
+    clock = [1000.0]
+    monkeypatch.setattr(api_mod.time, "monotonic", lambda: clock[0])
+    api = _notes_api()
+    writes = []
+    real_set = api.memory.set_profile
+    api.memory.set_profile = lambda k, v: writes.append(k) or real_set(k, v)
+    api._record_work_notes("Proj", "poll")
+    assert len(writes) == 1
+    for _ in range(5):                                      # nothing changed: no writes
+        clock[0] += 20
+        assert api._record_work_notes("Proj", "poll")["dirty"] == 1
+    assert len(writes) == 1
+    out = capsys.readouterr().out
+    assert out.count("[WorkNotes] saved") == 1 and out.count("[WorkNotes] unchanged") == 1
+    clock[0] += 600
+    api._record_work_notes("Proj", "exit")
+    assert "[WorkNotes] unchanged (exit; 5 checks, not saved)" in capsys.readouterr().out
+    git["dirty"] = 4                                        # a real change is saved at once
+    api._record_work_notes("Proj", "poll")
+    assert len(writes) == 2 and "[WorkNotes] saved (poll;" in capsys.readouterr().out
+
+
+def test_recorder_reads_only_while_vscode_is_in_front(monkeypatch):
+    import core.api as api_mod
+
+    api = _notes_api({"welcome_home": json.dumps({"enabled": True})})
+    fronts = [(False, None), (True, "Proj"), (True, "Proj"), (True, "Other")]
+    recorded = []
+    api._vscode_foreground_project = lambda: fronts.pop(0)
+
+    def record(project, reason):
+        recorded.append(project)
+        if not fronts:
+            api._notes_stop.set()
+        return {"project": project}
+
+    api._record_work_notes = record
+    api._notes_stop = threading.Event()
+    api._notes_active = threading.Event()
+    api._notes_active.set()
+    monkeypatch.setattr(api_mod, "WORK_NOTES_POLL_S", 0.0)
+    api._work_notes_loop()
+    assert recorded == ["Proj", "Other"]          # once per project (then every 5 minutes)
+
+
+def test_recorder_is_off_while_welcome_home_is_off(monkeypatch):
+    api = _notes_api({"welcome_home": json.dumps({"enabled": False})})
+    assert api._sync_work_notes_recorder() is None
+    assert not api._notes_active.is_set()
+    api._notes_seen = "Proj"
+    called = []
+    api._record_work_notes = lambda *a: called.append(a)
+    assert api.save_work_notes_at_exit() is None and called == []
+
+
+def test_exit_save_runs_only_after_vscode_was_seen(monkeypatch):
+    api = _notes_api({"welcome_home": json.dumps({"enabled": True})})
+    called = []
+    api._record_work_notes = lambda project, reason: called.append((project, reason)) or {}
+    api.save_work_notes_at_exit()
+    assert called == []
+    api._notes_seen = "Proj"
+    api.save_work_notes_at_exit()
+    assert called == [("Proj", "exit")]
+
+
+def test_routine_recap_reads_git_again_and_falls_back_to_the_saved_notes(monkeypatch):
+    from core import greeting
+
+    saved = {"project": "P", "folder": "X:\\P", "branch": "old", "dirty": 9}
+    api = _notes_api({"work_notes": json.dumps(saved)})
+    monkeypatch.setattr(greeting, "git_summary", lambda repo, timeout=3.0: None)   # drive gone
+    assert api._welcome_recap_notes()["dirty"] == 9
+    monkeypatch.setattr(greeting, "git_summary", lambda repo, timeout=3.0: {
+        "branch": "new", "commit": "1", "subject": "s", "dirty": 0})
+    notes = api._welcome_recap_notes()
+    assert notes["branch"] == "new" and notes["dirty"] == 0
+
+
+# ============================================================
+# RUN_COMMAND TIMEOUT AND STOP
+# ============================================================
+# core/api.py BOUNDED COMMAND RUNNER (real child processes: python, never a
+# shell command that changes anything) and core/tools.py RUN_COMMAND TIMEOUT
+# AND PURPOSE.
+
+import time as _rc_time
+
+import psutil as _rc_psutil
+
+from core import api as _rc_api
+from core import tools as _rc_tools
+
+
+def _rc_py(code):
+    return [sys.executable, "-c", code]
+
+
+def test_run_bounded_returns_a_fast_command_normally():
+    t0 = _rc_time.monotonic()
+    got = _rc_api.run_bounded(_rc_py("print('hello'); import sys; sys.stderr.write('note')"), 10)
+    assert got.returncode == 0
+    assert got.stdout.strip() == "hello" and got.stderr == "note"
+    assert _rc_time.monotonic() - t0 < 5
+
+
+def test_run_bounded_kills_a_command_that_sleeps_past_the_timeout():
+    # The parent starts a child (its tree), prints the child's pid, then sleeps.
+    code = ("import subprocess, sys, time; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "print(c.pid, flush=True); time.sleep(60)")
+    t0 = _rc_time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as info:
+        _rc_api.run_bounded(_rc_py(code), 1.5)
+    assert _rc_time.monotonic() - t0 < 6
+    child = int(str(info.value.output).split()[0])
+    deadline = _rc_time.monotonic() + 3
+    while _rc_psutil.pid_exists(child) and _rc_time.monotonic() < deadline:
+        _rc_time.sleep(0.1)
+    assert not _rc_psutil.pid_exists(child) or \
+        _rc_psutil.Process(child).status() == _rc_psutil.STATUS_ZOMBIE
+
+
+def test_run_bounded_does_not_wait_for_a_launched_program_holding_the_pipes():
+    # The 103 s hang: the shell exits, but a program it launched (a browser)
+    # inherited the output pipes and keeps them open.
+    code = ("import subprocess, sys; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print(c.pid, flush=True)")
+    t0 = _rc_time.monotonic()
+    got = _rc_api.run_bounded(_rc_py(code), 20)
+    took = _rc_time.monotonic() - t0
+    child = int(got.stdout.split()[0])
+    try:
+        assert got.returncode == 0
+        assert took < 5, took
+        assert _rc_psutil.pid_exists(child)          # the launched program keeps running
+    finally:
+        try:
+            _rc_psutil.Process(child).kill()
+        except Exception:
+            pass
+
+
+def test_run_bounded_stops_within_a_second_of_stop():
+    stop = threading.Event()
+    threading.Timer(0.5, stop.set).start()
+    t0 = _rc_time.monotonic()
+    with pytest.raises(_rc_api.CommandStopped):
+        _rc_api.run_bounded(_rc_py("import time; time.sleep(60)"), 60, stop_event=stop)
+    assert _rc_time.monotonic() - t0 < 0.5 + 1.5
+
+
+def test_run_command_timeout_result_says_it_was_stopped(monkeypatch, tmp_path):
+    api = _api_with_workspace(tmp_path)
+    seen = {}
+
+    def slow(args, timeout, stop_event=None):
+        seen["timeout"] = timeout
+        raise subprocess.TimeoutExpired(args, timeout, output="", stderr="")
+
+    monkeypatch.setattr("core.api.run_bounded", slow)
+    assert not Api._act_run_command(api, "Start-Sleep 999")
+    assert seen["timeout"] == _rc_tools.RUN_COMMAND_TIMEOUT_S
+    assert f"timed out after {_rc_tools.RUN_COMMAND_TIMEOUT_S}s, stopped it" in api.last_result_text
+    assert api.last_command_result["timed_out"]
+
+    assert not Api._act_run_command(api, "[timeout=500] Start-Sleep 999")
+    assert seen["timeout"] == _rc_tools.RUN_COMMAND_MAX_TIMEOUT_S
+
+
+def test_run_command_stopped_result(monkeypatch, tmp_path):
+    api = _api_with_workspace(tmp_path)
+
+    def stopped(args, timeout, stop_event=None):
+        raise _rc_api.CommandStopped("partial", "")
+
+    monkeypatch.setattr("core.api.run_bounded", stopped)
+    assert not Api._act_run_command(api, "Start-Sleep 999")
+    assert api.last_result_text.startswith("COMMAND STOPPED")
+    assert "partial" not in api.last_result_text
+    assert api.last_command_result["stopped"]
+
+
+def test_run_command_passes_the_stop_flag(monkeypatch, tmp_path):
+    api = _api_with_workspace(tmp_path)
+    api._stop_requested = threading.Event()
+    seen = {}
+
+    def fake(args, timeout, stop_event=None):
+        seen["stop"] = stop_event
+        return subprocess.CompletedProcess(args, 0, "ok", "")
+
+    monkeypatch.setattr("core.api.run_bounded", fake)
+    assert Api._act_run_command(api, "Get-Date")
+    assert seen["stop"] is api._stop_requested
+
+
+def test_command_timeout_prefix_is_parsed_and_capped():
+    assert _rc_tools.command_timeout("Get-Date") == (30, "Get-Date", 0)
+    assert _rc_tools.command_timeout("[timeout=90] Get-Date") == (90, "Get-Date", 90)
+    assert _rc_tools.command_timeout(" [ TIMEOUT = 600s ]  Get-Date") == (120, "Get-Date", 600)
+    # A PowerShell type literal is not a timeout.
+    assert _rc_tools.command_timeout("[Environment]::OSVersion")[0] == 30
+
+
+def test_long_timeout_asks_first_and_the_card_states_it(tmp_path):
+    reg = _rc_tools.ToolRegistry(":memory:")
+    assert not reg.requires_confirmation("run_command", "Get-ChildItem")
+    assert not reg.requires_confirmation("run_command", "[timeout=30] Get-ChildItem")
+    assert reg.requires_confirmation("run_command", "[timeout=90] Get-ChildItem")
+    loop = AgentLoop(SimpleNamespace(_resolve_path_placeholders=lambda p: p), None)
+    q = loop._confirmation_question("run_command", "[timeout=90] Get-ChildItem C:\\x")
+    assert "look at files and folders" in q and "up to 90 seconds" in q
+    assert "can't easily be undone" not in q
+
+
+def test_confirm_card_shows_purpose_and_a_short_command():
+    loop = AgentLoop(SimpleNamespace(_resolve_path_placeholders=lambda p: p), None)
+    long_cmd = "Remove-Item -Recurse " + " ".join(f"C:\\tmp\\file{i}.txt" for i in range(40))
+    q = loop._confirmation_question("run_command", long_cmd)
+    assert q.startswith("Run a command to delete files or folders: Remove-Item")
+    assert "…" in q and len(q) < 220
+    assert "can't easily be undone" in q
+
+
+@pytest.mark.parametrize("command, purpose", [
+    ("Move-Item a b", "move files"),
+    ("Start-Process https://example.com", "open an app, file or web page"),
+    ("git status", "run a git command"),
+    ("Get-Process notepad", "check running programs"),
+    ("Write-Output 'Remove-Item'", "run a PowerShell command"),
+])
+def test_describe_command(command, purpose):
+    assert _rc_tools.describe_command(command) == purpose
+
+
+def test_executor_skips_settle_and_fallback_after_stop(monkeypatch, tmp_path):
+    api = _api_with_workspace(tmp_path)
+    api.tools = ToolRegistry(":memory:")
+    api._stop_requested = threading.Event()
+
+    def handler(_action, _param):
+        api._stop_requested.set()
+        api.last_result_text = "COMMAND STOPPED: the user pressed Stop"
+        return False
+
+    api._exec_sync = handler
+    settled = []
+    monkeypatch.setattr("core.executor.settle_after", lambda *a, **k: settled.append(1))
+    res = Executor(api).run("run_command", "Start-Sleep 99")
+    assert not res.success and not settled
+    assert not res.escalate_to_user
+

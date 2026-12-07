@@ -269,6 +269,95 @@ def command_is_mutating(command, _depth=0):
     return False
 
 
+# ============================================================
+# RUN_COMMAND TIMEOUT AND PURPOSE
+# ============================================================
+# run_command's hard timeout: RUN_COMMAND_TIMEOUT_S unless the command starts
+# with "[timeout=N]" (N seconds, capped at RUN_COMMAND_MAX_TIMEOUT_S). Asking
+# for more than the default makes the step ask the user first (is_destructive),
+# with the timeout stated on the confirm card. describe_command is the plain
+# purpose the card shows: one fixed phrase per known verb (no model text).
+
+RUN_COMMAND_TIMEOUT_S = 30
+RUN_COMMAND_MAX_TIMEOUT_S = 120
+_TIMEOUT_PREFIX_RX = re.compile(r"^\s*\[\s*timeout\s*=\s*(\d{1,5})\s*s?\s*\]\s*", re.I)
+
+
+def command_timeout(param):
+    """(seconds, command without the prefix, asked) for a run_command
+    parameter. ``asked`` is the number the prefix asked for (0 = none)."""
+    text = str(param or "")
+    m = _TIMEOUT_PREFIX_RX.match(text)
+    if not m:
+        return RUN_COMMAND_TIMEOUT_S, text, 0
+    asked = int(m.group(1))
+    secs = max(1, min(asked, RUN_COMMAND_MAX_TIMEOUT_S))
+    return secs, text[m.end():], asked
+
+
+def command_wants_long_timeout(param):
+    """The command asks for more than the default timeout (the user is asked)."""
+    return command_timeout(param)[0] > RUN_COMMAND_TIMEOUT_S
+
+
+# First matching verb wins; general Windows/PowerShell verbs only.
+_PURPOSE_RULES = (
+    (r"remove-item|\bdel\b|\berase\b|\brd\b|\brmdir\b|\brm\b", "delete files or folders"),
+    (r"move-item|\bmove\b|\bmv\b|robocopy.*\/mov", "move files"),
+    (r"rename-item|\bren\b|\brename\b", "rename something"),
+    (r"copy-item|\bcopy\b|\bxcopy\b|\brobocopy\b|\bcp\b", "copy files"),
+    (r"new-item|\bmkdir\b|\bmd\b", "create a file or folder"),
+    (r"set-content|add-content|out-file|\s>{1,2}\s?", "write to a file"),
+    (r"stop-process|\btaskkill\b|\bkill\b", "stop a running program"),
+    (r"start-process|\bstart\b|invoke-item|\bii\b|\bexplorer(?:\.exe)?\b|https?://",
+     "open an app, file or web page"),
+    (r"\b(?:pip|npm|yarn|pnpm|winget|choco)\b.*\b(?:un)?install\b", "install or remove packages"),
+    (r"\bgit\b", "run a git command"),
+    (r"invoke-webrequest|invoke-restmethod|\bcurl\b|\bwget\b", "download from the web"),
+    (r"set-itemproperty|new-itemproperty|\breg\b", "change a setting"),
+    (r"get-childitem|\bdir\b|\bls\b|test-path", "look at files and folders"),
+    (r"get-content|\btype\b|\bcat\b|select-string", "read a file"),
+    (r"get-process|get-service|tasklist", "check running programs"),
+    (r"\bpython\b|\bnode\b|\.ps1\b|\.bat\b|\.cmd\b", "run a script"),
+)
+
+
+def describe_command(command):
+    """The plain purpose of a shell command for the confirm card, e.g.
+    "delete files or folders"; "run a PowerShell command" when unknown."""
+    text = _outside_quotes(str(command or "")).lower()
+    for rx, purpose in _PURPOSE_RULES:
+        if re.search(rx, text):
+            return purpose
+    return "run a PowerShell command"
+
+
+def short_command(command, limit=90):
+    """One line of the command for the confirm card, cut at a word."""
+    text = " ".join(str(command or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1].rsplit(" ", 1)[0] or text[: limit - 1]
+    return cut.rstrip() + "…"
+
+
+# Commands that open something (an app, a file, a folder or a URL) by the
+# shell's own open verbs, or a URL / shell: folder given as the command: the
+# done check wants a later look at the screen or the open apps, like any
+# other unobserved command (agent.py, DONE CHECK). No app names: running a
+# program by its bare name is not recognised (a limit, not a list to grow).
+_OPENS_RX = re.compile(
+    r"(?:^|[;|&(])\s*(?:start-process|start|saps|invoke-item|ii|explorer(?:\.exe)?)(?=\s|$)"
+    r"|(?:^|[;|&(])\s*(?:[a-z][a-z0-9+.-]*://|shell:)",
+    re.I)
+
+
+def command_opens_something(command):
+    """Whether a shell command (outside quotes) opens an app, file, folder or
+    web page with an open verb, or is itself a URL / shell: folder."""
+    return bool(_OPENS_RX.search(_outside_quotes(str(command or ""))))
+
+
 CLICK_FAMILY = ("uia_click", "click_on_text", "click_nth", "click_coords")
 
 
@@ -776,7 +865,11 @@ _PLAYBOOK = {
         "a SPECIFIC, CLEARLY NAMED person; if it fails, use the manual flow.",
         "discord|Alex|running 5 minutes late"),
     "run_command": ("Run PowerShell, get exact stdout/stderr (your DEFAULT tool for system "
-                    "tasks)", "the command"),
+                    "tasks)", "the command",
+                    f"Stopped after {RUN_COMMAND_TIMEOUT_S}s (the whole process tree). A slow "
+                    "command may start with [timeout=N] (seconds, at most "
+                    f"{RUN_COMMAND_MAX_TIMEOUT_S}); over {RUN_COMMAND_TIMEOUT_S}s the user is "
+                    "asked first."),
     "write_file": (
         "Create a file; on an existing file it REPLACES THE ENTIRE FILE (NEVER appends)",
         "path|||complete content",
@@ -1050,7 +1143,9 @@ class ToolRegistry:
         dialog_key_safe: press_key Enter/Delete inside the file dialog this
         phase's own dialog key opened (AgentLoop._own_dialog_key)."""
         if action == "run_command":
-            return command_is_mutating(parameter)
+            # A longer timeout than the default is asked about too.
+            _secs, command, _asked = command_timeout(parameter)
+            return command_is_mutating(command) or command_wants_long_timeout(parameter)
         if action in ("write_file", "patch_json", "patch_file", "save_file_as"):
             # Writing a NEW file is harmless; silently replacing an existing
             # one is not, and nothing else in the system checks this.

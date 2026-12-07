@@ -1189,11 +1189,15 @@ def test_planner_429_on_nova_goes_to_flux_once_with_no_same_model_retry(monkeypa
 
 
 def test_planner_5xx_keeps_the_url_fallback_then_flux_once(monkeypatch):
+    # A 5xx from the first route is retried once (config PROVIDER HEALTH).
     sent = []
     _scripted_post(monkeypatch, "core.planner.requests.post",
-                   [_Resp(503, {}), _Resp(502, {}), _Resp(200, {"response": "ok"})], sent)
+                   [_Resp(503, {}), _Resp(502, {}), _Resp(500, {}),
+                    _Resp(200, {"response": "ok"})], sent)
+    monkeypatch.setattr("core.planner.time.sleep", lambda _s: None)
     assert planner._llm(_chain_api(), "prompt", "gemini") == "ok"
-    assert sent == [("primary", "gemini"), ("fallback", "gemini"), ("primary", "mistral")]
+    assert sent == [("primary", "gemini"), ("primary", "gemini"), ("fallback", "gemini"),
+                    ("primary", "mistral")]
 
 
 def test_planner_network_failure_never_switches_model(monkeypatch):
@@ -1234,9 +1238,10 @@ def test_no_cohere_chat_model_is_reachable_from_any_call_site(monkeypatch):
         assert config.model_chain(name) == ("gemini", "mistral")
     assert "Sage" not in config.MODEL_LABELS.values()
     sent = []
-    _scripted_post(monkeypatch, "core.planner.requests.post", [_Resp(500, {})] * 3, sent)
+    _scripted_post(monkeypatch, "core.planner.requests.post", [_Resp(500, {})] * 4, sent)
+    monkeypatch.setattr("core.planner.time.sleep", lambda _s: None)
     planner._llm(_chain_api(), "prompt", "cohere")
-    assert [m for _u, m in sent] == ["gemini", "gemini", "mistral"]
+    assert [m for _u, m in sent] == ["gemini", "gemini", "gemini", "mistral"]
 
 
 def test_vision_still_uses_cohere():
@@ -1320,7 +1325,8 @@ def test_agent_429_on_nova_goes_to_flux_once_then_reports_plainly(
     assert "secret" not in json.dumps(out) and "invalid" not in json.dumps(out)
     log = capsys.readouterr().out
     assert "[AgentLoop] Nova HTTP 429, trying Flux" in log
-    assert "[AgentLoop] API failed: Nova primary 429; Flux primary 429" in log
+    assert "[AgentLoop] API failed: Nova 429; Flux 429" in log
+    assert "[AgentLoop] Nova is rate limited (429)" in log
     assert "trying fallback" not in log
     for leak in ("invalid", "secret", "open notepad"):
         assert leak not in log
@@ -1331,11 +1337,13 @@ def test_agent_5xx_on_nova_keeps_the_url_fallback_then_flux_answers(monkeypatch)
     api = _agent_chain_api([])
     done = json.dumps({"action": "done", "parameter": "", "speech": "Done.", "thinking": ""})
     _scripted_post(monkeypatch, "core.agent.requests.post",
-                   [_Resp(503, {}), _Resp(502, {})] + [_Resp(200, {"response": done})] * 5,
-                   sent)
+                   [_Resp(503, {}), _Resp(502, {}), _Resp(500, {})]
+                   + [_Resp(200, {"response": done})] * 5, sent)
     loop = _agent_chain_loop(monkeypatch, api)
     loop._loop("open notepad", "gemini", "none", "text", None)
-    assert sent[:3] == [("primary", "gemini"), ("fallback", "gemini"), ("primary", "mistral")]
+    # Nova's 5xx is retried once (config PROVIDER HEALTH), then the URL fallback.
+    assert sent[:4] == [("primary", "gemini"), ("primary", "gemini"), ("fallback", "gemini"),
+                        ("primary", "mistral")]
 
 
 # -- why a message went to the agent (a fixed label on the route line) -----------

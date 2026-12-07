@@ -51,3 +51,20 @@ def _guard_and_audit_isolated(monkeypatch, tmp_path):
     api_mod = sys.modules.get("core.api")
     if api_mod is not None and hasattr(api_mod.Api, "_guard_prepare"):
         monkeypatch.setattr(api_mod.Api, "_guard_prepare", lambda self, action: None)
+
+
+# ============================================================
+# PROVIDER HEALTH ISOLATION
+# ============================================================
+# config.PROVIDERS remembers, for the session, which model routes rejected
+# the key. Each test starts with none benched.
+
+@pytest.fixture(autouse=True)
+def _provider_health_reset():
+    try:
+        from core import config
+
+        config.PROVIDERS.reset()
+    except Exception:
+        pass
+    yield

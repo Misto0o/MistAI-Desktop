@@ -23,7 +23,13 @@ from .config import (
     page_problem_message,
     page_problem_stops,
     describe_api_error,
+    KEY_REJECTED_SPEECH,
     MODEL_LABELS,
+    MODEL_SERVICE_DOWN_SPEECH,
+    PROVIDERS,
+    SERVER_RETRY_BACKOFF_S,
+    all_failed_speech,
+    provider_name,
     model_chain,
     model_failover_line,
     BACKEND_LIMIT_WARN_RATIO,
@@ -58,8 +64,9 @@ from .executor import Executor
 from .floating_orb import signal_scope, waiting_scope
 from .live_state import describe_open_apps
 from . import live_state as window_events
-from .tools import (CLICK_FAMILY, READ_RESULT_CHARS, SPECS, action_entry, action_menu,
-                    arg_problem, command_is_mutating)
+from .tools import (CLICK_FAMILY, READ_RESULT_CHARS, RUN_COMMAND_TIMEOUT_S, SPECS, action_entry,
+                    action_menu, arg_problem, command_is_mutating, command_opens_something,
+                    command_timeout, describe_command, short_command)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
 from .tts import dropped_count as tts_dropped_count
 
@@ -79,6 +86,11 @@ EMPTY_ANSWER_READS = frozenset(
 # (a run_command that the same classifier calls read-only); a done before that
 # gets the done-time reminder.
 OBSERVE_ACTIONS = frozenset({"run_command", "inspect_file", "find_file"})
+# A run_command that opens something (tools.command_opens_something) is
+# unobserved until one of these, or one of OBSERVE_ACTIONS (Get-Process),
+# succeeds after it: a look at the screen or the window it opened.
+OPEN_OBSERVE_ACTIONS = OBSERVE_ACTIONS | {"read_screen_text", "analyze_screen", "ui_elements",
+                                          "switch_app", "browser_get_text", "browser_elements"}
 # Spoken when such a done still has no answer after its one reminder.
 NO_ANSWER_SPEECH = "I couldn't read the answer."
 # A done whose saved file is still missing after its one FILE CHECK reminder.
@@ -1000,7 +1012,9 @@ class CycleGuard:
 
 class Timings:
     """Accumulated wall-clock seconds per category: plan, llm, screen (the
-    per-step screen-context read: vision, or the UIA fallback), exec."""
+    per-step screen-context read: vision, or the UIA fallback), exec, and
+    user-wait (a confirmation or ask_user question waiting for the user; a
+    wait inside an action is taken out of its exec time)."""
 
     def __init__(self):
         self.started = time.monotonic()
@@ -1015,11 +1029,138 @@ class Timings:
         total = time.monotonic() - self.started
         parts = [
             f"{k} {self.secs[k]:.2f}s/{self.calls[k]}"
-            for k in ("plan", "llm", "screen", "exec")
+            for k in ("plan", "llm", "screen", "exec", "user-wait")
             if k in self.secs
         ]
         other = total - sum(self.secs.values())
         return f"{total:.2f}s total | " + " | ".join(parts + [f"other {other:.2f}s"])
+
+
+# ============================================================
+# TASK PROGRESS (local summary + wrap-up nudge)
+# ============================================================
+# Built from the phase's own steps, no model call. When a task ends at the
+# step cap, on an agent call that failed, or on Stop, the result carries
+# ``summary``: what was done (counts by kind), the title of the last window
+# or page reached (a title only, never a URL or contents), what was not
+# finished (the goal) and the "continue" offer. planner.ensure_visible_end
+# shows it (chat, answer panel, caption; spoken in voice mode). It is never
+# logged. The wrap-up nudge: one short line added to an observation when
+# WRAP_UP_SHARE of the step cap is used, or after WANDER_STEPS steps in a row
+# that only click/scroll/list without reading page text (each once a phase).
+
+WRAP_UP_SHARE = 0.7
+WANDER_STEPS = 5
+WRAP_UP_NOTE = ("WRAP UP: read the page, record what you found, or finish with what you have "
+                "(call done with it).")
+CONTINUE_OFFER = "Say \"continue\" to pick up from here."
+# Marker between the goal and the summary of a task being continued
+# (planner.CONTINUE_MARK: agent goal text, not the system prompt).
+CONTINUE_MARK = planner.CONTINUE_MARK
+# action -> (singular, plural) kind for the summary; first match wins.
+_KIND_RULES = (
+    (("browser_search",), ("web search", "web searches")),
+    (("browser_navigate", "browser_open", "open_url"), ("page opened", "pages opened")),
+    (("browser_get_text", "read_screen_text", "analyze_screen", "inspect_file", "find_file",
+      "read_file"), ("read", "reads")),
+    (("browser_click", "uia_click", "click_on_text", "click_nth", "click_coords"),
+     ("click", "clicks")),
+    (("browser_scroll", "scroll"), ("scroll", "scrolls")),
+    (("browser_elements", "ui_elements"), ("element list", "element lists")),
+    (("type_text", "type_search", "browser_fill"), ("typing step", "typing steps")),
+    (("press_key", "hotkey", "browser_press_key"), ("key press", "key presses")),
+    (("run_command",), ("command", "commands")),
+    (("open_app", "switch_app"), ("app opened", "apps opened")),
+    (("write_file", "patch_json", "patch_file", "save_file_as"), ("file written",
+                                                                    "files written")),
+)
+# Steps that look around without reading page text (the wander streak).
+WANDER_ACTIONS = frozenset({"browser_click", "uia_click", "click_on_text", "click_nth",
+                            "click_coords", "browser_scroll", "scroll", "browser_elements",
+                            "ui_elements"})
+# Steps that read text or record something: they end the wander streak.
+FINDING_ACTIONS = frozenset({"browser_get_text", "read_screen_text", "analyze_screen",
+                             "inspect_file", "find_file", "browser_navigate", "browser_search",
+                             "run_command", "remember", "write_file", "save_file_as"})
+
+
+# " — Mozilla Firefox" and the like, cut from a window title for the summary.
+_BROWSER_SUFFIX_RX = re.compile(
+    r"\s+[—–-]\s+(?:Mozilla Firefox|Google Chrome|Microsoft Edge)"
+    r"(?: Private Browsing)?$")
+
+
+def step_kind(action):
+    for names, kind in _KIND_RULES:
+        if action in names:
+            return kind
+    return ("other step", "other steps")
+
+
+def _short_goal(goal, limit=90):
+    text = " ".join(str(goal or "").split(CONTINUE_MARK)[0].split())
+    if len(text) <= limit:
+        return text
+    return (text[: limit - 1].rsplit(" ", 1)[0] or text[: limit - 1]).rstrip(" ,.;") + "…"
+
+
+class ProgressLog:
+    """One phase's steps for the end summary and the wrap-up nudge."""
+
+    def __init__(self, goal):
+        self.goal = goal
+        self.done = {}            # kind -> successful steps
+        self.failed = 0
+        self.last_title = ""
+        self.wander = 0
+        self.nudged = set()       # "cap", "wander"
+
+    def record(self, action, success, title=""):
+        if success:
+            kind = step_kind(action)
+            self.done[kind] = self.done.get(kind, 0) + 1
+        else:
+            self.failed += 1
+        if title:
+            self.last_title = title
+        if action in WANDER_ACTIONS:
+            self.wander += 1
+        elif action in FINDING_ACTIONS and success:
+            self.wander = 0
+
+    def nudge(self, steps_taken, max_steps):
+        """("cap"|"wander", WRAP_UP_NOTE) once each per phase, else None."""
+        cap_at = max(1, int(max_steps * WRAP_UP_SHARE + 0.999))
+        if steps_taken >= cap_at and steps_taken < max_steps and "cap" not in self.nudged:
+            self.nudged.add("cap")
+            return "cap", f"{WRAP_UP_NOTE} ({steps_taken} of {max_steps} steps used.)"
+        if self.wander >= WANDER_STEPS and "wander" not in self.nudged:
+            self.nudged.add("wander")
+            return "wander", WRAP_UP_NOTE
+        return None
+
+    def summary(self):
+        """The plain end summary (shown, never logged)."""
+        total = sum(self.done.values())
+        parts = []
+        if total:
+            kinds = ", ".join(f"{n} {one if n == 1 else many}"
+                              for (one, many), n in sorted(self.done.items(),
+                                                           key=lambda kv: -kv[1]))
+            parts.append(f"I did {total} step{'s' if total != 1 else ''}: {kinds}"
+                         + (f" ({self.failed} more failed)" if self.failed else "") + ".")
+        elif self.failed:
+            parts.append(f"{self.failed} step{'s' if self.failed != 1 else ''} failed and "
+                         "nothing else ran.")
+        else:
+            parts.append("No steps ran yet.")
+        if self.last_title:
+            parts.append(f"Last window: \"{self.last_title[:80]}\".")
+        goal = _short_goal(self.goal)
+        if goal:
+            parts.append(f"Not finished: {goal}.")
+        parts.append(CONTINUE_OFFER)
+        return " ".join(parts)
 
 
 class AgentLoop:
@@ -1124,11 +1265,15 @@ class AgentLoop:
         # Yes/No buttons on the page in both modes; voice also listens, and a
         # click wins over speech (Api.ask_confirmation).
         self._remember_requested = False
-        if offer_remember:
-            answer, source = self.api.ask_confirmation(question, input_mode,
-                                                       offer_remember=True)
-        else:
-            answer, source = self.api.ask_confirmation(question, input_mode)
+        t_wait = time.monotonic()
+        try:
+            if offer_remember:
+                answer, source = self.api.ask_confirmation(question, input_mode,
+                                                           offer_remember=True)
+            else:
+                answer, source = self.api.ask_confirmation(question, input_mode)
+        finally:
+            self.note_user_wait(time.monotonic() - t_wait)
 
         if self.api._stop_requested.is_set():
             return None
@@ -1543,6 +1688,21 @@ class AgentLoop:
         except Exception:
             return False
 
+    def _progress_title(self, action):
+        """The title of the window a step left in front (MistAI's browser page
+        for browser_* steps), for the end summary only: never logged. "" when
+        it can't be read."""
+        try:
+            import win32gui
+
+            hwnd = (window_events.playwright_window()
+                    if str(action).startswith("browser_") else None)
+            title = (win32gui.GetWindowText(hwnd) if hwnd
+                     else window_events.foreground_for_reading()[1])
+        except Exception:
+            return ""
+        return _BROWSER_SUFFIX_RX.sub("", str(title or "").strip())
+
     def _current_foreground_key(self):
         """(hwnd, title) of the window in front right now (the live snapshot
         can lag), for the identical-input cap."""
@@ -1661,7 +1821,12 @@ class AgentLoop:
             parts.append("The last type_text's TYPE CHECK could not read the field back, so "
                          "nothing confirms the text landed. Read it (read_screen_text), or say "
                          "in the speech that you couldn't confirm it.")
-        if unobserved_command:
+        if unobserved_command == "open":
+            parts.append("A command that opens something ran and nothing since has shown it "
+                         "opened: look (read_screen_text, ui_elements, or a read-only "
+                         "Get-Process) and state only what that shows, or say you couldn't "
+                         "confirm it.")
+        elif unobserved_command:
             parts.append("A command that changes state ran and nothing since has checked its "
                          "effect: check it with a read-only command (for files, list the source "
                          "and destination) and state only what that shows; if it contradicts "
@@ -1845,6 +2010,16 @@ class AgentLoop:
         if action == "save_file_as":
             path = self.api._resolve_path_placeholders(str(parameter).strip().strip('"').strip())
             return f"'{path}' already exists. Save over it and replace it?"
+        if action == "run_command":
+            # The purpose in plain words (a fixed phrase per verb), the
+            # command cut to one line, and a longer timeout stated.
+            secs, command, _asked = command_timeout(parameter)
+            text = f"Run a command to {describe_command(command)}: {short_command(command)}"
+            if command_is_mutating(command):
+                text += " -- this can't easily be undone"
+            if secs > RUN_COMMAND_TIMEOUT_S:
+                text += f". It may run for up to {secs} seconds"
+            return text + ". Proceed?"
         return f"This will run: {action}({parameter}) -- this can't easily be undone. Proceed?"
 
     def run(
@@ -1939,6 +2114,24 @@ class AgentLoop:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    # Unparsable model replies this session, by reason label (unparsable_label
+    # or "steps: <batch label>"); logged on each retry, on recovery and when
+    # the phase gives up. Labels and counts only.
+    def _count_unparsable(self, reason):
+        counts = self.__dict__.setdefault("_unparsable_counts", {})
+        counts[reason] = counts.get(reason, 0) + 1
+
+    def _unparsable_summary(self):
+        counts = self.__dict__.get("_unparsable_counts", {})
+        total = sum(counts.values())
+        parts = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        return f"{total} this session: {parts}" if total else "0 this session"
+
+    def note_user_wait(self, secs):
+        """A question waited ``secs`` for the user (the user-wait bucket)."""
+        self.__dict__["_user_wait_total"] = self.__dict__.get("_user_wait_total", 0.0) + secs
+        self.record_time("user-wait", secs)
+
     def record_time(self, key, secs, step_times=None):
         """Add one timed call to the step, phase and task accumulators."""
         if step_times is not None:
@@ -1987,6 +2180,8 @@ class AgentLoop:
     def _loop(self, task, model, gender, input_mode, on_step, hint_text=None):
         self._phase_timing = Timings()
         self._size_printed = False
+        # TASK PROGRESS: read by planner.attach_progress_summary after the run.
+        self._progress = ProgressLog(task)
         try:
             return self._loop_steps(task, model, gender, input_mode, on_step, hint_text)
         finally:
@@ -2236,6 +2431,7 @@ class AgentLoop:
                 )
 
                 llm_t0 = time.monotonic()
+                current = "the model service"    # the route in flight (network errors)
                 try:
                     headers = self.api.api_manager.get_headers()
                     url = self.api.api_manager.get_api_url()
@@ -2253,38 +2449,72 @@ class AgentLoop:
                     }
 
                     self._check_request_size(system, messages)
-                    # model_chain: the first model, Nova (today's URL fallback,
-                    # except a 429 goes straight on), then the other model
-                    # once at the primary URL; then the error path below.
+                    # model_chain: the first model, Nova (a 5xx is retried once
+                    # after SERVER_RETRY_BACKOFF_S; then today's URL fallback,
+                    # except a 429 goes straight on), then the other model once
+                    # at the primary URL; then the error path below. A route
+                    # that rejected the key is skipped for the session
+                    # (config PROVIDER HEALTH); every failure is logged with
+                    # its category.
                     chain = model_chain(model)
-                    tried = []          # "<Label> primary|fallback <status>", numbers only
+                    tried = []          # "<route> <status>", numbers only
+                    kinds = []          # failure categories, for the all-failed sentence
+                    r = failed_response = None
                     for attempt, attempt_model in enumerate(chain):
                         request_data["model"] = attempt_model
-                        name = MODEL_LABELS.get(attempt_model, attempt_model)
-                        r = _post(url, json=request_data, headers=headers, timeout=30)
-                        if r.ok:
-                            break
-                        failed_response = r
-                        tried.append(f"{name} primary {r.status_code}")
+                        name = provider_name(attempt_model)
+                        if PROVIDERS.skip(name):
+                            print(f"[AgentLoop] {name} skipped (it rejected the key earlier)")
+                            kinds.append("key rejected")
+                        else:
+                            current = name
+                            r = _post(url, json=request_data, headers=headers, timeout=30)
+                            if (not r.ok and attempt == 0
+                                    and 500 <= int(r.status_code or 0) < 600):
+                                kinds.append(PROVIDERS.failed("AgentLoop", name, r.status_code))
+                                tried.append(f"{name} {r.status_code}")
+                                print(f"[AgentLoop] retrying {name} once after "
+                                      f"{SERVER_RETRY_BACKOFF_S:.1f}s")
+                                time.sleep(SERVER_RETRY_BACKOFF_S)
+                                r = _post(url, json=request_data, headers=headers, timeout=30)
+                            if r.ok:
+                                break
+                            failed_response = r
+                            tried.append(f"{name} {r.status_code}")
+                            kinds.append(PROVIDERS.failed("AgentLoop", name, r.status_code))
+                        status = getattr(r, "status_code", None) if r is not None else None
                         fallback_url = (self.api.api_manager.get_fallback_url()
-                                        if attempt == 0 and r.status_code != 429 else None)
-                        if fallback_url and fallback_url != url:
-                            print(f"[AgentLoop] Primary API {r.status_code}, trying fallback...")
+                                        if attempt == 0 and status != 429 else None)
+                        fb_name = provider_name(attempt_model, fallback_url=True)
+                        if fallback_url and fallback_url != url and PROVIDERS.skip(fb_name):
+                            print(f"[AgentLoop] {fb_name} skipped (it rejected the key earlier)")
+                        elif fallback_url and fallback_url != url:
+                            current = fb_name
                             r = _post(fallback_url, json=request_data, headers=headers,
                                       timeout=30)
                             if r.ok:
                                 break
-                            tried.append(f"{name} fallback {r.status_code}")
-                        if attempt + 1 < len(chain):
+                            tried.append(f"{fb_name} {r.status_code}")
+                            kinds.append(PROVIDERS.failed("AgentLoop", fb_name, r.status_code))
+                        if attempt + 1 < len(chain) and r is not None:
                             print(model_failover_line("AgentLoop", attempt_model,
                                                       r.status_code, chain[attempt + 1]))
 
-                    if not r.ok:
-                        print(f"[AgentLoop] API failed: {'; '.join(tried)}")
-                        # Say what the backend said for the last model tried
-                        # (its primary-URL answer), plainly; no model name.
-                        message = describe_api_error(failed_response)
-                        print(f"[AgentLoop] {message}")
+                    if r is None or not r.ok:
+                        print(f"[AgentLoop] API failed: {'; '.join(tried) or 'every route skipped'}")
+                        # Every route failed: one plain sentence (all key
+                        # rejections, or anything but rate limits only: the
+                        # service isn't answering); rate limits only: what the
+                        # backend said (describe_api_error), with no model name.
+                        message = all_failed_speech(kinds)
+                        if failed_response is not None:
+                            print(f"[AgentLoop] {describe_api_error(failed_response)}")
+                        if not message:
+                            message = (describe_api_error(failed_response)
+                                       if failed_response is not None
+                                       else MODEL_SERVICE_DOWN_SPEECH)
+                        print(f"[AgentLoop] all models failed -- told the user "
+                              f"({'key rejected' if message == KEY_REJECTED_SPEECH else 'service down' if message == MODEL_SERVICE_DOWN_SPEECH else 'backend message'})")
                         if self.api.caption_window and self.api.captions_enabled:
                             self.api.caption_window.show_error(message, 5)
                         if input_mode == "voice":
@@ -2300,6 +2530,7 @@ class AgentLoop:
                         self._publish_step("failed")
                         return {"success": False, "error": f"Agent call failed ({type(e).__name__})"}
                     print(f"[AgentLoop] Network error: {type(e).__name__} after {elapsed:.1f}s")
+                    PROVIDERS.failed("AgentLoop", current, exc=e)
                     self._publish_step("failed")    # the orb goes home, panels close
                     if self.api.caption_window and self.api.captions_enabled:
                         self.api.caption_window.show_error(NETWORK_FAILURE_SPEECH, 5)
@@ -2323,12 +2554,21 @@ class AgentLoop:
 
                 if cmd.get("action") == "parse_retry":
                     consecutive_parse_failures += 1
+                    self._count_unparsable(cmd.get("reason") or "unknown")
                     if consecutive_parse_failures >= 3:
+                        print(f"  [Reply] gave up after 3 unparsable replies in a row "
+                              f"({self._unparsable_summary()})")
                         return {
                             "success": False,
                             "error": "Model responses kept failing to parse (3x in a row)",
                         }
+                    print(f"  [Reply] unparsable #{consecutive_parse_failures} in a row "
+                          f"({cmd.get('reason') or 'unknown'}) -- retrying with a note")
                 else:
+                    if consecutive_parse_failures:
+                        print(f"  [Reply] recovered after {consecutive_parse_failures} unparsable "
+                              f"repl{'y' if consecutive_parse_failures == 1 else 'ies'} "
+                              f"(retry note; {self._unparsable_summary()})")
                     consecutive_parse_failures = 0
 
                 if cmd.get("action") == "parse_retry":
@@ -2776,7 +3016,8 @@ class AgentLoop:
                         ("route notes", done_notes), ("unseen numbers", unseen),
                         ("unsubmitted read", last_read is not None and read_after_unsubmitted),
                         ("empty answer", empty_answer),
-                        ("unobserved command", unobserved_command),
+                        ("unobserved " + ("open" if unobserved_command == "open"
+                                          else "command"), unobserved_command),
                         ("open not shown", open_unproven),
                         ("media not playing", media_unproven),
                         ("page incomplete", incomplete_unsaid),
@@ -2803,6 +3044,7 @@ class AgentLoop:
                     continue
                 print("  [AskUser] asked")             # never the question's text
 
+                t_wait = time.monotonic()
                 with waiting_scope(self.api, "ask", input_mode, question):  # the orb waits
                     if input_mode == "voice":
                         dropped = tts_dropped_count(self.api.tts)
@@ -2820,6 +3062,7 @@ class AgentLoop:
                             answer = self.api._listen_once(timeout=10, **listen_kw)
                     else:
                         answer = self.api._get_text_answer(question, timeout=60)
+                self.note_user_wait(time.monotonic() - t_wait)
 
                 if self.api._stop_requested.is_set():
                     return {"success": False, "error": "Stopped by user"}
@@ -2953,6 +3196,7 @@ class AgentLoop:
             fg_before = (self._current_foreground_key()
                          if opens_dialog(action, param) or action == "save_file_as" else None)
             t0 = time.monotonic()
+            waited0 = self.__dict__.get("_user_wait_total", 0.0)   # guard questions inside
             if deferred_send is not None:
                 self.api._send_confirm = deferred_send["hook"]
             # The destructive guard (core/guard.py, in Executor.run) asks
@@ -2967,7 +3211,8 @@ class AgentLoop:
                 self.api._guard_preapproved = None
                 if deferred_send is not None:
                     self.api._send_confirm = None
-            self.record_time("exec", time.monotonic() - t0, step_times)
+            waited = self.__dict__.get("_user_wait_total", 0.0) - waited0
+            self.record_time("exec", max(0.0, time.monotonic() - t0 - waited), step_times)
             self._print_step_times(steps_taken, step_times)
             if deferred_send is not None and deferred_send["asked"]:
                 # The question was asked inside the action: the same outcomes
@@ -3016,6 +3261,7 @@ class AgentLoop:
             typed_state = self._typed_state_after(
                 typed_state, executed_action, success,
                 getattr(self.api, "last_type_check", None))
+            progress = getattr(self, "_progress", None)
 
             # The breathing room after every step (0.2 s): with window events
             # it may end after STEP_SETTLE_FLOOR once the desktop is quiet.
@@ -3192,7 +3438,11 @@ class AgentLoop:
             # read-only command or file read runs after it.
             if executed_action == "run_command" and command_is_mutating(executed_param):
                 unobserved_command = True
-            elif success and executed_action in OBSERVE_ACTIONS:
+            elif executed_action == "run_command" and command_opens_something(executed_param):
+                if unobserved_command is not True:      # a state change still outranks it
+                    unobserved_command = "open"
+            elif success and (executed_action in OBSERVE_ACTIONS or (
+                    unobserved_command == "open" and executed_action in OPEN_OBSERVE_ACTIONS)):
                 unobserved_command = False
             if ownership is not None:
                 page_url = (str(executed_param or "") if executed_action == "open_url" else
@@ -3286,6 +3536,14 @@ class AgentLoop:
                 print(f"  [Loop] repeating steps; note added "
                       f"({len(cycle_guard.warned or ())}-step cycle)")
                 obs += f" {loop_note(cycle_guard.warned)}"
+
+            # --- TASK PROGRESS: this step, and a wrap-up nudge when due ---------
+            if progress is not None:
+                progress.record(executed_action, success, self._progress_title(executed_action))
+                due = progress.nudge(steps_taken, self.MAX_STEPS)
+                if due:
+                    print(f"  [Progress] wrap-up nudge ({due[0]})")
+                    obs += f" {due[1]}"
 
             batch_ok = bool(
                 success and res.verified is not False and loop_verdict != "warn"
@@ -3780,7 +4038,7 @@ RESPONSE FORMAT (JSON ONLY):
     def _batch_retry(cls, label, action=""):
         log, why = cls._batch_reason(label, action)
         print(f"  [Batch] malformed steps list ({log}) -- parse retry")
-        return {"action": "parse_retry", "parameter": "", "speech": "",
+        return {"action": "parse_retry", "parameter": "", "speech": "", "reason": f"steps: {label}",
                 "thinking": "Malformed steps list, retrying",
                 "retry_note": cls.BATCH_RETRY_NOTE.format(why=why)}
 
@@ -3936,5 +4194,6 @@ RESPONSE FORMAT (JSON ONLY):
                 "parameter": "",
                 "speech": "",
                 "thinking": "Response was malformed/truncated, retrying",
+                "reason": label,
                 "retry_note": PARSE_RETRY_NOTE.format(why=PARSE_RETRY_REASONS[label]),
             }
