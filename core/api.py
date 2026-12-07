@@ -1565,9 +1565,15 @@ class WindowActionsMixin:
 # notes on screen (chat + the orb's "note" panel). Nothing is added to the
 # agent's action menu or system prompt. Logs: labels and counts only, never
 # the phrase, a project name, a path, a branch or a commit subject.
+# Every trigger source (typed, push-to-talk, the wake loop's phrase, a clap)
+# passes ONE gate, _welcome_gate (core/greeting.py TriggerGate): a trigger
+# heard within greeting.MERGE_S (45 s) of a run's start joins that run, so a
+# clap and the phrase said after it are one run; "Require clap AND phrase"
+# needs both within greeting.COMBO_S (6 s), either order.
 
 WELCOME_BUSY_SPEECH = "I'm working on a task right now. Say it again when I'm done."
-WELCOME_DEBOUNCE_S = 10.0          # a spoken/clap trigger again this soon is ignored
+WELCOME_WAIT_CLAP_SPEECH = ("Require clap and phrase is on: clap twice within a few "
+                            "seconds to start Welcome home.")
 WELCOME_CACHE_S = 2.0              # the wake loop re-reads the settings at most this often
 WORK_NOTES_POLL_S = 20.0           # how often the recorder looks for VS Code in front
 WORK_NOTES_SAVE_S = 300.0          # ...and saves at most this often (sooner on a new project)
@@ -1650,6 +1656,7 @@ class WelcomeHomeActionsMixin:
               f"details {'on' if new['speak_details'] else 'off'}, "
               f"listen at launch {'on' if new['listen_at_launch'] else 'off'}, "
               f"clap-only {'on' if new['clap_only'] else 'off'}, "
+              f"clap and phrase {'on' if new['clap_and_phrase'] else 'off'}, "
               f"sensitivity {new['clap_sensitivity']})")
         self._sync_work_notes_recorder()
         return dict(self.get_welcome_home(), success=True)
@@ -1684,26 +1691,65 @@ class WelcomeHomeActionsMixin:
     # WELCOME HOME ROUTINE
     # ------------------------------------------------------------
 
-    def run_welcome_home(self, source="typed", kind="preset", input_mode="text"):
+    def _welcome_gate(self, source, kind, heard_at=None):
+        """The one entry check for every trigger source (core/greeting.py
+        TriggerGate): ("run", token) | ("merged", None) | ("waiting", None).
+        ``kind`` "clap" is a clap, anything else the phrase; ``heard_at`` is
+        when it was heard (monotonic; default now). Logs source names and
+        seconds only."""
+        gate = self.__dict__.setdefault("_welcome_gate_state", greeting.TriggerGate())
+        now = time.monotonic()
+        at = now if heard_at is None else heard_at
+        settings = self._welcome_settings() or {}
+        combo = bool(settings.get("clap_and_phrase")) and not settings.get("clap_only")
+        half = "clap" if kind == "clap" else "phrase"
+        decision, secs, token = gate.decide(half, at, now, combo)
+        if decision == "merged":
+            print(f"[WelcomeHome] merged {source} into the run already in progress "
+                  f"({secs:.0f}s ago)")
+        elif decision == "waiting":
+            other = "phrase" if half == "clap" else "clap"
+            print(f"[WelcomeHome] waiting for the {other} ({half} via {source}, "
+                  f"{gate.combo_s:.0f}s)")
+        elif combo:
+            print(f"[WelcomeHome] clap and phrase {secs:.1f}s apart: running via {source}")
+        return decision, token
+
+    def _welcome_gate_cancel(self, token):
+        gate = self.__dict__.get("_welcome_gate_state")
+        if gate is not None:
+            gate.cancel(token)
+
+    def run_welcome_home(self, source="typed", kind="preset", input_mode="text",
+                         gated=None, heard_at=None):
         """The fixed routine: speak the configured response (plus "You were
         in <project>."), open VS Code on the noted workspace, show the recap.
-        Refused while a task runs. Returns an ask_mistai-shaped result whose
-        "recap" is the on-screen recap text."""
+        Refused while a task runs. Every call passes _welcome_gate first
+        (``gated`` = the token of a trigger that already passed it): a merged
+        trigger does nothing; in "Require clap AND phrase" mode a lone phrase
+        only shows WELCOME_WAIT_CLAP_SPEECH. Returns an ask_mistai-shaped
+        result whose "recap" is the on-screen recap text."""
         print(f"[WelcomeHome] matched ({kind}) via {source}")
         lock = getattr(self, "_agent_lock", None)
         if lock is not None and lock.locked():
             print("[WelcomeHome] skipped (task running)")
+            self._welcome_gate_cancel(gated)
             if source in ("typed", "voice"):
                 self.speak(WELCOME_BUSY_SPEECH)
             return {"success": False, "error": "busy", "busy": True, "steps": 0,
                     "command": {"action": "done", "parameter": "", "speech": WELCOME_BUSY_SPEECH}}
+        if gated is None:
+            decision, gated = self._welcome_gate(source, kind, heard_at)
+            if decision != "run":
+                speech = WELCOME_WAIT_CLAP_SPEECH if decision == "waiting" else ""
+                return {"success": True, "steps": 0, "error": "", decision: True,
+                        "command": {"action": "done", "parameter": "", "speech": speech}}
         running = self.__dict__.setdefault("_welcome_running", threading.Lock())
         if not running.acquire(blocking=False):
             print("[WelcomeHome] skipped (already running)")
             return {"success": True, "steps": 0, "error": "",
                     "command": {"action": "done", "parameter": "", "speech": ""}}
         try:
-            self.__dict__["_welcome_last"] = time.monotonic()
             settings = self._welcome_settings(fresh=True) or greeting.settings_from_saved(None)
             notes = self._welcome_recap_notes()
             recap = greeting.recap_text(notes)
@@ -1725,23 +1771,25 @@ class WelcomeHomeActionsMixin:
         finally:
             running.release()
 
-    def _welcome_trigger(self, source, kind="preset"):
-        """A spoken (wake loop) or clap trigger: run the routine on its own
-        thread under the conversation lock, so it never overlaps a voice
-        turn, and not again within WELCOME_DEBOUNCE_S. True when started."""
-        last = self.__dict__.get("_welcome_last", -1e9)
-        if time.monotonic() - last < WELCOME_DEBOUNCE_S:
-            print(f"[WelcomeHome] skipped via {source} (just ran)")
+    def _welcome_trigger(self, source, kind="preset", heard_at=None):
+        """A spoken (wake loop) or clap trigger: through _welcome_gate (a
+        trigger within the merge window of a run joins it; combo mode may
+        wait for the other half), then the routine on its own thread under
+        the conversation lock, so it never overlaps a voice turn. True when
+        started."""
+        decision, token = self._welcome_gate(source, kind, heard_at)
+        if decision != "run":
             return False
         convo = getattr(self, "_conversation_lock", None)
         if convo is None or not convo.acquire(blocking=False):
             print(f"[WelcomeHome] skipped via {source} (conversation active)")
+            self._welcome_gate_cancel(token)
             return False
-        self.__dict__["_welcome_last"] = time.monotonic()
 
         def worker():
             try:
-                self.run_welcome_home(source=source, kind=kind, input_mode="voice")
+                self.run_welcome_home(source=source, kind=kind, input_mode="voice",
+                                      gated=token)
             except Exception as e:
                 print(f"[WelcomeHome] routine failed ({type(e).__name__})")
             finally:
@@ -1751,6 +1799,7 @@ class WelcomeHomeActionsMixin:
             threading.Thread(target=worker, daemon=True, name="WelcomeHome").start()
         except Exception:
             convo.release()
+            self._welcome_gate_cancel(token)
             raise
         return True
 
@@ -2760,7 +2809,9 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             welcome = self._welcome_match(text)
             if welcome:
                 self._log_mic_compete(compete, text, "welcome home")
-                self._welcome_trigger("wake", welcome)
+                # Judged from when the phrase was said, not when its
+                # transcription came back (a clap during it is the same run).
+                self._welcome_trigger("wake", welcome, heard_at=clip_end)
                 continue
 
             ww, cmd = fuzzy_wake(text)

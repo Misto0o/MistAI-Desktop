@@ -31,6 +31,7 @@
 #   13. CLAP DETECTOR
 #   14. CLAP TAP STREAM
 #   15. CLAP COST METER
+#   16. TRIGGER GATE
 # ============================================================
 
 import json
@@ -39,6 +40,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
 from datetime import datetime
@@ -74,8 +76,13 @@ DEFAULTS = {
     "listen_at_launch": False,   # "Start listening when MistAI starts"
     "clap_only": False,          # claps only: nothing goes to the speech service
     "clap_sensitivity": "medium",
+    "clap_and_phrase": False,    # "Require clap AND phrase": both within COMBO_S
 }
-_BOOL_KEYS = ("enabled", "open_vscode", "speak_details", "listen_at_launch", "clap_only")
+_BOOL_KEYS = ("enabled", "open_vscode", "speak_details", "listen_at_launch", "clap_only",
+              "clap_and_phrase")
+# Clap-only mode and "Require clap AND phrase" exclude each other (the phrase
+# needs the speech service): turning one on turns the other off.
+_EXCLUSIVE = (("clap_only", "clap_and_phrase"), ("clap_and_phrase", "clap_only"))
 
 PHRASE_MAX_CHARS = 40
 RESPONSE_MAX_CHARS = 200
@@ -123,6 +130,8 @@ def settings_from_saved(raw):
                 line = _clean_line(value, RESPONSE_MAX_CHARS)
                 if line:
                     out["responses"][key] = line
+    if out["clap_only"] and out["clap_and_phrase"]:
+        out["clap_and_phrase"] = False      # clap-only wins over a hand-edited row
     return out
 
 
@@ -150,6 +159,12 @@ def apply_update(current, changes):
             if not isinstance(changes[key], bool):
                 return settings_from_saved(current), "Could not save this setting."
             new[key] = changes[key]
+    if changes.get("clap_only") is True and changes.get("clap_and_phrase") is True:
+        return settings_from_saved(current), (
+            "Clap-only mode and Require clap and phrase can't both be on.")
+    for key, other in _EXCLUSIVE:
+        if changes.get(key) is True:
+            new[other] = False
     if "preset" in changes:
         if changes["preset"] not in PRESETS:
             return settings_from_saved(current), "Unknown preset."
@@ -759,3 +774,53 @@ class CostMeter:
 
     def average_ms(self):
         return (self.total / self.count * 1000.0) if self.count else 0.0
+
+
+# ============================================================
+# TRIGGER GATE
+# ============================================================
+
+# One gate for every trigger source (typed, push-to-talk, the wake loop's
+# phrase, a double clap), so "clap, then say the phrase" is ONE run. Pure:
+# the caller passes the clock and logs. Times are time.monotonic() seconds;
+# ``at`` is when the trigger was heard (a phrase clip's end, so a slow
+# transcription still counts from when it was said), ``now`` the decision time.
+MERGE_S = 45.0          # after a run starts, any trigger heard this soon joins it
+COMBO_S = 6.0           # "Require clap AND phrase": the most apart the two may be
+
+
+class TriggerGate:
+    """decide(kind, at, now, combo) -> (decision, seconds, token):
+    "merged" (a run started under MERGE_S before ``at``; seconds = since that
+    start), "run" (start the routine; seconds = clap-phrase gap in combo mode,
+    else None; token for cancel()), or "waiting" (combo mode: this half was
+    noted, the other half is needed within COMBO_S, either order). ``kind`` is
+    "clap" or "phrase". Thread-safe."""
+
+    def __init__(self, merge_s=MERGE_S, combo_s=COMBO_S):
+        self.merge_s, self.combo_s = merge_s, combo_s
+        self.run_at = None              # when the last run started
+        self.pending = None             # combo mode: (kind, at) of the first half
+        self._lock = threading.Lock()
+
+    def decide(self, kind, at, now, combo=False):
+        with self._lock:
+            if self.run_at is not None and at - self.run_at < self.merge_s:
+                return "merged", max(0.0, now - self.run_at), None
+            gap = None
+            if combo:
+                p = self.pending
+                if not (p and p[0] != kind and abs(at - p[1]) <= self.combo_s):
+                    self.pending = (kind, at)
+                    return "waiting", None, None
+                gap = abs(at - p[1])
+            self.pending = None
+            self.run_at = now
+            return "run", gap, now
+
+    def cancel(self, token):
+        """A run that was claimed but could not start (a task or a voice turn
+        was busy) does not hold the window."""
+        with self._lock:
+            if token is not None and self.run_at == token:
+                self.run_at = None

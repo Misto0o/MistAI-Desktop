@@ -3196,7 +3196,7 @@ def _wake_welcome_api(monkeypatch, transcripts, saved=None, with_memory=True):
     if with_memory:
         api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d))
     api.triggered, api.woke = [], []
-    api._welcome_trigger = lambda source, kind="preset": api.triggered.append((source, kind))
+    api._welcome_trigger = lambda source, kind="preset", heard_at=None:         api.triggered.append((source, kind))
     api._on_wake = lambda cmd=None: api.woke.append(cmd)
     api._voice_start = lambda *a, **k: None
     api._voice_mark = lambda *a, **k: None
@@ -3253,17 +3253,33 @@ def test_welcome_trigger_runs_once_under_the_conversation_lock(monkeypatch):
     api._conversation_lock = threading.Lock()
     runs = []
 
-    def run(source, kind, input_mode):
+    def run(source, kind, input_mode, gated=None):
         runs.append((source, kind, input_mode, api._conversation_lock.locked()))
 
     api.run_welcome_home = run
     assert api._welcome_trigger("wake") is True
     assert runs == [("wake", "preset", "voice", True)]
     assert not api._conversation_lock.locked()
-    assert api._welcome_trigger("clap") is False          # debounced
-    api._welcome_last = -1e9
+    assert api._welcome_trigger("clap") is False          # merged into that run
+    api.__dict__.pop("_welcome_gate_state")              # a later, separate trigger
     api._conversation_lock.acquire()                     # a voice turn is active
     assert api._welcome_trigger("wake") is False and len(runs) == 1
+    api._conversation_lock.release()                     # the refused claim held nothing
+    assert api._welcome_trigger("wake") is True and len(runs) == 2
+
+
+def test_wake_loop_phrase_after_a_clap_run_joins_it_and_reaches_nothing(monkeypatch, capsys):
+    # The real wake loop and the real _welcome_trigger: a run (a clap) already
+    # started, so the phrase heard next is merged: no second run, no "Yes?"
+    # wake conversation, nothing for the model.
+    api = _wake_welcome_api(monkeypatch, ["i'm home"], saved={})
+    del api._welcome_trigger
+    runs = []
+    api.run_welcome_home = lambda **kw: runs.append(kw)
+    assert api._welcome_trigger("clap", "clap") is True and len(runs) == 1
+    api._google_wake_loop()
+    assert len(runs) == 1 and api.woke == []
+    assert "[WelcomeHome] merged wake into the run already in progress" in capsys.readouterr().out
 
 
 def test_push_to_talk_phrase_runs_the_routine_before_the_router(monkeypatch):
@@ -3549,7 +3565,7 @@ def _clap_loop_api(monkeypatch, sig, saved=None, transcripts=()):
     api.microphone = _ClapMic(_pcm(sig))
     api.sent, api.triggered, api.streams = [], [], []
 
-    def trigger(source, kind="preset"):
+    def trigger(source, kind="preset", heard_at=None):
         api.triggered.append((source, kind))
         api._wake_shutdown.set()
 

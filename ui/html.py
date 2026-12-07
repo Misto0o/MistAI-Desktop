@@ -351,6 +351,8 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
       <div class="set-help">Turns the wake word on at launch so the spoken phrase works without pressing anything. The microphone is then on from the start.</div>
       <div class="toggle-row set-toggle"><span>Clap-only mode</span><div class="sw" id="sw-wh-clap"></div></div>
       <div class="set-help">While listening, only a double clap greets you and nothing is sent to the speech service. Off: claps and the spoken phrase both work.</div>
+      <div class="toggle-row set-toggle"><span>Require clap AND phrase</span><div class="sw" id="sw-wh-combo"></div></div>
+      <div class="set-help">Mist greets you only when you clap twice and say the phrase within about 6 seconds, in either order. Can't be on with Clap-only mode (the phrase needs the speech service).</div>
       <label class="set-label" for="sel-wh-sens">Clap sensitivity</label>
       <select id="sel-wh-sens" aria-label="Clap sensitivity"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
       <div class="set-help">Mist keeps a small note on this PC of the VS Code project you work in and its git state (no screenshots, no file contents), only while Welcome home is on.</div>
@@ -422,7 +424,8 @@ for(const [id,label] of [['sw-wake','Wake word'],['sw-cap','Captions'],['sw-orb'
   ['sw-orb_panels','Task panels'],['sw-send','Ask me before sending a message for you'],
   ['sw-signins','Let Mist use sign-ins from my browser'],['sw-wh','Welcome home'],
   ['sw-wh-vscode','Open VS Code and recap'],['sw-wh-details','Speak recap details'],
-  ['sw-wh-launch','Start listening when MistAI starts'],['sw-wh-clap','Clap-only mode']]){
+  ['sw-wh-launch','Start listening when MistAI starts'],['sw-wh-clap','Clap-only mode'],
+  ['sw-wh-combo','Require clap AND phrase']]){
   const sw=document.getElementById(id);if(sw)makeSwitch(sw,label);
 }
 // Hint chips and resource links are divs too: Enter or Space clicks them.
@@ -824,7 +827,7 @@ const swWh=document.getElementById('sw-wh'),selWhPreset=document.getElementById(
 const whPhrase=document.getElementById('wh-phrase'),whResponse=document.getElementById('wh-response');
 const selWhSens=document.getElementById('sel-wh-sens'),whNote=document.getElementById('wh-note');
 const WH_SWITCHES={'sw-wh':'enabled','sw-wh-vscode':'open_vscode','sw-wh-details':'speak_details',
-  'sw-wh-launch':'listen_at_launch','sw-wh-clap':'clap_only'};
+  'sw-wh-launch':'listen_at_launch','sw-wh-clap':'clap_only','sw-wh-combo':'clap_and_phrase'};
 function showWhNote(text,isError){whNote.textContent=String(text||'');whNote.className='card-note'+(isError?' error':'');}
 function showWelcome(s){
   for(const [id,key] of Object.entries(WH_SWITCHES))setSw(document.getElementById(id),!!s[key]);

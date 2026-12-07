@@ -54,6 +54,7 @@
 #   47. WELCOME HOME SETTINGS PAGE TESTS
 #   48. WELCOME HOME ROUTINE TESTS
 #   49. WELCOME HOME VS CODE TESTS
+#   50. WELCOME HOME TRIGGER GATE TESTS
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -2252,6 +2253,7 @@ def test_wake_and_clap_triggers_show_the_line_and_recap_in_the_chat(monkeypatch)
     assert len(greet) == 1 and "You were in MistAI Desktop." in greet[0]
     assert "Last commit: Ownership check" in greet[0]
     api.js.clear()
+    api.__dict__.pop("_welcome_gate_state")                     # a later, separate run
     api.run_welcome_home(source="voice")                        # push-to-talk: the recap only
     greet = [js for js in api.js if js.startswith("handleGreeting(")]
     assert greet == ['handleGreeting("","' + api_mod.esc(api.notes_shown[-1]) + '")']
@@ -2385,3 +2387,175 @@ def test_vscode_exe_is_found_next_to_the_code_command(monkeypatch, tmp_path):
     assert api._vscode_exe() == str(tmp_path / "Code.exe")
     monkeypatch.setattr(api_mod.shutil, "which", lambda name: None)
     assert api._vscode_exe() is None
+
+
+# ============================================================
+# WELCOME HOME TRIGGER GATE TESTS
+# ============================================================
+
+# One gate (Api._welcome_gate, greeting.TriggerGate) for typed, push-to-talk,
+# the wake loop's phrase and a clap: a trigger within MERGE_S of a run's start
+# joins it; "Require clap AND phrase" needs both within COMBO_S, either order.
+
+class _GateClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def _gate_api(monkeypatch, saved=None):
+    """_routine_api with a fake monotonic clock and inline threads; each run
+    opens VS Code once, so len(api.opened) counts runs."""
+    import threading
+
+    api = _routine_api(monkeypatch, saved=saved)
+    clock = _GateClock()
+    monkeypatch.setattr(api_mod.time, "monotonic", clock)
+
+    class Inline:
+        def __init__(self, target=None, daemon=None, name=None):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(api_mod.threading, "Thread", Inline)
+    if getattr(api, "_conversation_lock", None) is None:
+        api._conversation_lock = threading.Lock()
+    return api, clock
+
+
+_HIT = {"peak_db": -12.0, "gap": 0.45}
+
+
+def test_trigger_gate_rules_are_pure():
+    from core.greeting import COMBO_S, MERGE_S, TriggerGate
+
+    assert (MERGE_S, COMBO_S) == (45.0, 6.0)
+    g = TriggerGate()
+    assert g.decide("clap", 0.0, 0.0)[0] == "run"
+    assert g.decide("phrase", 3.0, 30.0)[:2] == ("merged", 30.0)    # said at 3 s, transcribed late
+    assert g.decide("phrase", 44.0, 44.0)[0] == "merged"
+    assert g.decide("phrase", 46.0, 46.0)[0] == "run"
+    g = TriggerGate()
+    assert g.decide("phrase", 0.0, 0.0, combo=True)[0] == "waiting"
+    assert g.decide("phrase", 1.0, 1.0, combo=True)[0] == "waiting"   # the same half again
+    decision, gap, token = g.decide("clap", 5.0, 5.0, combo=True)
+    assert decision == "run" and gap == 4.0
+    g.cancel(token)                                                   # could not start
+    assert g.run_at is None
+    assert g.decide("clap", 20.0, 20.0, combo=True)[0] == "waiting"
+    assert g.decide("phrase", 27.0, 27.0, combo=True)[0] == "waiting"  # 7 s apart: too far
+
+
+def test_clap_then_phrase_is_one_run(monkeypatch, capsys):
+    api, clock = _gate_api(monkeypatch)
+    assert api._on_clap(_HIT) is True
+    clock.t += 4
+    assert api._welcome_trigger("wake", "preset", heard_at=clock.t - 1) is False
+    # Said 8 s after the clap, transcription back only at 50 s: still the same run.
+    clock.t = 1050.0
+    assert api._welcome_trigger("wake", "preset", heard_at=1008.0) is False
+    assert len(api.opened) == 1 and len(api.rec["spoken"]) == 1
+    out = capsys.readouterr().out
+    assert "[WelcomeHome] merged wake into the run already in progress (4s ago)" in out
+    assert "[WelcomeHome] merged wake into the run already in progress (50s ago)" in out
+
+
+def test_phrase_then_clap_is_one_run(monkeypatch, capsys):
+    api, clock = _gate_api(monkeypatch)
+    assert api._welcome_trigger("wake", "preset", heard_at=clock.t - 1) is True
+    clock.t += 3
+    assert api._on_clap(_HIT) is False
+    assert len(api.opened) == 1
+    assert "merged clap into the run already in progress (3s ago)" in capsys.readouterr().out
+
+
+def test_phrase_alone_and_clap_alone_each_run(monkeypatch):
+    api, clock = _gate_api(monkeypatch)
+    api.ask_mistai("I'm home")
+    assert len(api.opened) == 1                       # e.g. a clap lost under loud speech
+    api, clock = _gate_api(monkeypatch)
+    assert api._on_clap(_HIT) is True and len(api.opened) == 1
+
+
+def test_two_triggers_60s_apart_are_two_runs(monkeypatch):
+    api, clock = _gate_api(monkeypatch)
+    assert api._on_clap(_HIT) is True
+    clock.t += 60
+    assert api._on_clap(_HIT) is True
+    clock.t += 60
+    api.ask_mistai("I'm home")
+    assert len(api.opened) == 3
+
+
+@pytest.mark.parametrize("mode", ["text", "voice"])
+def test_typed_and_push_to_talk_go_through_the_same_gate(monkeypatch, capsys, mode):
+    api, clock = _gate_api(monkeypatch)
+    assert api._on_clap(_HIT) is True
+    clock.t += 10
+    res = api.ask_mistai("I'm home", input_mode=mode)
+    assert res["success"] and res.get("merged") and res["command"]["speech"] == ""
+    assert len(api.opened) == 1 and api.rec["router"] == [] and api.agent.runs == []
+    source = "voice" if mode == "voice" else "typed"
+    assert f"merged {source} into the run already in progress (10s ago)" in capsys.readouterr().out
+    # ...and the other way round: a typed run first, then a clap.
+    clock.t += 60
+    api.ask_mistai("I'm home", input_mode=mode)
+    clock.t += 2
+    assert api._on_clap(_HIT) is False and len(api.opened) == 2
+
+
+def test_require_clap_and_phrase_needs_both_within_6s(monkeypatch, capsys):
+    api, clock = _gate_api(monkeypatch, saved={"clap_and_phrase": True})
+    assert api._on_clap(_HIT) is False                                 # clap alone: waits
+    assert api.opened == []
+    clock.t += 4
+    res = api.ask_mistai("I'm home")                                   # the phrase completes it
+    assert len(api.opened) == 1 and res["command"]["speech"].startswith("Welcome home.")
+    out = capsys.readouterr().out
+    assert "[WelcomeHome] waiting for the phrase (clap via clap, 6s)" in out
+    assert "[WelcomeHome] clap and phrase 4.0s apart: running via typed" in out
+    # Phrase first (the wake loop: judged from when it was said), then the clap.
+    clock.t += 60
+    assert api._welcome_trigger("wake", "preset", heard_at=clock.t - 1) is False
+    clock.t += 3
+    assert api._on_clap(_HIT) is True and len(api.opened) == 2
+    # Phrase alone: not run, not sent to the router; the chat says what is missing.
+    clock.t += 60
+    res = api.ask_mistai("I'm home")
+    assert res.get("waiting") and res["command"]["speech"] == api_mod.WELCOME_WAIT_CLAP_SPEECH
+    assert len(api.opened) == 2 and api.rec["router"] == []
+    # Too far apart: neither fires.
+    clock.t += 7
+    assert api._on_clap(_HIT) is False and len(api.opened) == 2
+
+
+def test_require_clap_and_phrase_off_by_default_and_excludes_clap_only(monkeypatch):
+    from core import greeting
+
+    assert greeting.settings_from_saved(None)["clap_and_phrase"] is False
+    s = greeting.settings_from_saved({"clap_only": True, "clap_and_phrase": True})
+    assert s["clap_only"] is True and s["clap_and_phrase"] is False
+    api = _welcome_api(monkeypatch)
+    r = api.set_welcome_home({"clap_and_phrase": True})
+    assert r["success"] and r["clap_and_phrase"] is True and r["clap_only"] is False
+    r = api.set_welcome_home({"clap_only": True})
+    assert r["success"] and r["clap_only"] is True and r["clap_and_phrase"] is False
+    r = api.set_welcome_home({"clap_and_phrase": True})
+    assert r["clap_only"] is False
+    r = api.set_welcome_home({"clap_only": True, "clap_and_phrase": True})
+    assert not r["success"] and r["clap_and_phrase"] is True          # nothing saved
+    # The setting off: a lone phrase runs as before.
+    api.set_welcome_home({"clap_and_phrase": False})
+    assert api.ask_mistai("I'm home")["success"] and len(api.opened) == 1
+
+
+def test_settings_page_has_the_combo_switch_beside_clap_only():
+    from ui.html import HTML
+
+    assert 'id="sw-wh-combo"' in HTML and "'sw-wh-combo':'clap_and_phrase'" in HTML
+    assert HTML.index('id="sw-wh-clap"') < HTML.index('id="sw-wh-combo"')
+    assert "Require clap AND phrase" in HTML
