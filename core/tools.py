@@ -1007,7 +1007,7 @@ _PLAYBOOK = {
     "schedule_reminder": ("Remind N seconds from now", "seconds|text"),
     "describe_action": ("An action's full details: format, limits, example", "action name"),
     "ask_user": ("Ask the user and wait for the answer", "your question"),
-    "done": ("End the task (its speech is the answer)", ""),
+    "done": ("End; speech = full answer", "spoken line"),
 }
 for _name, _doc in _PLAYBOOK.items():
     _doc = tuple(_doc) + ("",) * (4 - len(_doc))

@@ -31,7 +31,8 @@
 #   13. CLAP DETECTOR
 #   14. CLAP TAP STREAM
 #   15. CLAP COST METER
-#   16. TRIGGER GATE
+#   16. INPUT CLIPPING WATCH
+#   17. TRIGGER GATE
 # ============================================================
 
 import json
@@ -143,7 +144,7 @@ def phrase_problem(phrase):
         return None
     if len(text) > PHRASE_MAX_CHARS:
         return f"Keep the phrase under {PHRASE_MAX_CHARS} characters."
-    if len(phrase_tokens(text, strip_wake=False)) < PHRASE_MIN_WORDS:
+    if len(phrase_tokens(text)) < PHRASE_MIN_WORDS:
         return "Use at least two words, so ordinary speech does not set it off."
     return None
 
@@ -229,16 +230,11 @@ _FUSED = {"is": "s", "am": "m", "are": "re", "have": "ve", "will": "ll",
           "would": "d", "not": "nt"}
 
 
-def phrase_tokens(text, strip_wake=True):
+def phrase_tokens(text):
     """Words of ``text`` for comparison: lower case, apostrophe variants
     unified, punctuation dropped, contractions expanded ("daddy's" ->
-    "daddy is"), and (``strip_wake``) a leading wake word ("Mist, ...",
-    "hey Mist ...") removed."""
+    "daddy is"). There is no wake-word lead-in: the whole utterance counts."""
     t = str(text or "").translate(_APOSTROPHES).lower()
-    if strip_wake:
-        from .config import strip_wake_prefix
-
-        t = strip_wake_prefix(t)
     t = re.sub(r"[^a-z0-9'\s]", " ", t)
     out = []
     for word in t.split():
@@ -283,7 +279,7 @@ def phrase_matches(settings, text):
     use and the feature is on, else None."""
     if not settings or not settings.get("enabled"):
         return None
-    phrase = phrase_tokens(active_phrase(settings), strip_wake=False)
+    phrase = phrase_tokens(active_phrase(settings))
     heard = phrase_tokens(text)
     if phrase and heard and tokens_match(phrase, heard):
         return "custom" if settings.get("custom_phrase") else "preset"
@@ -777,6 +773,62 @@ class CostMeter:
 
 
 # ============================================================
+# INPUT CLIPPING WATCH
+# ============================================================
+
+# A mic that hits full scale on claps and clips distorts both (the clap
+# detector and speech-to-text see a flat top). Peaks come from a detected
+# clap and from each listen's clip, as dBFS numbers only (no audio is kept).
+# Clipping = CLIP_REPEAT of the last CLIP_WINDOW peaks at full scale
+# (within CLIP_DBFS of 0 dBFS); it ends when fewer remain. Pure.
+CLIP_DBFS = -0.1
+CLIP_WINDOW = 10
+CLIP_REPEAT = 3
+CLIP_HINT = "Input is clipping, move the mic away or lower input volume."
+
+
+def peak_dbfs(peak, sample_width=2):
+    """A sample peak (audioop.max) as dBFS; None when unknown."""
+    try:
+        full = float(2 ** (8 * int(sample_width) - 1))
+        return 20.0 * math.log10(max(float(peak), 1.0) / full)
+    except (TypeError, ValueError):
+        return None
+
+
+class ClipWatch:
+    """note(peak_db, source) -> "on" | "off" | "" (the clipping state
+    changed); ``clipping`` and counts for the log and Settings. Thread-safe."""
+
+    def __init__(self, window=CLIP_WINDOW, repeat=CLIP_REPEAT, limit_db=CLIP_DBFS):
+        self.window, self.repeat, self.limit_db = window, repeat, limit_db
+        self.recent = []                # 1/0 per peak, newest last
+        self.clipped = {}               # source -> clipped peaks this session
+        self.clipping = False
+        self._lock = threading.Lock()
+
+    def note(self, peak_db, source="clip"):
+        if peak_db is None:
+            return ""
+        with self._lock:
+            hit = peak_db >= self.limit_db
+            if hit:
+                self.clipped[source] = self.clipped.get(source, 0) + 1
+            self.recent = (self.recent + [1 if hit else 0])[-self.window:]
+            now = sum(self.recent) >= self.repeat
+            if now == self.clipping:
+                return ""
+            self.clipping = now
+            return "on" if now else "off"
+
+    def counts(self):
+        """(full-scale peaks in the recent window, peaks in it, per-source
+        session counts)."""
+        with self._lock:
+            return sum(self.recent), len(self.recent), dict(self.clipped)
+
+
+# ============================================================
 # TRIGGER GATE
 # ============================================================
 
@@ -787,6 +839,10 @@ class CostMeter:
 # transcription still counts from when it was said), ``now`` the decision time.
 MERGE_S = 45.0          # after a run starts, any trigger heard this soon joins it
 COMBO_S = 6.0           # "Require clap AND phrase": the most apart the two may be
+# A clap still alone is given up this long after its window ends, so a phrase
+# said inside the window but transcribed late (judged by its clip end) still
+# joins it.
+COMBO_EXPIRE_GRACE_S = 3.0
 
 
 class TriggerGate:
@@ -817,6 +873,16 @@ class TriggerGate:
             self.pending = None
             self.run_at = now
             return "run", gap, now
+
+    def expire(self, kind, at):
+        """Combo mode: the half noted at ``at`` is still alone after its
+        window. True (and it is forgotten) only when it is still the pending
+        half: a run, or a newer half of the same kind, already replaced it."""
+        with self._lock:
+            if self.pending == (kind, at):
+                self.pending = None
+                return True
+            return False
 
     def cancel(self, token):
         """A run that was claimed but could not start (a task or a voice turn

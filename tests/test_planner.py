@@ -831,6 +831,7 @@ def test_chat_reply_skips_gate_agent_and_minimize(monkeypatch, mode):
 )
 def test_anything_but_a_clean_chat_reply_runs_the_agent_as_today(monkeypatch, llm_reply):
     api = _routing_api(monkeypatch, llm_reply)
+    api.speech_level = lambda: "full"          # Full: the voice ack is said as before
     result = Api.ask_mistai(api, "tell me a joke and open notepad", input_mode="voice")
 
     assert len(api.rec["router"]) == 1

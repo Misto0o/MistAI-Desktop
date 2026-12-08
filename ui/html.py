@@ -56,8 +56,6 @@ header{
 .mini{text-align:center;background:var(--surface2);border-radius:6px;padding:6px 4px}
 .mini .v{font-family:'DM Mono',monospace;font-size:.85em;color:var(--accent);font-weight:600}
 .mini .l{font-size:.6em;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:2px}
-.toggle-row{display:flex;align-items:center;justify-content:space-between;font-size:.72em;color:var(--muted2);font-family:'DM Mono',monospace;margin-bottom:8px}
-.toggle-row:last-child{margin-bottom:0}
 .sw{width:30px;height:17px;background:rgba(0,217,255,0.08);border:1px solid var(--border);border-radius:9px;cursor:pointer;position:relative;transition:background .25s;flex-shrink:0;pointer-events:auto}
 .sw.on{background:var(--accent);box-shadow:0 0 8px rgba(0,217,255,0.6)}
 .sw::after{content:'';position:absolute;width:11px;height:11px;background:#fff;border-radius:50%;top:2px;left:2px;transition:left .25s}
@@ -153,32 +151,63 @@ header{
 .card-note{font-size:.66em;color:var(--muted2);font-family:'DM Mono',monospace;margin-top:6px}
 .card-note.error{color:var(--red)}
 .card-note:empty{display:none}
+select:disabled,.set-btn:disabled{opacity:.45;cursor:not-allowed}
 select{background:var(--surface2);color:var(--text);border:1px solid var(--border);padding:6px 8px;border-radius:6px;font-size:.78em;cursor:pointer;font-family:'DM Mono',monospace;pointer-events:auto;width:100%;margin-top:6px}
 [hidden]{display:none !important}
 
-/* Settings panel sections (API key, About me, Messages, Browser sign-ins) and
-   the Add facts popup above it. */
-.settings-panel{max-width:440px;max-height:88vh;overflow-y:auto}
-.settings-panel::-webkit-scrollbar{width:3px}
-.settings-panel::-webkit-scrollbar-thumb{background:rgba(0,217,255,0.15);border-radius:3px}
-.set-section{padding:12px 0;border-top:1px solid var(--border)}
-.set-section:first-of-type{border-top:none;padding-top:0}
-.set-section .card-title{margin-bottom:6px}
-.set-help{display:block;font-size:.72em;line-height:1.5;color:var(--muted2);margin:0 0 8px}
-.set-help:empty{display:none}
-.set-toggle{font-size:.78em;color:var(--text);font-family:'DM Sans',sans-serif;gap:12px;margin-bottom:6px}
-.set-btn{width:100%;flex:none;margin-top:8px}
-.set-sub{display:flex;align-items:center;gap:8px;font-size:.66em;color:var(--muted);font-family:'DM Mono',monospace;margin-top:6px}
+/* Settings: a full-window modal (rounded, ~90% of the window) with a rail of
+   categories and a search box on the left and the selected pane on the right.
+   Rows are a short label, a one-line muted hint and the control. */
+.settings-modal .settings-panel{width:90vw;max-width:1100px;height:88vh;max-height:88vh;padding:0;
+  display:flex;flex-direction:column;overflow:hidden;border-radius:var(--radius-lg)}
+.set-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid var(--border)}
+.set-head .modal-title{margin:0}
+.set-x{width:30px;height:30px;border-radius:8px;background:var(--surface2);border:1px solid var(--border);color:var(--muted2);font-size:1.1em;cursor:pointer;line-height:1}
+.set-x:hover{color:var(--accent);border-color:var(--accent)}
+.set-body{flex:1;display:flex;min-height:0}
+.set-rail{width:210px;flex-shrink:0;border-right:1px solid var(--border);padding:12px;display:flex;flex-direction:column;gap:10px;overflow-y:auto}
+.set-search{margin:0}
+.set-cats{display:flex;flex-direction:column;gap:2px}
+.set-cat{text-align:left;background:none;border:1px solid transparent;color:var(--muted2);font:.8em 'DM Sans',sans-serif;padding:8px 10px;border-radius:var(--radius-sm);cursor:pointer;transition:all var(--ease)}
+.set-cat:hover{color:var(--text);background:var(--surface2)}
+.set-cat[aria-selected="true"]{color:var(--accent);background:var(--surface2);border-color:var(--border)}
+.set-cat.no-match{opacity:.4}
+.set-pane{flex:1;overflow-y:auto;padding:6px 22px 18px;min-width:0}
+.set-pane::-webkit-scrollbar{width:3px}
+.set-pane::-webkit-scrollbar-thumb{background:rgba(0,217,255,0.15);border-radius:3px}
+.set-section{display:none}
+.set-section.shown{display:block}
+.set-group{font:600 .68em 'DM Mono',monospace;color:var(--accent2);text-transform:uppercase;letter-spacing:.06em;margin:16px 0 4px}
+.set-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid rgba(0,217,255,0.06)}
+.set-row-wide .set-ctrls{flex:0 1 360px}
+.set-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.set-name{font-size:.84em;color:var(--text)}
+.set-hint{font-size:.7em;color:var(--muted2);line-height:1.4}
+.set-hint:empty,.set-reason:empty{display:none}
+.set-disclosure{font-size:.7em;color:var(--amber);line-height:1.4}
+.set-reason{font-size:.7em;color:var(--amber)}
+.set-ctrls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.set-select{width:auto;min-width:130px;margin-top:0}
+.set-input{width:240px;margin:0}
+.set-btn{flex:none;width:auto;padding:6px 12px;margin:0}
+.set-kbd{font:.75em 'DM Mono',monospace;color:var(--accent);background:var(--surface2);border:1px solid var(--border);border-radius:5px;padding:4px 8px}
+.set-kbd.capturing{color:var(--amber);border-color:var(--amber)}
+.set-row.inactive .set-text,.set-row.inactive .sw,.set-row.inactive select,.set-row.inactive input,.set-row.inactive button{opacity:.45}
+.sw.disabled{opacity:.35;cursor:not-allowed}
+.set-empty{font-size:.8em;color:var(--muted2);padding:24px 0}
+.set-sub{display:flex;align-items:center;gap:8px;font-size:.66em;color:var(--muted);font-family:'DM Mono',monospace;margin:6px 0}
 .link-btn{background:none;border:none;padding:0;color:var(--muted2);font:inherit;text-decoration:underline;cursor:pointer}
 .link-btn:hover{color:var(--red)}
-.settings-panel .modal-buttons{padding-top:12px;border-top:1px solid var(--border)}
+.listen-chip{cursor:pointer;font-size:.68em}
+.listen-chip .dot{background:var(--muted);box-shadow:none}
+.listen-chip.live{color:var(--green);border-color:rgba(52,211,153,.4)}
+.listen-chip.live .dot{background:var(--green);box-shadow:0 0 6px var(--green)}
+.set-help{display:block;font-size:.72em;line-height:1.5;color:var(--muted2);margin:0 0 8px}
+.set-help:empty{display:none}
+@media (max-width:640px){.set-rail{width:150px}.set-row{flex-wrap:wrap}.set-input{width:100%}}
 #factsModal{z-index:1001}
 #factsModal .modal-content{max-width:480px}
 .facts-input{min-height:180px;resize:vertical;line-height:1.5;margin-bottom:8px}
-#sel-signins-browser:disabled{opacity:.5;cursor:not-allowed}
-.side-note{font-size:.6em;line-height:1.45;color:var(--muted);font-family:'DM Mono',monospace;margin:-4px 0 8px}
-.set-label{display:block;font-size:.7em;color:var(--muted2);font-family:'DM Mono',monospace;margin:8px 0 4px}
-.set-section .modal-input{margin-bottom:4px}
 
 /* Shared states: one keyboard focus ring for everything focusable, the app
    font and the same easing on every text button, a visible pressed state,
@@ -192,8 +221,6 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
 .modal-input,select{transition:border-color var(--ease)}
 .modal-input:hover,select:hover{border-color:rgba(0,217,255,0.3)}
 .sw:hover{border-color:rgba(0,217,255,0.35)}
-.toggle-row.inactive{opacity:.5}
-.modal-hint{font-size:.66em;color:var(--muted2);font-family:'DM Mono',monospace;margin:-6px 0 12px}
 .sr-only{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 @media (prefers-reduced-motion: reduce){
   .msg,.modal-content{animation:none !important}
@@ -212,6 +239,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
   </div>
   <div class="clock"><b id="clock-time">--:--:--</b><span id="clock-date">-- -- ----</span></div>
   <div class="header-right">
+    <button class="pill listen-chip" id="listen-chip" title="Listen for Welcome home (turns itself off after the greeting)" aria-pressed="false"><span class="dot" aria-hidden="true"></span><span id="listen-chip-text">Listening: off</span></button>
     <button class="gear-btn" id="btn-settings" onclick="openAPIModal()" title="Settings" aria-label="Settings" aria-haspopup="dialog">&#9881;</button>
   </div>
 </header>
@@ -229,23 +257,9 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
     </div>
 
     <div class="card">
-      <div class="card-title">System</div>
-      <div class="toggle-row"><span>Wake word (beta)</span><div class="sw" id="sw-wake"></div></div>
-      <div class="side-note" id="wake-note">While listening, loud sounds are sent to the speech service to detect the phrase.</div>
-      <div class="toggle-row"><span>Captions</span><div class="sw" id="sw-cap"></div></div>
-      <div class="toggle-row"><span>Floating orb</span><div class="sw" id="sw-orb" title="A small always-on-top orb that stays visible while Mist works: it follows the window Mist is using, points at what it is about to click and drifts a little when idle"></div></div>
-      <div class="toggle-row" id="row-orb_panels"><span>Task panels</span><div class="sw" id="sw-orb_panels" title="Needs the floating orb. Panels for the steps Mist takes and its answer, placed where they are out of the way; drag one by its top edge to move it for this task"></div></div>
-    </div>
-
-    <div class="card">
       <div class="card-title">Resources</div>
       <div class="res-link" role="link" tabindex="0" onclick="openLink('https://mistai.org/docs')"><span class="ic" aria-hidden="true">&#128214;</span>Docs &amp; Get API Key</div>
       <div class="res-link" role="link" tabindex="0" onclick="openLink('https://github.com/Misto0o/MistAI-Desktop')"><span class="ic" aria-hidden="true">&#9733;</span>GitHub Repo</div>
-    </div>
-
-    <div class="card">
-      <div class="card-title" title="How Mist addresses you in replies">How Mist addresses you</div>
-      <select id="sel-gender"><option value="none">Neutral</option><option value="male">Sir</option><option value="female">Ma'am</option></select>
     </div>
 
   </div>
@@ -293,82 +307,193 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
   </div>
 </div>
 
-<!-- SETTINGS (gear) PANEL: five sections, API KEY, ABOUT ME, MESSAGES,
-     BROWSER SIGN-INS and RUN LOGS. Every explanation that depends on a setting's state
-     comes from Python (Api.get_send_confirmation, Api.get_browser_signins). -->
-<div class="modal" id="apiModal">
+<!-- SETTINGS (gear): one full-window modal. A rail of categories (with a
+     search box that filters rows by label across all of them) and the
+     selected category's pane. Every row is a short label, a one-line hint
+     and its control; every control saves at once (the API key has its own
+     Save). Esc and the X close it; the backdrop does nothing. Every sentence
+     that depends on a setting's state comes from Python. -->
+<div class="modal settings-modal" id="apiModal">
   <div class="modal-content settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-    <div class="modal-title" id="settings-title">SETTINGS</div>
-    <section class="set-section" aria-labelledby="sec-api">
-      <div class="card-title" id="sec-api">API key</div>
-      <div class="set-help">Your MistAI key lets Mist reach its AI service. It is kept on this PC.</div>
-      <input type="password" class="modal-input" id="apiKeyInput" placeholder="Enter your MistAI API key (mistai_...)" autocomplete="off" aria-label="MistAI API key"/>
-      <div class="modal-hint">Saved when you press Save; leave empty to keep the current key.</div>
-      <label id="backend-row" style="font-size:.75em;color:var(--muted);display:none">
-        <input type="checkbox" id="useBackend" checked/> Use MistAI backend
-      </label>
-    </section>
-    <section class="set-section" aria-labelledby="sec-about">
-      <div class="card-title" id="sec-about">About me</div>
-      <div class="set-help">Things Mist should remember about you, used when they help with a request.</div>
-      <button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts about me</button>
-      <div class="card-note" id="facts-note" role="status"></div>
-    </section>
-    <section class="set-section" aria-labelledby="sec-messages">
-      <div class="card-title" id="sec-messages">Messages</div>
-      <div class="toggle-row set-toggle"><span id="lbl-send">Ask me before sending a message for you</span><div class="sw" id="sw-send"></div></div>
-      <div class="set-help" id="send-help"></div>
-      <div class="card-note" id="send-note"></div>
-      <div class="set-sub" id="approvals-row" hidden><span id="approvals-note"></span><button class="link-btn" id="btn-forget-approvals" title="Forget every remembered approval">Forget all</button></div>
-    </section>
-    <section class="set-section" aria-labelledby="sec-signins">
-      <div class="card-title" id="sec-signins">Browser sign-ins</div>
-      <div class="toggle-row set-toggle"><span>Let Mist use sign-ins from my browser</span><div class="sw" id="sw-signins"></div></div>
-      <select id="sel-signins-browser" aria-label="Browser to use sign-ins from"></select>
-      <div class="card-note" id="signins-note" role="status"></div>
-      <button class="btn-cancel set-btn" id="btn-refresh-signins" hidden title="Copy your current Firefox sign-ins into Mist's browser again">Refresh sign-ins</button>
-      <button class="btn-cancel set-btn" id="btn-signin-browser">Sign in inside Mist's browser</button>
-      <div class="set-help" id="signins-help"></div>
-      <div class="set-help" id="signins-google"></div>
-      <div class="toggle-row set-toggle"><span>Start Mist's browser early</span><div class="sw" id="sw-prestart"></div></div>
-      <div class="set-help">For slower computers: Mist's browser starts in the background shortly after Mist opens, so the first web task does not wait for it. Applies from the next launch.</div>
-      <div class="card-note" id="prestart-note" role="status"></div>
-    </section>
-    <section class="set-section" aria-labelledby="sec-welcome">
-      <div class="card-title" id="sec-welcome">Welcome home</div>
-      <div class="toggle-row set-toggle"><span>Welcome home</span><div class="sw" id="sw-wh"></div></div>
-      <div class="set-help">Type or say your phrase and Mist greets you, opens VS Code and shows what you were last working on. Only the phrase chosen here works; the other presets do not.</div>
-      <label class="set-label" for="sel-wh-preset">Phrase</label>
-      <select id="sel-wh-preset" aria-label="Welcome home phrase"></select>
-      <label class="set-label" for="wh-phrase">Custom phrase (replaces the preset when set)</label>
-      <input class="modal-input" id="wh-phrase" type="text" maxlength="40" autocomplete="off" placeholder="Optional, at least two words"/>
-      <label class="set-label" for="wh-response">What Mist says</label>
-      <input class="modal-input" id="wh-response" type="text" maxlength="200" autocomplete="off"/>
-      <div class="toggle-row set-toggle"><span>Open VS Code and recap</span><div class="sw" id="sw-wh-vscode"></div></div>
-      <div class="toggle-row set-toggle"><span>Speak recap details</span><div class="sw" id="sw-wh-details"></div></div>
-      <div class="set-help">Off: file and commit details are shown on screen only, and Mist just says which project you were in.</div>
-      <div class="toggle-row set-toggle"><span>Start listening when MistAI starts</span><div class="sw" id="sw-wh-launch"></div></div>
-      <div class="set-help">Turns the wake word on at launch so the spoken phrase works without pressing anything. The microphone is then on from the start.</div>
-      <div class="toggle-row set-toggle"><span>Clap-only mode</span><div class="sw" id="sw-wh-clap"></div></div>
-      <div class="set-help">While listening, only a double clap greets you and nothing is sent to the speech service. Off: claps and the spoken phrase both work.</div>
-      <div class="toggle-row set-toggle"><span>Require clap AND phrase</span><div class="sw" id="sw-wh-combo"></div></div>
-      <div class="set-help">Mist greets you only when you clap twice and say the phrase within about 6 seconds, in either order. Can't be on with Clap-only mode (the phrase needs the speech service).</div>
-      <label class="set-label" for="sel-wh-sens">Clap sensitivity</label>
-      <select id="sel-wh-sens" aria-label="Clap sensitivity"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
-      <div class="set-help">Mist keeps a small note on this PC of the VS Code project you work in and its git state (no screenshots, no file contents), only while Welcome home is on.</div>
-      <button class="btn-cancel set-btn" id="btn-wh-clear">Clear work notes</button>
-      <div class="card-note" id="wh-note" role="status"></div>
-    </section>
-    <section class="set-section" aria-labelledby="sec-logs">
-      <div class="card-title" id="sec-logs">Run logs</div>
-      <div class="toggle-row set-toggle"><span>Save run logs</span><div class="sw" id="sw-runlog"></div></div>
-      <div class="set-help">Saves what Mist's console shows to a file on this PC (the last 10 runs), so you can share it when something goes wrong.</div>
-      <div class="card-note" id="runlog-note" role="status"></div>
-      <button class="btn-cancel set-btn" id="btn-open-logs">Open logs folder</button>
-    </section>
-    <div class="modal-buttons">
-      <button class="btn-save" onclick="saveAPIKey()">Save</button>
-      <button class="btn-cancel" onclick="closeAPIModal()">Close</button>
+    <div class="set-head">
+      <div class="modal-title" id="settings-title">Settings</div>
+      <button class="set-x" id="btn-settings-close" title="Close settings (Esc)" aria-label="Close settings">&times;</button>
+    </div>
+    <div class="set-body">
+      <nav class="set-rail" aria-label="Settings categories">
+        <input class="modal-input set-search" id="set-search" type="search" placeholder="Search settings" autocomplete="off" aria-label="Search settings"/>
+        <div class="set-cats" role="tablist" aria-orientation="vertical">
+          <button class="set-cat" role="tab" id="cat-general" data-cat="general" aria-controls="pane-general">General</button>
+          <button class="set-cat" role="tab" id="cat-voice" data-cat="voice" aria-controls="pane-voice">Voice &amp; Listening</button>
+          <button class="set-cat" role="tab" id="cat-welcome" data-cat="welcome" aria-controls="pane-welcome">Welcome Home</button>
+          <button class="set-cat" role="tab" id="cat-browser" data-cat="browser" aria-controls="pane-browser">Browser</button>
+          <button class="set-cat" role="tab" id="cat-privacy" data-cat="privacy" aria-controls="pane-privacy">Privacy &amp; Data</button>
+          <button class="set-cat" role="tab" id="cat-about" data-cat="about" aria-controls="pane-about">About &amp; Advanced</button>
+        </div>
+      </nav>
+      <div class="set-pane" id="set-pane">
+
+        <section class="set-section" id="pane-general" data-cat="general" role="tabpanel" aria-labelledby="cat-general">
+          <h3 class="set-group">Mist</h3>
+          <div class="set-row" data-label="How Mist addresses you sir ma'am gender">
+            <div class="set-text"><label class="set-name" for="sel-gender">Addresses you as</label><span class="set-hint">How Mist addresses you in replies.</span></div>
+            <select id="sel-gender" class="set-select"><option value="none">Neutral</option><option value="male">Sir</option><option value="female">Ma'am</option></select>
+          </div>
+          <h3 class="set-group">On screen</h3>
+          <div class="set-row" data-label="Captions">
+            <div class="set-text"><span class="set-name">Captions</span><span class="set-hint">Shows what Mist says and does on screen.</span></div>
+            <div class="sw" id="sw-cap"></div>
+          </div>
+          <div class="set-row" data-label="Floating orb">
+            <div class="set-text"><span class="set-name">Floating orb</span><span class="set-hint">Always-on-top orb that follows and points at Mist's work.</span></div>
+            <div class="sw" id="sw-orb"></div>
+          </div>
+          <div class="set-row" id="row-orb_panels" data-label="Task panels" data-dep="orb">
+            <div class="set-text"><span class="set-name">Task panels</span><span class="set-hint">Steps and answer panels near the orb. Needs the floating orb.</span></div>
+            <div class="sw" id="sw-orb_panels"></div>
+          </div>
+          <h3 class="set-group">Messages</h3>
+          <div class="set-row" data-label="Ask before sending messages">
+            <div class="set-text"><span class="set-name" id="lbl-send">Ask before sending</span><span class="set-hint" id="send-help"></span><span class="card-note" id="send-note"></span></div>
+            <div class="sw" id="sw-send"></div>
+          </div>
+          <div class="set-sub" id="approvals-row" hidden><span id="approvals-note"></span><button class="link-btn" id="btn-forget-approvals" title="Forget every remembered approval">Forget all</button></div>
+          <h3 class="set-group">About me</h3>
+          <div class="set-row" data-label="Facts about me">
+            <div class="set-text"><span class="set-name">Facts about me</span><span class="set-hint">Things Mist remembers and uses when they help.</span><span class="card-note" id="facts-note" role="status"></span></div>
+            <button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts</button>
+          </div>
+        </section>
+
+        <section class="set-section" id="pane-voice" data-cat="voice" role="tabpanel" aria-labelledby="cat-voice">
+          <h3 class="set-group">Listening</h3>
+          <div class="set-row" data-label="Listen for Welcome home microphone" data-dep="wh">
+            <div class="set-text"><span class="set-name">Listen for Welcome home</span><span class="set-hint">Now only; turns itself off after the greeting.</span><span class="set-disclosure" id="wake-note">While listening, loud sounds are sent to the speech service to detect the phrase.</span><span class="card-note" id="clip-hint" role="status"></span></div>
+            <div class="sw" id="sw-wake"></div>
+          </div>
+          <div class="set-row" data-label="Start listening when MistAI starts launch" data-dep="wh">
+            <div class="set-text"><span class="set-name">Listen at launch</span><span class="set-hint">Starts listening each time MistAI opens.</span></div>
+            <div class="sw" id="sw-wh-launch"></div>
+          </div>
+          <h3 class="set-group">Claps</h3>
+          <div class="set-row" data-label="Clap-only mode" data-dep="wh">
+            <div class="set-text"><span class="set-name">Clap-only mode</span><span class="set-hint">Only a double clap greets you; nothing is sent.</span><span class="set-reason" id="reason-wh-clap"></span></div>
+            <div class="sw" id="sw-wh-clap"></div>
+          </div>
+          <div class="set-row" data-label="Require clap AND phrase" data-dep="wh">
+            <div class="set-text"><span class="set-name">Require clap AND phrase</span><span class="set-hint">Both within about 6 seconds, in either order.</span><span class="set-reason" id="reason-wh-combo"></span></div>
+            <div class="sw" id="sw-wh-combo"></div>
+          </div>
+          <div class="set-row" data-label="Clap sensitivity" data-dep="wh">
+            <div class="set-text"><label class="set-name" for="sel-wh-sens">Clap sensitivity</label><span class="set-hint">Higher hears quieter claps.</span></div>
+            <select id="sel-wh-sens" class="set-select" aria-label="Clap sensitivity"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
+          </div>
+          <h3 class="set-group">Speech</h3>
+          <div class="set-row" data-label="How much Mist speaks voice answers quiet brief normal full">
+            <div class="set-text"><label class="set-name" for="sel-speech">How much Mist speaks</label><span class="set-hint" id="speech-hint">Full answers always appear on screen.</span><span class="card-note" id="speech-note" role="status"></span></div>
+            <select id="sel-speech" class="set-select"><option value="quiet">Quiet</option><option value="brief">Brief</option><option value="normal">Normal</option><option value="full">Full</option></select>
+          </div>
+          <h3 class="set-group">Talk shortcut</h3>
+          <div class="set-row" data-label="Talk shortcut hotkey keyboard Alt+M">
+            <div class="set-text"><span class="set-name">Talk shortcut</span><span class="set-hint" id="talk-hint">A global shortcut takes that key combination from other apps that use it.</span><span class="card-note" id="talk-note" role="status"></span></div>
+            <div class="set-ctrls"><kbd class="set-kbd" id="talk-shortcut-label">Alt+M</kbd><button class="btn-cancel set-btn" id="btn-talk-change">Change</button><button class="btn-cancel set-btn" id="btn-talk-reset">Reset to Alt+M</button><button class="btn-cancel set-btn" id="btn-talk-off">Off</button></div>
+          </div>
+        </section>
+
+        <section class="set-section" id="pane-welcome" data-cat="welcome" role="tabpanel" aria-labelledby="cat-welcome">
+          <h3 class="set-group">Routine</h3>
+          <div class="set-row" data-label="Welcome home">
+            <div class="set-text"><span class="set-name">Welcome home</span><span class="set-hint">Your phrase: a greeting, VS Code and a recap of your work.</span></div>
+            <div class="sw" id="sw-wh"></div>
+          </div>
+          <div class="set-row" data-label="Phrase preset" data-dep="wh">
+            <div class="set-text"><label class="set-name" for="sel-wh-preset">Phrase</label><span class="set-hint">Only the phrase chosen here works.</span></div>
+            <select id="sel-wh-preset" class="set-select" aria-label="Welcome home phrase"></select>
+          </div>
+          <div class="set-row" data-label="Custom phrase" data-dep="wh">
+            <div class="set-text"><label class="set-name" for="wh-phrase">Custom phrase</label><span class="set-hint">Replaces the preset when set; at least two words.</span></div>
+            <input class="modal-input set-input" id="wh-phrase" type="text" maxlength="40" autocomplete="off" placeholder="Optional"/>
+          </div>
+          <div class="set-row" data-label="What Mist says response" data-dep="wh">
+            <div class="set-text"><label class="set-name" for="wh-response">What Mist says</label><span class="set-hint">The greeting line.</span></div>
+            <input class="modal-input set-input" id="wh-response" type="text" maxlength="200" autocomplete="off"/>
+          </div>
+          <h3 class="set-group">Recap</h3>
+          <div class="set-row" data-label="Open VS Code and recap" data-dep="wh">
+            <div class="set-text"><span class="set-name">Open VS Code and recap</span><span class="set-hint">Opens your last project and shows where you left off.</span></div>
+            <div class="sw" id="sw-wh-vscode"></div>
+          </div>
+          <div class="set-row" data-label="Speak recap details" data-dep="wh">
+            <div class="set-text"><span class="set-name">Speak recap details</span><span class="set-hint">Off: details on screen; Mist just names the project.</span></div>
+            <div class="sw" id="sw-wh-details"></div>
+          </div>
+          <div class="card-note" id="wh-note" role="status"></div>
+        </section>
+
+        <section class="set-section" id="pane-browser" data-cat="browser" role="tabpanel" aria-labelledby="cat-browser">
+          <h3 class="set-group">Sign-ins</h3>
+          <div class="set-row" data-label="Use my browser's sign-ins Let Mist use sign-ins from my browser">
+            <div class="set-text"><span class="set-name">Use my browser's sign-ins</span><span class="set-hint" id="signins-help"></span><span class="card-note" id="signins-note" role="status"></span></div>
+            <div class="sw" id="sw-signins"></div>
+          </div>
+          <div class="set-row" data-label="Browser to copy from sign-ins">
+            <div class="set-text"><label class="set-name" for="sel-signins-browser">Copy from</label><span class="set-hint">Only Firefox can be copied.</span></div>
+            <select id="sel-signins-browser" class="set-select" aria-label="Browser to use sign-ins from"></select>
+          </div>
+          <div class="set-row" data-label="Refresh sign-ins" data-dep="signins">
+            <div class="set-text"><span class="set-name">Refresh sign-ins</span><span class="set-hint">Copies your current Firefox sign-ins again.</span></div>
+            <button class="btn-cancel set-btn" id="btn-refresh-signins" title="Copy your current Firefox sign-ins into Mist's browser again">Refresh</button>
+          </div>
+          <div class="set-row" data-label="Sign in inside Mist's browser">
+            <div class="set-text"><span class="set-name">Sign in inside Mist's browser</span><span class="set-hint" id="signins-google"></span></div>
+            <button class="btn-cancel set-btn" id="btn-signin-browser">Open</button>
+          </div>
+          <h3 class="set-group">Speed</h3>
+          <div class="set-row" data-label="Start Mist's browser early">
+            <div class="set-text"><span class="set-name">Start browser early</span><span class="set-hint">For slower PCs; applies from the next launch.</span><span class="card-note" id="prestart-note" role="status"></span></div>
+            <div class="sw" id="sw-prestart"></div>
+          </div>
+        </section>
+
+        <section class="set-section" id="pane-privacy" data-cat="privacy" role="tabpanel" aria-labelledby="cat-privacy">
+          <h3 class="set-group">Logs</h3>
+          <div class="set-row" data-label="Save run logs">
+            <div class="set-text"><span class="set-name">Save run logs</span><span class="set-hint">Keeps the last 10 runs' console on this PC to share.</span><span class="card-note" id="runlog-note" role="status"></span></div>
+            <div class="sw" id="sw-runlog"></div>
+          </div>
+          <div class="set-row" data-label="Open logs folder">
+            <div class="set-text"><span class="set-name">Logs folder</span><span class="set-hint">Opens the folder with the saved logs.</span></div>
+            <button class="btn-cancel set-btn" id="btn-open-logs">Open</button>
+          </div>
+          <h3 class="set-group">Welcome home notes</h3>
+          <div class="set-row" data-label="Clear work notes">
+            <div class="set-text"><span class="set-name">Work notes</span><span class="set-hint">Your VS Code project and git state only, kept on this PC.</span></div>
+            <button class="btn-cancel set-btn" id="btn-wh-clear">Clear</button>
+          </div>
+        </section>
+
+        <section class="set-section" id="pane-about" data-cat="about" role="tabpanel" aria-labelledby="cat-about">
+          <h3 class="set-group">API key</h3>
+          <div class="set-row set-row-wide" data-label="API key MistAI key">
+            <div class="set-text"><label class="set-name" for="apiKeyInput">MistAI key</label><span class="set-hint">Kept on this PC; empty keeps the current key.</span></div>
+            <div class="set-ctrls"><input type="password" class="modal-input set-input" id="apiKeyInput" placeholder="mistai_..." autocomplete="off" aria-label="MistAI API key"/><button class="btn-save set-btn" id="btn-save-key" onclick="saveAPIKey()">Save key</button></div>
+          </div>
+          <label id="backend-row" style="font-size:.75em;color:var(--muted);display:none">
+            <input type="checkbox" id="useBackend" checked/> Use MistAI backend
+          </label>
+          <h3 class="set-group">Links</h3>
+          <div class="set-row" data-label="Docs and API key links">
+            <div class="set-text"><span class="set-name">Docs &amp; API key</span><span class="set-hint">mistai.org/docs</span></div>
+            <button class="btn-cancel set-btn" onclick="openLink('https://mistai.org/docs')">Open</button>
+          </div>
+          <div class="set-row" data-label="GitHub repo links">
+            <div class="set-text"><span class="set-name">GitHub repo</span><span class="set-hint">Source and issues.</span></div>
+            <button class="btn-cancel set-btn" onclick="openLink('https://github.com/Misto0o/MistAI-Desktop')">Open</button>
+          </div>
+        </section>
+
+        <div class="set-empty" id="set-no-match" hidden>No settings match.</div>
+      </div>
     </div>
   </div>
 </div>
@@ -420,12 +545,16 @@ function makeSwitch(sw,label){
   sw.tabIndex=0;
   sw.onkeydown=e=>{if(e.key===' '||e.key==='Enter'){e.preventDefault();if(sw.onclick)sw.onclick();}};
 }
-for(const [id,label] of [['sw-wake','Wake word'],['sw-cap','Captions'],['sw-orb','Floating orb'],
-  ['sw-orb_panels','Task panels'],['sw-send','Ask me before sending a message for you'],
-  ['sw-signins','Let Mist use sign-ins from my browser'],['sw-wh','Welcome home'],
+// SETTINGS SWITCH REGISTRY: every switch in the Settings modal, with the
+// label it is announced by (tests check each id appears exactly once).
+const SETTING_SWITCHES=[['sw-wake','Listen for Welcome home'],['sw-cap','Captions'],
+  ['sw-orb','Floating orb'],['sw-orb_panels','Task panels'],['sw-send','Ask before sending'],
+  ['sw-signins',"Use my browser's sign-ins"],['sw-prestart','Start browser early'],
+  ['sw-runlog','Save run logs'],['sw-wh','Welcome home'],
   ['sw-wh-vscode','Open VS Code and recap'],['sw-wh-details','Speak recap details'],
-  ['sw-wh-launch','Start listening when MistAI starts'],['sw-wh-clap','Clap-only mode'],
-  ['sw-wh-combo','Require clap AND phrase']]){
+  ['sw-wh-launch','Listen at launch'],['sw-wh-clap','Clap-only mode'],
+  ['sw-wh-combo','Require clap AND phrase']];
+for(const [id,label] of SETTING_SWITCHES){
   const sw=document.getElementById(id);if(sw)makeSwitch(sw,label);
 }
 // Hint chips and resource links are divs too: Enter or Space clicks them.
@@ -465,6 +594,7 @@ window.addEventListener('pywebviewready',()=>{
   runStep('status',checkStatus);
   runStep('orb',loadOrbSetting);
   runStep('wake',loadWakeState);
+  runStep('talk',loadTalkShortcut);
 });
 
 // Developer-only controls stay hidden (and unused) unless Python says this is
@@ -498,34 +628,50 @@ function restoreStatus(){
   else if(pttState==='listening') setMistStatus('listening','Listening...');
   else if(busy) setMistStatus('listening', stopping ? 'Stopping...' : 'Working...');
   else if(!wakeOn) setMistStatus('ready','Ready');
-  else setMistStatus('listening',clapMode?'Listening for a double clap...':'Listening for wake word...');
+  else setMistStatus('listening',clapMode?'Listening for a double clap...':'Listening for Welcome home...');
 }
 
-// Wake word: one switch (sidebar), off at startup.
-async function toggleWake(){
-  wakeOn=!wakeOn;
+// LISTENING STATE: "Listen for Welcome home" (Settings), the header chip
+// "Listening: on|off" and the orb's green rim all show ONE value: Python's
+// runtime flag (Api.wake_word_active), read at startup, after every toggle
+// and on every is_agent_busy poll. It is never saved; "Listen at launch"
+// (Welcome home settings) only decides how a launch starts.
+const listenChip=document.getElementById('listen-chip'),listenChipText=document.getElementById('listen-chip-text');
+function setListening(on){
+  wakeOn=!!on;
   setSw(swWake,wakeOn);
   orb.classList.toggle('active',wakeOn);
   orbWrap.dataset.wake=wakeOn?'1':'0';
+  listenChip.classList.toggle('live',wakeOn);
+  listenChip.setAttribute('aria-pressed',wakeOn?'true':'false');
+  listenChipText.textContent='Listening: '+(wakeOn?'on':'off');
+  restoreStatus();
+}
+async function toggleWake(){
+  const want=!wakeOn;
+  setListening(want);
   if(ready)try{
-    if(wakeOn)await pywebview.api.start_wake_word_detection();
+    if(want)await pywebview.api.start_wake_word_detection();
     else await pywebview.api.stop_wake_word_detection();
-    restoreStatus();
-    addMsg('Wake: '+(wakeOn?'active':'off'),'system');
-  }catch(e){console.error('Wake toggle error:',e);addMsg('Wake error: '+e,'error');}
+    addMsg('Listening: '+(want?'on':'off'),'system');
+    await loadWakeState();
+  }catch(e){console.error('Listen toggle error:',e);addMsg('Listening error: '+e,'error');}
 }
 swWake.onclick=toggleWake;
-// The wake switch is off at launch unless Settings > Welcome home "Start
-// listening when MistAI starts" turned the wake loop on (Python decides).
+listenChip.onclick=toggleWake;
 async function loadWakeState(){
   if(typeof pywebview.api.get_wake_word_status!=='function')return;
   const s=(await pywebview.api.get_wake_word_status())||{};
-  wakeOn=!!s.active;clapMode=!!s.claps_only;
-  setSw(swWake,wakeOn);
-  orb.classList.toggle('active',wakeOn);
-  orbWrap.dataset.wake=wakeOn?'1':'0';
+  clapMode=!!s.claps_only;
   document.getElementById('wake-note').textContent=String(s.disclosure||'');
-  restoreStatus();
+  setListening(!!s.active);
+}
+// Settings > Voice & Listening: one line while the mic input is clipping
+// (Api.get_input_clipping; empty otherwise).
+async function loadClipHint(){
+  if(typeof pywebview.api.get_input_clipping!=='function')return;
+  const c=(await pywebview.api.get_input_clipping())||{};
+  document.getElementById('clip-hint').textContent=String(c.hint||'');
 }
 
 // Push-to-talk: Python runs the turn (Api.push_to_talk) and reports the mic
@@ -726,21 +872,108 @@ async function answerConfirm(answer,label){
   catch(e){addMsg('Error: '+e,'error');}
 }
 
+// SETTINGS MODAL: open (focus goes to the search box), close (Esc, the X;
+// focus returns to the gear), the category rail and the search. Clicking the
+// dim backdrop does nothing (nothing is discarded: every control saved already).
+const setSearch=document.getElementById('set-search'),setNoMatch=document.getElementById('set-no-match');
+let settingsOpener=null,settingsCat='general';
+const SET_CATS=['general','voice','welcome','browser','privacy','about'];
+function catTab(cat){return document.getElementById('cat-'+cat);}
+function catPane(cat){return document.getElementById('pane-'+cat);}
+function showCategory(cat,focusTab){
+  if(!SET_CATS.includes(cat))cat='general';
+  settingsCat=cat;
+  for(const c of SET_CATS){
+    const on=c===cat,tab=catTab(c),pane=catPane(c);
+    tab.setAttribute('aria-selected',on?'true':'false');
+    tab.tabIndex=on?0:-1;
+    if(!setSearch.value.trim())pane.classList.toggle('shown',on);
+  }
+  if(focusTab)catTab(cat).focus();
+}
+for(const c of SET_CATS){
+  const tab=catTab(c);
+  tab.onclick=()=>{if(setSearch.value){setSearch.value='';filterSettings();}showCategory(c);};
+  // Up/Down (and Home/End) move between categories, like a vertical tab list.
+  tab.onkeydown=e=>{
+    const i=SET_CATS.indexOf(c);
+    const to={ArrowDown:i+1,ArrowUp:i-1,Home:0,End:SET_CATS.length-1}[e.key];
+    if(to===undefined)return;
+    e.preventDefault();
+    showCategory(SET_CATS[(to+SET_CATS.length)%SET_CATS.length],true);
+  };
+}
+// Search: rows whose label (data-label + the visible name) holds every typed
+// word stay; other rows, empty groups and empty categories hide. Matches from
+// every category show at once; clearing it returns to the selected category.
+function rowsOf(pane){return pane.querySelectorAll?Array.from(pane.querySelectorAll('.set-row')):[];}
+function filterSettings(){
+  const words=setSearch.value.toLowerCase().split(/\\s+/).filter(Boolean);
+  let any=false;
+  for(const c of SET_CATS){
+    const pane=catPane(c);
+    let hits=0;
+    for(const row of rowsOf(pane)){
+      const name=row.querySelector?(row.querySelector('.set-name')||{}).textContent||'':'';
+      const text=((row.dataset.label||'')+' '+name).toLowerCase();
+      const hit=!words.length||words.every(w=>text.includes(w));
+      row.hidden=!hit;
+      if(hit)hits++;
+    }
+    // A group heading shows when a row after it (before the next heading) does.
+    if(pane.querySelectorAll)for(const h of pane.querySelectorAll('.set-group')){
+      let el=h.nextElementSibling,show=false;
+      while(el&&!el.classList.contains('set-group')){
+        if(el.classList.contains('set-row')&&!el.hidden)show=true;
+        el=el.nextElementSibling;
+      }
+      h.hidden=words.length>0&&!show;
+    }
+    catTab(c).classList.toggle('no-match',words.length>0&&!hits);
+    pane.classList.toggle('shown',words.length?hits>0:c===settingsCat);
+    if(hits)any=true;
+  }
+  setNoMatch.hidden=!words.length||any;
+}
+setSearch.oninput=filterSettings;
 function openAPIModal(){
+  settingsOpener=document.activeElement&&document.activeElement.focus?document.activeElement:null;
   apiModal.classList.add('open');
-  document.getElementById('apiKeyInput').focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);}
+  showCategory(settingsCat);
+  setSearch.focus();
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
   closeFactsModal();
+  endTalkCapture(true);
   apiModal.classList.remove('open');
+  if(setSearch.value){setSearch.value='';filterSettings();}
   document.getElementById('btn-settings').focus();
 }
-// Escape closes the Add facts popup first, else Settings; Enter in the key
-// field saves it.
+document.getElementById('btn-settings-close').onclick=closeAPIModal;
+// The focus trap: Tab and Shift+Tab stay inside the open modal (its visible,
+// enabled controls, in page order).
+function settingsFocusables(){
+  const panel=apiModal.querySelector?apiModal.querySelector('.settings-panel'):null;
+  if(!panel||!panel.querySelectorAll)return [];
+  return Array.from(panel.querySelectorAll('button,input,select,textarea,[tabindex]'))
+    .filter(el=>!el.disabled&&el.tabIndex>=0&&el.offsetParent!==null);
+}
+function trapSettingsTab(e){
+  const items=settingsFocusables();
+  if(!items.length)return;
+  const i=items.indexOf(document.activeElement);
+  e.preventDefault();
+  const next=e.shiftKey?(i<=0?items.length-1:i-1):(i<0||i>=items.length-1?0:i+1);
+  items[next].focus();
+}
+// Escape closes the Add facts popup first, else Settings (a key capture for
+// the Talk shortcut takes every key first); Enter in the key field saves it.
 window.addEventListener('keydown',e=>{
+  if(talkCapturing){captureTalkKey(e);return;}
   if(e.key==='Escape'){if(factsOpen())closeFactsModal();else closeAPIModal();}
+  else if(e.key==='Tab'&&apiModal.classList.contains('open')&&!factsOpen())trapSettingsTab(e);
   else if(e.key==='Enter'&&e.target&&e.target.id==='apiKeyInput')saveAPIKey();
   else keyClick(e);
 });
@@ -842,6 +1075,23 @@ function showWelcome(s){
   selWhSens.value=String(s.clap_sensitivity||'medium');
   const n=s.notes||{};
   document.getElementById('btn-wh-clear').disabled=!n.has;
+  showWelcomeDeps(s);
+}
+// Dependent rows dim while Welcome home is off (still usable, nothing hides).
+// Clap-only and "Require clap AND phrase" exclude each other: the one that
+// cannot be turned on now is disabled with a one-line reason.
+const WH_CONFLICTS={'sw-wh-clap':['clap_and_phrase','Off while Require clap AND phrase is on.'],
+  'sw-wh-combo':['clap_only','Off while Clap-only mode is on (the phrase needs the speech service).']};
+function showWelcomeDeps(s){
+  const on=!!s.enabled;
+  if(apiModal.querySelectorAll)for(const row of apiModal.querySelectorAll('.set-row[data-dep="wh"]'))
+    row.classList.toggle('inactive',!on);
+  for(const [id,[other,why]] of Object.entries(WH_CONFLICTS)){
+    const sw=document.getElementById(id),blocked=!!s[other];
+    sw.classList.toggle('disabled',blocked);
+    sw.setAttribute('aria-disabled',blocked?'true':'false');
+    document.getElementById('reason-'+id.slice(3)).textContent=blocked?why:'';
+  }
 }
 async function loadWelcome(){
   try{const s=await pywebview.api.get_welcome_home();if(s)showWelcome(s);showWhNote('',false);}
@@ -858,7 +1108,7 @@ async function saveWelcome(changes){
 }
 for(const [id,key] of Object.entries(WH_SWITCHES)){
   const sw=document.getElementById(id);
-  sw.onclick=()=>saveWelcome({[key]:!sw.classList.contains('on')});
+  sw.onclick=()=>{if(!sw.classList.contains('disabled'))saveWelcome({[key]:!sw.classList.contains('on')});};
 }
 selWhPreset.onchange=()=>saveWelcome({preset:selWhPreset.value});
 selWhSens.onchange=()=>saveWelcome({clap_sensitivity:selWhSens.value});
@@ -922,7 +1172,9 @@ function showSignins(s){
     selBrowser.appendChild(opt);
   }
   if(s.source)selBrowser.value=String(s.source);
-  btnRefreshSignins.hidden=!(s.enabled&&s.supported);   // only the Firefox copy can refresh
+  btnRefreshSignins.disabled=!(s.enabled&&s.supported);   // only the Firefox copy can refresh
+  const refreshRow=btnRefreshSignins.closest?btnRefreshSignins.closest('.set-row'):null;
+  if(refreshRow)refreshRow.classList.toggle('inactive',btnRefreshSignins.disabled);
   showSigninsNote(s.supported===false?s.note:'',false);
   signinsHelp.textContent=String(s.explanation||'');
   document.getElementById('signins-google').textContent=String(s.google_note||'');
@@ -986,8 +1238,110 @@ btnRefreshSignins.onclick=async()=>{
   }catch(e){
     console.error('[signins] refresh failed:',e);
     showSigninsNote('Could not refresh the sign-ins',true);
-  }finally{btnRefreshSignins.disabled=false;}
+  }finally{await loadSignins();}
 };
+// HOW MUCH MIST SPEAKS (Api.get_speech_level / set_speech_level): Quiet,
+// Brief (default), Normal or Full. Full answers always stay on screen.
+const selSpeech=document.getElementById('sel-speech'),speechNote=document.getElementById('speech-note');
+function showSpeech(s,err){
+  if(s&&s.level)selSpeech.value=String(s.level);
+  if(s&&s.hint)document.getElementById('speech-hint').textContent=String(s.hint);
+  speechNote.textContent=String(err||'');
+  speechNote.className='card-note'+(err?' error':'');
+}
+async function loadSpeechLevel(){
+  try{showSpeech(await pywebview.api.get_speech_level());}
+  catch(e){console.error('[speech] could not load the setting:',e);showSpeech(null,'Could not load this setting');}
+}
+selSpeech.onchange=async()=>{
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_speech_level(selSpeech.value);
+    showSpeech(r,(r&&!r.success)?(r.error||'Could not save this setting'):'');
+  }catch(e){console.error('[speech] save failed:',e);await loadSpeechLevel();}
+};
+
+// TALK SHORTCUT (Api.get/set_talk_shortcut, capture_talk_shortcut): the
+// active combination, "Change" (the next combination pressed here; Esc
+// cancels), "Reset to Alt+M" and "Off". Python validates and registers; the
+// Talk button's tooltip names the active shortcut.
+const talkLabel=document.getElementById('talk-shortcut-label'),talkNote=document.getElementById('talk-note');
+const btnTalkChange=document.getElementById('btn-talk-change');
+let talkCapturing=false;
+function showTalkShortcut(s,err){
+  if(s&&s.label!==undefined){
+    talkLabel.textContent=String(s.label||'Off');
+    const tip=s.shortcut==='off'?'Talk':'Talk ('+String(s.label)+')';
+    btnPtt.title='Push to talk: say one command'+(s.shortcut==='off'?'':' ('+String(s.label)+')');
+    btnPtt.setAttribute('aria-label',tip);
+    if(s.default_label)document.getElementById('btn-talk-reset').textContent='Reset to '+String(s.default_label);
+    document.getElementById('btn-talk-off').disabled=s.shortcut==='off';
+  }
+  const msg=String(err||(s&&s.error)||'');
+  talkNote.textContent=msg;
+  talkNote.className='card-note'+(msg?' error':'');
+}
+async function loadTalkShortcut(){
+  if(typeof pywebview.api.get_talk_shortcut!=='function')return;
+  try{showTalkShortcut(await pywebview.api.get_talk_shortcut());}
+  catch(e){console.error('[talk] could not load the shortcut:',e);}
+}
+async function saveTalkShortcut(value){
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_talk_shortcut(value);
+    showTalkShortcut(r,(r&&!r.success)?(r.error||'Could not save this setting'):'');
+    return !!(r&&r.success);
+  }catch(e){console.error('[talk] save failed:',e);await loadTalkShortcut();return false;}
+}
+function endTalkCapture(cancelled){
+  if(!talkCapturing)return;
+  talkCapturing=false;
+  talkLabel.classList.remove('capturing');
+  btnTalkChange.textContent='Change';
+  if(cancelled&&ready)runStep('talk-capture',()=>pywebview.api.capture_talk_shortcut(false).then(loadTalkShortcut));
+}
+btnTalkChange.onclick=async()=>{
+  if(!ready)return;
+  if(talkCapturing){endTalkCapture(true);return;}
+  try{await pywebview.api.capture_talk_shortcut(true);}catch(e){}
+  talkCapturing=true;
+  talkLabel.classList.add('capturing');
+  talkLabel.textContent='Press keys...';
+  btnTalkChange.textContent='Cancel';
+  showTalkShortcut(null,'');
+};
+// A key while capturing: modifiers alone wait; Esc cancels; anything else is
+// the combination (e.code names the key, so the keyboard layout and Shift
+// never change which key it is).
+const TALK_CODE_KEYS={Space:'space',Enter:'enter',Tab:'tab',Delete:'delete',Insert:'insert',
+  Home:'home',End:'end',PageUp:'pageup',PageDown:'pagedown'};
+function talkKeyName(code){
+  if(/^Key[A-Z]$/.test(code))return code.slice(3).toLowerCase();
+  if(/^Digit[0-9]$/.test(code))return code.slice(5);
+  if(/^F([1-9]|1[0-9]|2[0-4])$/.test(code))return code.toLowerCase();
+  return TALK_CODE_KEYS[code]||null;
+}
+async function captureTalkKey(e){
+  e.preventDefault();
+  if(e.stopPropagation)e.stopPropagation();
+  if(e.repeat||['Control','Alt','Shift','Meta','AltGraph'].includes(e.key))return;
+  if(e.key==='Escape'&&!(e.ctrlKey||e.altKey||e.shiftKey||e.metaKey)){endTalkCapture(true);return;}
+  const key=talkKeyName(e.code||'');
+  const combo=[e.ctrlKey&&'ctrl',e.altKey&&'alt',e.shiftKey&&'shift',e.metaKey&&'win',key||String(e.key||'').toLowerCase()]
+    .filter(Boolean).join('+');
+  endTalkCapture(false);
+  const ok=await saveTalkShortcut(combo);
+  if(!ok){
+    const reason=talkNote.textContent;
+    try{await pywebview.api.capture_talk_shortcut(false);}catch(err){}
+    await loadTalkShortcut();
+    showTalkShortcut(null,reason);
+  }
+}
+document.getElementById('btn-talk-reset').onclick=()=>saveTalkShortcut('reset');
+document.getElementById('btn-talk-off').onclick=()=>saveTalkShortcut('off');
+
 async function saveAPIKey(){
   if(!ready)return;
   const key=document.getElementById('apiKeyInput').value.trim();
@@ -1195,6 +1549,7 @@ async function syncBusy(){
   try{
     const s=await pywebview.api.is_agent_busy();
     speaking=!!s.speaking;
+    if(typeof s.listening==='boolean'&&s.listening!==wakeOn)setListening(s.listening);
     setOrb();
     if(s.busy||s.speaking)kickFastSync(0);
     if(s.busy){
@@ -1249,8 +1604,7 @@ function handleAgentStep(n,action,param,speech){
   chat.scrollTop=chat.scrollHeight;
 }
 
-function handleWakeWordDetected(){addMsg('Listening...','wake');setMistStatus('listening','Heard wake word...');}
-// A voice turn (push-to-talk or wake word), sent by Api._voice_ask. The
+// A voice turn (push-to-talk), sent by Api._voice_ask. The
 // bubble shows exactly what Mist HEARD (textContent; the mic is CSS), and a
 // new turn gets its own step card.
 function handleVoiceTurn(text){
@@ -1276,6 +1630,7 @@ function handleVoiceResult(text){
 function handleVoiceError(message){addMsg('Voice: '+String(message||'Could not listen'),'error');}
 function handleVoiceEnd(){}
 function handleTtsError(message){addMsg('Speech: '+String(message||'Voice output unavailable'),'error');}
+function handleSystemNote(text){if(text)addMsg(String(text),'system');}
 
 async function checkStatus(){
   if(!ready)return;
@@ -1726,6 +2081,11 @@ body{font:12.5px/1.4 'Segoe UI',system-ui,sans-serif;color:#e6f4f8;user-select:n
 .close{position:absolute;top:6px;right:6px;width:18px;height:18px;border:0;border-radius:50%;
   background:rgba(255,255,255,.08);color:#cfe7ee;font-size:12px;line-height:18px;padding:0;cursor:pointer}
 .close:hover{background:rgba(255,255,255,.18)}
+/* The answer panel's "Stop talking": shown only while Mist speaks. */
+.stop{position:absolute;right:8px;bottom:8px;border:0;border-radius:10px;padding:2px 10px;
+  background:rgba(255,255,255,.12);color:#e6f4f8;font:11.5px 'Segoe UI',system-ui,sans-serif;cursor:pointer}
+.stop:hover{background:rgba(255,255,255,.22)}
+.stop[hidden]{display:none}
 ul{list-style:none;margin:0;padding:0}
 li{display:flex;gap:8px;padding:2px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 li .t{width:14px;flex:none;color:rgba(168,222,238,.9)}
@@ -1746,7 +2106,7 @@ li.run{opacity:.75}
 </style>
 </head>
 <body>
-<div class="panel" id="panel"><div class="grip pywebview-drag-region" title="Drag to move"></div><div id="body"></div><button class="close" id="close" title="Close">&times;</button></div>
+<div class="panel" id="panel"><div class="grip pywebview-drag-region" title="Drag to move"></div><div id="body"></div><button class="close" id="close" title="Close">&times;</button><button class="stop" id="stop" hidden title="Stop Mist's voice">Stop talking</button></div>
 <script>
 window.addEventListener('pywebviewready',()=>{
   const body=document.getElementById('body'),panel=document.getElementById('panel');
@@ -1755,6 +2115,8 @@ window.addEventListener('pywebviewready',()=>{
   const close=document.getElementById('close');
   let last='';
   close.onclick=()=>{pywebview.api.dismiss();};
+  const stop=document.getElementById('stop');
+  if(stop)stop.onclick=()=>{stop.hidden=true;try{pywebview.api.stop_talking();}catch(e){}};
   function render(s){
     const key=JSON.stringify(s);
     if(key===last)return;
@@ -1764,6 +2126,7 @@ window.addEventListener('pywebviewready',()=>{
     if(s.kind==='waiting'||s.kind==='error'){
       // Display-only: no close button, nothing to click or focus.
       if(close.parentNode)close.parentNode.removeChild(close);
+      if(stop&&stop.parentNode)stop.parentNode.removeChild(stop);
       panel.className='panel status '+s.kind;
       const g=document.createElement('span');g.className='glyph';g.textContent=GLYPH[s.kind];
       const q=document.createElement('div');q.className='q';q.textContent=String(s.text||'');
@@ -1789,6 +2152,7 @@ window.addEventListener('pywebviewready',()=>{
       body.className='answer';
       body.textContent=String(s.text||'');
     }
+    if(stop)stop.hidden=!(s.kind==='answer'&&s.speaking);
     if(panel.classList.contains('from-below')!==below)panel.classList.toggle('from-below',below);
   }
   async function poll(){

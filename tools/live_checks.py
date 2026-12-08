@@ -115,7 +115,11 @@ ALLOWED_LOG_LINES = [re.compile(p) for p in (
     r"\[Vision\] sent \d+x\d+ png \d+ KB encode \d+ms call \d+ms",
     r"\[Vision\] (Screen understood \(\d+ chars, attempts \d+\)|no usable answer, attempts \d+)",
     r"\[Screen\] verified-read skip not taken \((gating off|setting off|already used|failed"
-    r"|unverified|low confidence|not in front|batch)\)",
+    r"|unverified|low confidence|not in front|not in front, no window|batch)\)",
+    r"\[Screen\] launch check: (raised|behind|no window) -> (title check, no vision|vision read)",
+    r"\[VoiceTiming\] \w+: [\w() ]+ \+[\d.]+s \(total [\d.]+s\)",
+    r"\[UI\] (page update took [\d.]+s|page busy: not waiting for [\w$.]+ \(over [\d.]+s\))"
+    r"( \([\w$.]+\))?",
     r"\[OpenApp\] timing route=(path|app-id|app-id cached|app-id refreshed|start-menu)"
     r"( \w+ [\d.]+s)+ (window|no window)",
     r"\[OpenApp\] (attempt \d+ of \d+ showed a window|no window after \d+ attempt\(s\)) "

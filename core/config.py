@@ -7,82 +7,81 @@
 #
 # SECTION INDEX
 #   1. VERSION, URLS AND MODELS
-#   2. ROUTER TIMEOUT
-#   3. WAKE WORDS AND PUSH-TO-TALK TIMING
-#   4. WAKE WORD CANDIDATES
-#   5. FUZZY WAKE MATCH
+#   2. PROVIDER HEALTH (failure categories, key breaker, all-failed)
+#   3. ROUTER TIMEOUT
+#   4. LISTENING LOOP AND PUSH-TO-TALK TIMING
+#   5. TALK SHORTCUT
 #   6. TITLE DASHES
 #   7. WINDOW TITLE NORMALIZATION
-#   8. WAKE PREFIX STRIPPING
-#   9. YES AND NO PATTERNS
-#   10. CONFIRMATION ANSWERS
-#   11. VOICE, APPS AND ENTER RULES
-#   12. ENVIRONMENT FLAGS
-#   13. VERBOSE BANNER STATE
-#   14. VERBOSE LOGS FLAG
-#   15. VERBOSE BANNER AND READ TRACING
-#   16. CONTENT-FREE LOG TEXT
-#   17. LOGGED PARAMETERS AND KEYS
-#   18. LOGGABLE KEY NAMES
-#   19. STEP PARAMETER LOGGING
-#   20. RESTORE AND VISION GATING FLAGS
-#   21. LAZY VISION MODE
-#   22. BATCHING, SINGLE-SHOT AND READ FLAGS
-#   23. ORB SIZES
-#   24. ORB BACKGROUND
-#   25. ORB DEBUG AND MOTION FLAGS
-#   26. ORB MOTION STYLE
-#   27. ENV-OR-SAVED SWITCHES
-#   28. FLOATING ORB SWITCH -> FLIGHT, POINTER, IDLE DRIFT
-#   29. PANEL ANCHOR OVERRIDE (DEVELOPER ONLY)
-#   30. VISION CLICK NUDGE
-#   31. CONFIRMATION LISTEN SETTINGS
-#   32. CONFIRMATION LISTEN PROFILE
-#   33. RE-MINIMIZE AFTER CONFIRMATION
-#   34. RECIPIENT MATCH LIMITS
-#   35. PERSON NAME NORMALIZATION
-#   36. RECIPIENT MATCH
-#   37. ASK BEFORE SENDING
-#   38. MESSAGES SWITCH MAPPING
-#   39. GROUNDED SEND CHECK
-#   40. VOICE DIAGNOSTICS FLAG
-#   41. NARRATION MODES
-#   42. NARRATION MODE
-#   43. WAKE CLIPS, HOTKEYS AND FACT CATEGORIES
-#   44. FACTS FILE PATH
-#   45. DATABASE PATH
-#   46. HISTORY RETENTION DEFAULT
-#   47. HISTORY RETENTION
-#   48. OWN PROCESS AND APP ALIASES
-#   49. APP NOTES
-#   50. PROCESS NAME NORMALIZATION
-#   51. APP PROCESS NAMES
-#   52. VENDOR PREFIXES
-#   53. PROCESS NAME CORES
-#   54. PROCESS MATCHING
-#   55. TRACKED PROCESSES AND SECRET FILE PATTERNS
-#   56. SECRET FILE REFERENCES
-#   57. OUTBOUND SCRUB PATTERNS
-#   58. CARD NUMBER CHECKSUM
-#   59. OUTBOUND SCRUB
-#   60. INJECTION FLAGS
-#   61. SECRET OUTPUT GUARD
-#   62. CREDENTIAL FAILURE PATTERNS
-#   63. CREDENTIAL FAILURE HINT
-#   64. SEARCH ENGINES AND ROUTES
-#   65. BLOCKED SEARCH PAGES
-#   66. PAGE PROBLEMS: LOADED BUT EMPTY OR BLOCKED
-#   67. SECRET TEXT GUARD
-#   68. BUNDLED RESOURCE PATHS
-#   69. JAVASCRIPT STRING ESCAPING
-#   70. TESSERACT SETUP
-#   71. BACKEND SELECTION
-#   72. API ERROR REDACTION
-#   73. API ERROR WORDING
-#   74. BACKEND URL AND KEY
-#   75. CRASH LOG
-#   76. COMTYPES CACHE
-#   77. DESTRUCTIVE GUARD AND AUDIT TRAIL
+#   8. YES AND NO PATTERNS
+#   9. CONFIRMATION ANSWERS
+#   10. VOICE, APPS AND ENTER RULES
+#   11. ENVIRONMENT FLAGS
+#   12. VERBOSE BANNER STATE
+#   13. VERBOSE LOGS FLAG
+#   14. VERBOSE BANNER AND READ TRACING
+#   15. CONTENT-FREE LOG TEXT
+#   16. LOGGED PARAMETERS AND KEYS
+#   17. LOGGABLE KEY NAMES
+#   18. STEP PARAMETER LOGGING
+#   19. RESTORE AND VISION GATING FLAGS
+#   20. LAZY VISION MODE
+#   21. BATCHING, SINGLE-SHOT AND READ FLAGS
+#   22. ORB SIZES
+#   23. ORB BACKGROUND
+#   24. ORB DEBUG AND MOTION FLAGS
+#   25. ORB MOTION STYLE
+#   26. ENV-OR-SAVED SWITCHES
+#   27. FLOATING ORB SWITCH -> FLIGHT, POINTER, IDLE DRIFT
+#   28. PANEL ANCHOR OVERRIDE (DEVELOPER ONLY)
+#   29. VISION CLICK NUDGE
+#   30. CONFIRMATION LISTEN SETTINGS
+#   31. CONFIRMATION LISTEN PROFILE
+#   32. RE-MINIMIZE AFTER CONFIRMATION
+#   33. RECIPIENT MATCH LIMITS
+#   34. PERSON NAME NORMALIZATION
+#   35. RECIPIENT MATCH
+#   36. ASK BEFORE SENDING
+#   37. MESSAGES SWITCH MAPPING
+#   38. GROUNDED SEND CHECK
+#   39. VOICE DIAGNOSTICS FLAG
+#   40. NARRATION MODES
+#   41. NARRATION MODE
+#   42. WAKE CLIPS, HOTKEYS AND FACT CATEGORIES
+#   43. FACTS FILE PATH
+#   44. DATABASE PATH
+#   45. HISTORY RETENTION DEFAULT
+#   46. HISTORY RETENTION
+#   47. OWN PROCESS AND APP ALIASES
+#   48. APP NOTES
+#   49. PROCESS NAME NORMALIZATION
+#   50. APP PROCESS NAMES
+#   51. VENDOR PREFIXES
+#   52. PROCESS NAME CORES
+#   53. PROCESS MATCHING
+#   54. TRACKED PROCESSES AND SECRET FILE PATTERNS
+#   55. SECRET FILE REFERENCES
+#   56. OUTBOUND SCRUB PATTERNS
+#   57. CARD NUMBER CHECKSUM
+#   58. OUTBOUND SCRUB
+#   59. INJECTION FLAGS
+#   60. SECRET OUTPUT GUARD
+#   61. CREDENTIAL FAILURE PATTERNS
+#   62. CREDENTIAL FAILURE HINT
+#   63. SEARCH ENGINES AND ROUTES
+#   64. BLOCKED SEARCH PAGES
+#   65. PAGE PROBLEMS: LOADED BUT EMPTY OR BLOCKED
+#   66. SECRET TEXT GUARD
+#   67. BUNDLED RESOURCE PATHS
+#   68. JAVASCRIPT STRING ESCAPING
+#   69. TESSERACT SETUP
+#   70. BACKEND SELECTION
+#   71. API ERROR REDACTION
+#   72. API ERROR WORDING
+#   73. BACKEND URL AND KEY
+#   74. CRASH LOG
+#   75. COMTYPES CACHE
+#   76. DESTRUCTIVE GUARD AND AUDIT TRAIL
 # ============================================================
 
 """
@@ -282,10 +281,8 @@ def chat_timeout():
 
 
 # ============================================================
-# WAKE WORDS AND PUSH-TO-TALK TIMING
+# LISTENING LOOP AND PUSH-TO-TALK TIMING
 # ============================================================
-
-WAKE_WORDS = ["mist", "hey mist", "mistai", "mist ai"]
 
 # Push-to-talk listening (Api._listen_once(ptt=True)), on its own recognizer;
 # every other listen keeps the shared recognizer's 1.0s pause and 15s limit.
@@ -314,86 +311,121 @@ WAKE_RECOVER_STEP = 0.10
 # "[Wake] N clips sent this session" every this many clips sent to speech-to-text.
 WAKE_CLIPS_LOG_EVERY = 10
 
-# Things Google STT actually returns when someone says "mist" / "mist ai".
-# The common English words ``miss`` and ``missed`` are deliberately NOT in
-# this list: even at the start of an utterance, "missed the bus" is not an
-# assistant command.  The remaining spellings are uncommon enough to retain
-# as practical STT fallbacks.
-WAKE_WORD_ALTERNATIVES = {
-    # Keep only plausible recognition variants. Everyday words such as
-    # "midst", "misty", and "mystic" created more accidental activations
-    # than useful wakes; alternatives are also accepted only as a prefix.
-    "mist": ["myst", "mest"],
-    "hey mist": ["hey mest", "hey myst"],
-    "mistai": ["misty ai", "miss eye"],
-    "mist ai": ["mess ai", "mist eye"],
+# ============================================================
+# TALK SHORTCUT
+# ============================================================
+# Settings > Voice & Listening "Talk shortcut": one global key combination
+# (Windows RegisterHotKey, live_state TALK SHORTCUT HOTKEY) that does exactly
+# what the Talk button does. Saved as text ("alt+m", or "off") in the
+# user_profile row TALK_SHORTCUT_KEY. Pure: parsing, labels and validation.
+
+TALK_SHORTCUT_KEY = "talk_shortcut"
+TALK_SHORTCUT_DEFAULT = "alt+m"
+TALK_SHORTCUT_OFF = "off"
+TALK_SHORTCUT_HINT = "A global shortcut takes that key combination from other apps that use it."
+MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
+_SHORTCUT_MODS = {"ctrl": MOD_CONTROL, "control": MOD_CONTROL, "alt": MOD_ALT,
+                  "shift": MOD_SHIFT, "win": MOD_WIN, "windows": MOD_WIN, "meta": MOD_WIN,
+                  "super": MOD_WIN, "cmd": MOD_WIN}
+_MOD_ORDER = (("ctrl", MOD_CONTROL), ("alt", MOD_ALT), ("shift", MOD_SHIFT), ("win", MOD_WIN))
+# Combinations Windows or nearly every app depends on (canonical form).
+_RESERVED_SHORTCUTS = {
+    "ctrl+alt+delete": "Ctrl+Alt+Del belongs to Windows.",
+    "ctrl+shift+escape": "Ctrl+Shift+Esc opens Task Manager.",
+    "alt+f4": "Alt+F4 closes windows.",
+    "alt+tab": "Alt+Tab switches windows.",
+    "alt+escape": "Alt+Esc switches windows.",
+    "ctrl+escape": "Ctrl+Esc opens Start.",
+    "alt+space": "Alt+Space opens the window menu.",
+    "ctrl+alt+tab": "Ctrl+Alt+Tab switches windows.",
 }
-
-_WAKE_CANDIDATES = None
-
-
-# ============================================================
-# WAKE WORD CANDIDATES
-# ============================================================
-
-def _wake_candidates():
-    """(phrase, canonical, is_alternative, regex), longest phrase first."""
-    global _WAKE_CANDIDATES
-    if _WAKE_CANDIDATES is None:
-        pairs = [(w, w, False) for w in WAKE_WORDS]
-        for canon, alts in WAKE_WORD_ALTERNATIVES.items():
-            pairs += [(a, canon, True) for a in alts]
-        pairs.sort(key=lambda p: len(p[0]), reverse=True)
-        _WAKE_CANDIDATES = [
-            (
-                p,
-                c,
-                alternative,
-                re.compile(r"(?<![a-z0-9])" + re.escape(p) + r"(?![a-z0-9])"),
-            )
-            for p, c, alternative in pairs
-        ]
-    return _WAKE_CANDIDATES
+_RESERVED_CTRL_LETTERS = "acvxzyspfnowtr"     # copy, paste, undo, save, find, new, close...
 
 
-# ============================================================
-# FUZZY WAKE MATCH
-# ============================================================
+def parse_shortcut(text):
+    """(modifier flags, key name) for "alt+m" / "Ctrl + Shift + F5", else
+    None. Keys: a-z, 0-9, f1-f24, and the named keys of _SHORTCUT_VK."""
+    parts = [p.strip().lower() for p in str(text or "").replace(" ", "").split("+")]
+    if not parts or not all(parts):
+        return None
+    mods, key = 0, None
+    for part in parts:
+        if part in _SHORTCUT_MODS:
+            mods |= _SHORTCUT_MODS[part]
+        elif key is None:
+            key = {"esc": "escape", "del": "delete", "return": "enter"}.get(part, part)
+        else:
+            return None                      # two non-modifier keys
+    if key is None or shortcut_vk(key) is None:
+        return None
+    return mods, key
 
-def fuzzy_wake(text, anchored=False):
-    """Return (canonical_wake_word, command_after_it) or (None, None).
 
-    anchored=False -- wake detection: the phrase must lead the utterance.
-                      This favors an intentional invocation ("Mist, ...")
-                      over ordinary speech about weather or a missed bus.
-    anchored=True  -- prefix stripping for a command that was heard AFTER a
-                      wake: only a leading wake phrase is removed, so a
-                      command that merely mentions the word isn't mangled.
-    """
-    t = " ".join((text or "").lower().split())
-    if not t:
-        return None, None
-    for phrase, canon, alternative, rx in _wake_candidates():
-        m = rx.search(t)
-        if not m:
-            continue
-        # A wake word is an invocation prefix. Requiring it at the start also
-        # prevents normal phrases such as "I walked through the mist today"
-        # from launching a desktop task in the background.
-        if m.start() != 0:
-            continue
-        return canon, t[m.end() :].lstrip(" ,.!?").strip()
-    # Last-resort tier: the FIRST word only (a wake word is said first), and
-    # it has to be a near-miss of 'mist'. Do not accept a longer word merely
-    # because it starts with "mist" -- that made "misty morning" wake Mist.
-    first = t.split(" ", 1)
-    if (
-        3 <= len(first[0]) <= 6
-        and not (first[0].startswith("mist") and len(first[0]) > 4)
-        and difflib.SequenceMatcher(None, first[0], "mist").ratio() >= 0.85
-    ):
-        return "mist", first[1] if len(first) > 1 else ""
-    return None, None
+_SHORTCUT_VK = {"space": 0x20, "enter": 0x0D, "tab": 0x09, "escape": 0x1B, "delete": 0x2E,
+                "insert": 0x2D, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22}
+
+
+def shortcut_vk(key):
+    """The Windows virtual-key code for a key name, else None."""
+    key = str(key or "").lower()
+    if len(key) == 1 and ("a" <= key <= "z" or "0" <= key <= "9"):
+        return ord(key.upper())
+    if key.startswith("f") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
+        return 0x70 + int(key[1:]) - 1
+    return _SHORTCUT_VK.get(key)
+
+
+def shortcut_text(mods, key):
+    """The canonical saved form: "ctrl+alt+m"."""
+    return "+".join([name for name, flag in _MOD_ORDER if mods & flag] + [str(key).lower()])
+
+
+def shortcut_label(text):
+    """"Alt+M" for display; "Off" for off; "" for anything unparsable."""
+    if str(text or "").strip().lower() == TALK_SHORTCUT_OFF:
+        return "Off"
+    parsed = parse_shortcut(text)
+    if not parsed:
+        return ""
+    names = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "win": "Win",
+             "escape": "Esc", "delete": "Del", "pageup": "PgUp", "pagedown": "PgDn"}
+    return "+".join(names.get(p, p.upper() if len(p) <= 3 else p.capitalize())
+                    for p in shortcut_text(*parsed).split("+"))
+
+
+def validate_shortcut(text):
+    """(canonical text, None) when ``text`` may be the Talk shortcut, else
+    (None, a one-line reason). Needs a modifier plus one key; refuses the
+    Windows key, combinations Windows or common apps depend on, and Shift
+    alone with a letter or digit (that is typing)."""
+    parsed = parse_shortcut(text)
+    if not parsed:
+        return None, "Press a modifier (Ctrl, Alt or Shift) plus one letter, digit or F-key."
+    mods, key = parsed
+    if mods & MOD_WIN:
+        return None, "Windows-key shortcuts belong to Windows."
+    if not mods:
+        return None, "Add Ctrl, Alt or Shift: a single key would stop working everywhere else."
+    canon = shortcut_text(mods, key)
+    if canon in _RESERVED_SHORTCUTS:
+        return None, _RESERVED_SHORTCUTS[canon]
+    if mods == MOD_SHIFT and (len(key) == 1 or key in ("space", "enter", "tab")):
+        return None, "Shift alone with that key is typing; add Ctrl or Alt."
+    if mods == MOD_CONTROL and len(key) == 1 and key in _RESERVED_CTRL_LETTERS:
+        return None, f"Ctrl+{key.upper()} is used by almost every app."
+    if mods == MOD_CONTROL and key in ("enter", "tab", "space", "escape", "delete"):
+        return None, f"Ctrl+{shortcut_label(canon).split('+')[-1]} is used by many apps."
+    return canon, None
+
+
+def saved_shortcut(raw):
+    """The saved row as a usable value: a valid combination, "off", or the
+    default for anything missing or no longer valid."""
+    value = str(raw or "").strip().lower()
+    if value == TALK_SHORTCUT_OFF:
+        return TALK_SHORTCUT_OFF
+    canon, _why = validate_shortcut(value) if value else (None, None)
+    return canon or TALK_SHORTCUT_DEFAULT
 
 
 # ============================================================
@@ -414,18 +446,6 @@ def normalize_window_title(text):
     'Page title — Mozilla Firefox'."""
     t = " ".join(str(text or "").translate(_TITLE_DASHES).split())
     return t.rstrip(" -|:·•").strip()
-
-
-# ============================================================
-# WAKE PREFIX STRIPPING
-# ============================================================
-
-def strip_wake_prefix(command):
-    """A user who repeats 'hey mist ...' because the assistant was slow ends
-    up with the wake phrase inside the COMMAND. Strip it (leading only) so
-    the planner never sees 'hey Miss text rock your fm'."""
-    ww, rest = fuzzy_wake(command, anchored=True)
-    return rest if ww else (command or "").strip()
 
 
 # ============================================================

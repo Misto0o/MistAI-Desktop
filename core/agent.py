@@ -1570,6 +1570,25 @@ class AgentLoop:
         except Exception:
             return False
 
+    def _launch_title_check(self, action, param, res):
+        """A launch verified like _verified_launch except that the app is not
+        in front: Api.launch_window_check raises it once (switch_to_app) and
+        checks its window by process + title. (label, title): "raised" /
+        "behind" = the title check stands in for the read; "no window" or ""
+        (not such a launch, or no checker) = the screen is read as before."""
+        if action not in ("open_app", "switch_app") or not getattr(res, "success", False):
+            return "", ""
+        if getattr(res, "verified", None) is not True or getattr(res, "confidence", 0) < 0.93:
+            return "", ""
+        check = getattr(self.api, "launch_window_check", None)
+        if not callable(check):
+            return "", ""
+        try:
+            label, title = check(param)
+        except Exception:
+            return "", ""
+        return str(label or ""), str(title or "")
+
     def _launch_skip_reason(self, param, res):
         """Fixed label for why _verified_launch did not hold."""
         if not getattr(res, "success", False):
@@ -2152,6 +2171,42 @@ class AgentLoop:
         except Exception:
             pass
 
+    # ------------------------------------------------------------
+    # SPOKEN DONE LINE
+    # ------------------------------------------------------------
+
+    def _speak_done(self, speech, said_by_model, param):
+        """Say the done answer at the speech level (Api.speak_answer): the
+        model's short line (done's parameter) when it gave one; when a done
+        check added a caveat ("could not confirm ..."), that caveat is what is
+        said instead, so a short line never drops it. Stand-ins whose class
+        has no speak_answer (mocks) keep the old whole-speech call."""
+        speak_answer = (getattr(self.api, "speak_answer", None)
+                        if callable(getattr(type(self.api), "speak_answer", None)) else None)
+        if speak_answer is None:
+            self.api.speak(speech)
+            return
+        short = str(param or "").strip()
+        if speech != said_by_model:
+            short = (speech[len(said_by_model):].strip()
+                     if said_by_model and speech.startswith(said_by_model) else speech)
+        try:
+            speak_answer(speech, short=short or None)
+        except Exception as e:
+            print(f"[Speech] answer budget failed ({type(e).__name__}); said in full")
+            self.api.speak(speech)
+
+    def _task_with_speech_note(self, task):
+        """The task's first message plus the speech level's one-line note
+        (Brief/Normal), never the system prompt."""
+        note_fn = (getattr(self.api, "speech_budget_note", None)
+                   if callable(getattr(type(self.api), "speech_budget_note", None)) else None)
+        try:
+            note = note_fn() if callable(note_fn) else ""
+        except Exception:
+            note = ""
+        return f"{task}\n{note}" if isinstance(note, str) and note else task
+
     @staticmethod
     def _print_step_times(step, step_times):
         parts = " ".join(
@@ -2223,6 +2278,7 @@ class AgentLoop:
         # Gated mode: after a verified open_app/switch_app the next read is
         # title + Open apps instead of vision, once per phase.
         verified_read_skip = verified_skip_used = False
+        launch_note = ""        # the launch check's line for the next title read
         screen_cache_key = None  # gated mode: foreground (hwnd, title) at last read
         screen_cache_time = 0.0
         print(
@@ -2385,11 +2441,14 @@ class AgentLoop:
                     elif skip_now:
                         print("  [Screen] after a verified launch: title + Open apps, no vision")
                         screen_context = self._get_screen_context(lazy=2)
+                        if launch_note:
+                            screen_context = f"{screen_context or ''}\n{launch_note}".strip()
                         context_src = "title+apps"
                     else:
                         with signal_scope(self.api, "reading"):   # vision or UIA
                             screen_context = self._get_screen_context()
                         context_src = "screen read"
+                    launch_note = ""
                     if INCOMPLETE_MARK in str(screen_context or ""):
                         incomplete_page = True
                     page_unread = self._page_unread_after(page_unread, str(screen_context or ""),
@@ -2419,7 +2478,7 @@ class AgentLoop:
                 )
 
                 messages = (
-                    [{"role": "user", "content": task}]
+                    [{"role": "user", "content": self._task_with_speech_note(task)}]
                     + [self._scrubbed_message(m, scrub_cache) for m in history]
                     + [
                         {
@@ -3137,6 +3196,7 @@ class AgentLoop:
                 continue
 
             if action == "done":
+                said_by_model = str(speech or "").strip()
                 if empty_answer:
                     # Its one reminder is used (or there is no room for it) and
                     # there is still no answer: say so, never finish silently.
@@ -3181,7 +3241,7 @@ class AgentLoop:
                               f"{OWNERSHIP_SOURCE_SPEECH[label]}").strip()
                 if speech:
                     self._publish_step("done", speech)
-                    self.api.speak(speech)
+                    self._speak_done(speech, said_by_model, param)
                     if self.api.caption_window and self.api.captions_enabled:
                         self.api.caption_window.show_speech(speech, 6)
                 self._print_step_times(steps_taken, step_times)
@@ -3289,16 +3349,33 @@ class AgentLoop:
                 "system",
                 "file",
             }
+            launch_check = ""
             if gating:
                 refresh_screen_next_step = self._changes_ui(executed_action, categories)
-                if (not verified_skip_used and skip_verified_read_enabled()
-                        and self._verified_launch(executed_action, executed_param, res)):
-                    verified_read_skip = verified_skip_used = True
+                if not verified_skip_used and skip_verified_read_enabled():
+                    if self._verified_launch(executed_action, executed_param, res):
+                        verified_read_skip = verified_skip_used = True
+                    else:
+                        # Verified but kept behind (Windows' foreground lock):
+                        # one raise, then the window's title instead of vision.
+                        launch_check, launch_title = self._launch_title_check(
+                            executed_action, executed_param, res)
+                        if launch_check in ("raised", "behind"):
+                            verified_read_skip = verified_skip_used = True
+                            launch_note = ("" if launch_check == "raised" else
+                                           f"LAUNCH CHECK: {executed_param}'s window "
+                                           f"\"{launch_title[:80]}\" is open (found by its "
+                                           "process) but is not the window in front.")
+                        if launch_check:
+                            print(f"  [Screen] launch check: {launch_check} -> "
+                                  + ("title check, no vision" if verified_read_skip
+                                     else "vision read"))
             if executed_action in ("open_app", "switch_app") and not verified_read_skip:
                 # Fixed label: which skip condition did not hold.
                 why = ("gating off" if not gating
                        else "setting off" if not skip_verified_read_enabled()
                        else "already used" if verified_skip_used
+                       else "not in front, no window" if launch_check == "no window"
                        else self._launch_skip_reason(executed_param, res))
                 print(f"  [Screen] verified-read skip not taken ({why})")
             if not gating:

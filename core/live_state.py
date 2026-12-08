@@ -43,6 +43,7 @@
 #   34. FILE EVENT HANDLER
 #   35. FILE WATCHER
 #   36. WINDOW IN FRONT FOR READING
+#   37. TALK SHORTCUT HOTKEY
 # ============================================================
 
 """
@@ -1681,3 +1682,168 @@ def foreground_for_reading(own_pid=None):
     except Exception:
         pass
     return 0, "", True
+
+
+# ============================================================
+# TALK SHORTCUT HOTKEY
+# ============================================================
+# The Talk shortcut (Settings > Voice & Listening, config TALK SHORTCUT):
+# Windows RegisterHotKey on this class's own thread, which owns the hotkey
+# and runs a message loop for WM_HOTKEY. No keyboard hook: Windows tells this
+# thread only about that one combination, nothing else that is typed, and it
+# never touches the foreground window or focus. MOD_NOREPEAT drops held-key
+# auto-repeat; PRESS_GAP_S drops anything that still arrives too close.
+# Changes are posted to the thread (RegisterHotKey must run there) and
+# answered through an Event. user32/kernel32 are injectable for tests; the
+# Win32 work itself is in _apply / _dispatch, callable without a thread.
+
+WM_HOTKEY = 0x0312
+WM_TALK_SET = 0x8001            # WM_APP + 1: apply self._request on the thread
+TALK_HOTKEY_ID = 0x4D49         # "MI"
+ERROR_HOTKEY_ALREADY_REGISTERED = 1409
+
+
+class TalkHotkey:
+    PRESS_GAP_S = 0.35
+    START_WAIT_S = 2.0
+
+    def __init__(self, on_press, user32=None, kernel32=None, clock=time.monotonic):
+        self._on_press = on_press
+        self._u = user32
+        self._k = kernel32
+        self._clock = clock
+        self._thread = None
+        self._tid = 0
+        self._ready = threading.Event()
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._request = None            # (mods, vk) or None = unregister
+        self._result = (False, 0)
+        self.current = None             # (mods, vk) registered now, else None
+        self._last_press = None
+
+    def _win32(self):
+        if self._u is None:
+            from ctypes import wintypes
+
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            u.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+            u.RegisterHotKey.restype = wintypes.BOOL
+            u.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+            u.UnregisterHotKey.restype = wintypes.BOOL
+            u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                      wintypes.UINT, wintypes.UINT]
+            u.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                       wintypes.UINT, wintypes.UINT, wintypes.UINT]
+            u.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM,
+                                             wintypes.LPARAM]
+            self._u = u
+        if self._k is None:
+            self._k = ctypes.WinDLL("kernel32")
+        return self._u
+
+    def _last_error(self):
+        getter = getattr(self._u, "last_error", None)    # test stand-ins report here
+        return getter() if callable(getter) else ctypes.get_last_error()
+
+    def _apply(self, request):
+        """On the hotkey thread: register ``request`` (mods, vk) in place of
+        the current one, or unregister (None). A failed registration puts the
+        previous one back. Returns (ok, Win32 error code)."""
+        from .config import MOD_NOREPEAT
+
+        u = self._u
+        old = self.current
+        if old is not None:
+            u.UnregisterHotKey(None, TALK_HOTKEY_ID)
+            self.current = None
+        if request is None:
+            return True, 0
+        mods, vk = request
+        if u.RegisterHotKey(None, TALK_HOTKEY_ID, mods | MOD_NOREPEAT, vk):
+            self.current = request
+            return True, 0
+        code = self._last_error()
+        if old is not None and u.RegisterHotKey(None, TALK_HOTKEY_ID, old[0] | MOD_NOREPEAT, old[1]):
+            self.current = old
+        return False, code
+
+    def _dispatch(self, message, wparam):
+        """One message on the hotkey thread. True when it was ours."""
+        if message == WM_HOTKEY and wparam == TALK_HOTKEY_ID:
+            now = self._clock()
+            if self._last_press is not None and now - self._last_press < self.PRESS_GAP_S:
+                return True                             # auto-repeat / bounce: ignored
+            self._last_press = now
+            try:
+                self._on_press()
+            except Exception as e:
+                print(f"[TalkShortcut] press failed ({type(e).__name__})")
+            return True
+        if message == WM_TALK_SET:
+            self._result = self._apply(self._request)
+            self._done.set()
+            return True
+        return False
+
+    def _run(self):
+        from ctypes import wintypes
+
+        try:
+            u = self._win32()
+            msg = wintypes.MSG()
+            u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)   # creates this thread's queue
+            self._tid = self._k.GetCurrentThreadId()
+        except Exception as e:
+            print(f"[TalkShortcut] unavailable ({type(e).__name__})")
+            self._ready.set()
+            return
+        self._ready.set()
+        try:
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                self._dispatch(msg.message, msg.wParam)
+        except Exception as e:
+            print(f"[TalkShortcut] message loop ended ({type(e).__name__})")
+        finally:
+            try:
+                if self.current is not None:
+                    u.UnregisterHotKey(None, TALK_HOTKEY_ID)
+            except Exception:
+                pass
+            self.current = None
+            self._tid = 0
+
+    def _ensure_thread(self):
+        if self._thread is not None and self._thread.is_alive() and self._tid:
+            return True
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="TalkShortcut")
+        self._thread.start()
+        self._ready.wait(self.START_WAIT_S)
+        return bool(self._tid)
+
+    def set(self, request):
+        """Register (mods, vk), or None to unregister, on the hotkey thread.
+        (ok, Win32 error code); (False, -1) when the thread could not start
+        or did not answer."""
+        with self._lock:
+            if request is None and (self._thread is None or not self._tid):
+                self.current = None
+                return True, 0
+            if not self._ensure_thread():
+                return False, -1
+            self._request = request
+            self._done.clear()
+            if not self._u.PostThreadMessageW(self._tid, WM_TALK_SET, 0, 0):
+                return False, -1
+            if not self._done.wait(self.START_WAIT_S):
+                return False, -1
+            return self._result
+
+    def stop(self):
+        """Unregister and end the thread (exit)."""
+        try:
+            if self._tid and self._u is not None:
+                self._u.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+        except Exception:
+            pass

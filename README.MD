@@ -51,8 +51,10 @@ Read [Limits](#limits) before trusting it with anything important.
 - **Sites that detect automation** (Google, YouTube) may reject its browser
   session; logging in once by hand in MistAI's browser window usually
   persists.
-- Push-to-talk and the wake word ("Mist", "Hey Mist") depend on microphone
-  quality and Google STT; the wake word is marked beta.
+- Push-to-talk (the Talk button, the orb or Alt+M) and "Listen for Welcome
+  home" depend on microphone quality and Google STT. There is no general wake
+  word: listening is opt-in, waits only for the Welcome home phrase and
+  double claps, and turns itself off after the greeting.
 
 ## Safety model
 
@@ -89,11 +91,14 @@ Create a `.env` file next to `assistant.py` with `MISTAI_API_KEY=...` and
 python assistant.py
 ```
 
-Settings (the gear) holds the API key, "Add facts about me", "Ask me before
-sending a message for you" (on by default) and browser sign-ins (Mist's own
+Settings (the gear) is one window with six categories (General, Voice &
+Listening, Welcome Home, Browser, Privacy & Data, About & Advanced) and a
+search box. It holds every setting: captions, the floating orb and task
+panels, "Ask before sending" (on by default), facts about you, listening,
+claps, how much Mist speaks (Quiet / Brief / Normal / Full; full answers
+always appear on screen), the Talk shortcut, browser sign-ins (Mist's own
 browser; sign-ins can be copied from Firefox, or made once inside Mist's
-browser). The sidebar holds the wake word, captions, the floating orb, task
-panels and how Mist addresses you. The model is
+browser), run logs and the API key. The model is
 always Nova, with Flux as the automatic fallback.
 
 Release build (CI does this on a `v*` tag; output `dist/MistAI.exe`):

@@ -15,20 +15,21 @@
 #   6. BROWSER TASK GOALS
 #   7. QUESTION GOALS
 #   8. TRIVIALLY SIMPLE GOALS
-#   9. MAKING A PLAN
-#   10. MICRO-STEP PATTERNS
-#   11. MICRO-STEP PLAN DETECTION
-#   12. DEPENDENCY CYCLE CHECK
-#   13. PLAN RUNNER
-#   14. CONVERSATION ROUTER
-#   15. ROUTER PROMPT
-#   16. BUILDING THE ROUTER PROMPT
-#   17. SINGLE-DELIVERABLE ANSWER
-#   18. ROUTE REASON LABELS
-#   19. PARSING THE ROUTE
-#   20. ROUTER MODEL CHOICE
-#   21. CHAT OR TASK DECISION
-#   22. TASK END MESSAGE
+#   9. EXPECTED LONG TASKS
+#   10. MAKING A PLAN
+#   11. MICRO-STEP PATTERNS
+#   12. MICRO-STEP PLAN DETECTION
+#   13. DEPENDENCY CYCLE CHECK
+#   14. PLAN RUNNER
+#   15. CONVERSATION ROUTER
+#   16. ROUTER PROMPT
+#   17. BUILDING THE ROUTER PROMPT
+#   18. SINGLE-DELIVERABLE ANSWER
+#   19. ROUTE REASON LABELS
+#   20. PARSING THE ROUTE
+#   21. ROUTER MODEL CHOICE
+#   22. CHAT OR TASK DECISION
+#   23. TASK END MESSAGE
 # ============================================================
 
 """
@@ -434,6 +435,53 @@ def _is_trivially_simple(goal):
 
 
 # ============================================================
+# EXPECTED LONG TASKS
+# ============================================================
+
+def _say_status(api, text):
+    """A status line (narration channel, speech level applies); a stand-in
+    Api without speak_narration says it as before."""
+    say = (getattr(api, "speak_narration", None)
+           if callable(getattr(type(api), "speak_narration", None)) else None)
+    if say is not None:
+        say(text, major=True)
+    else:
+        api.speak(text)
+
+
+def _say_answer(api, text):
+    """An answer line cut to the speech level (Api.speak_answer)."""
+    say = (getattr(api, "speak_answer", None)
+           if callable(getattr(type(api), "speak_answer", None)) else None)
+    if say is not None:
+        say(text)
+    else:
+        api.speak(text)
+
+
+# A goal that usually takes more than ~10 s: web work, or more than one
+# deliverable. Decides only whether the Brief speech level says "On it."
+_LONG_CUES = re.compile(
+    r"\b(search|google|youtube|look up|browse|website|web ?page|online|play|download|"
+    r"email|e-mail|message|send|install|organi[sz]e|find|compare|summari[sz]e|write|"
+    r"create|build|fill)\b", re.I)
+
+
+def expects_long_task(goal):
+    """True when ``goal`` is likely to run past ~10 s (several model steps):
+    a browser task, a web/message/file-work cue, or more than one step.
+    A question or a trivially simple instruction ("open notepad") is short."""
+    g = str(goal or "").strip()
+    if not g:
+        return False
+    if _is_browser_task_goal(g) or _LONG_CUES.search(g):
+        return True
+    if _is_question_goal(g) or _is_trivially_simple(g):
+        return False
+    return len(g.split()) > 3
+
+
+# ============================================================
 # MAKING A PLAN
 # ============================================================
 
@@ -709,9 +757,8 @@ class PlanRunner:
         record.status = "running"
         self.api.task_store.save(record)
         remaining = plan.count(PENDING)
-        self.api.speak(
-            f"Resuming {record.name}. " f"{remaining} of {len(plan.nodes)} phases left."
-        )
+        _say_status(self.api, f"Resuming {record.name}. "
+                              f"{remaining} of {len(plan.nodes)} phases left.")
         return self._drive(record, plan, model, gender, input_mode, on_step)
 
     # -- Core drive loop -----------------------------------------------------
@@ -957,8 +1004,10 @@ class PlanRunner:
         )
         if success and last_speech.strip():
             speech = last_speech
+        elif success:
+            _say_answer(self.api, speech)          # the generic answer: speech level applies
         else:
-            self.api.speak(speech)
+            self.api.speak(speech)                 # a failure: always said
         error = ""
         if not success:
             error = f"{failed} phase(s) failed, {blocked} blocked, {done} completed"
@@ -1341,7 +1390,13 @@ def _with_summary(api, result, input_mode):
         if getattr(api, "caption_window", None) and getattr(api, "captions_enabled", False):
             api.caption_window.show_error(result["speech"], 8)
         if input_mode == "voice":
-            api.speak(summary if said else result["speech"])
+            text = summary if said else result["speech"]
+            speak_answer = (getattr(api, "speak_answer", None)
+                            if callable(getattr(type(api), "speak_answer", None)) else None)
+            if speak_answer is not None:
+                speak_answer(text, kind="error")        # an unfinished task: said even when quiet
+            else:
+                api.speak(text)
         remember = getattr(api, "_remember_unfinished", None)
         if callable(remember):
             remember(summary)

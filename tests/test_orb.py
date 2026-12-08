@@ -737,7 +737,9 @@ class TestFloatingOrbWindow:
             inspect.getsource(Api.__init__)
 
     def test_the_settings_switch_starts_off_and_its_loader_is_guarded(self):
-        assert '<span>Floating orb</span><div class="sw" id="sw-orb"' in HTML
+        row = HTML.split('data-label="Floating orb"', 1)[1].split('id="sw-orb"', 1)[0]
+        assert '<span class="set-name">Floating orb</span>' in row
+        assert '<div class="sw" id="sw-orb"></div>' in HTML
         assert 'id="sw-orb" class' not in HTML and "sw on\" id=\"sw-orb\"" not in HTML
         js = _script()
         assert "if(typeof pywebview.api.get_floating_orb!=='function')return;" in js
@@ -941,7 +943,9 @@ globalThis.pywebview = {api: {orb_state: () => Promise.resolve({state: states.sh
 
     def test_the_option_switches_start_off(self):
         for name, label in (("orb_panels", "Task panels"),):
-            assert f'<span>{label}</span><div class="sw" id="sw-{name}"' in HTML
+            row = HTML.split(f'data-label="{label}"', 1)[1].split(f'id="sw-{name}"', 1)[0]
+            assert f'<span class="set-name">{label}</span>' in row
+            assert f'<div class="sw" id="sw-{name}"></div>' in HTML
         assert "if(typeof pywebview.api.get_orb_options!=='function')return;" in _script()
 
     @pytest.mark.parametrize("kind, listening, pressed", [
@@ -2744,11 +2748,14 @@ def test_steps_are_capped_and_a_bad_event_is_ignored():
     m.on_event(object())                              # never raises
 
 
-def test_the_bridge_exposes_only_its_own_state_and_close():
+def test_the_bridge_exposes_only_its_own_state_close_and_stop_talking():
     panels = SimpleNamespace(model=op.PanelModel(_OrbPanelsClock()), side="left")
     bridge = op.PanelBridge(panels, "answer")
-    assert [n for n in dir(bridge) if not n.startswith("_")] == ["dismiss", "panel_state"]
-    assert bridge.panel_state() == {"kind": "answer", "text": "", "side": "left"}
+    assert [n for n in dir(bridge) if not n.startswith("_")] == ["dismiss", "panel_state",
+                                                                  "stop_talking"]
+    assert bridge.panel_state() == {"kind": "answer", "text": "", "side": "left",
+                                    "speaking": False}
+    assert bridge.stop_talking() == {"ok": False}                 # no voice to stop
     panels.model.answer = "hi"
     bridge.dismiss()
     assert panels.model.closed == {"answer"}
@@ -2982,7 +2989,8 @@ def test_the_agent_publishes_steps_and_the_final_speech():
 
 def test_the_panel_page_is_local_calls_only_its_bridge_and_never_injects_html():
     assert not re.search(r"https?:|@import|url\(|<link|src=", PANEL_HTML)
-    assert set(re.findall(r"pywebview\.api\.(\w+)", PANEL_HTML)) == {"panel_state", "dismiss"}
+    assert set(re.findall(r"pywebview\.api\.(\w+)", PANEL_HTML)) == {"panel_state", "dismiss",
+                                                                     "stop_talking"}
     assert "innerHTML" not in PANEL_HTML and "textContent" in PANEL_HTML
     assert "prefers-reduced-motion" in PANEL_HTML and "<title></title>" in PANEL_HTML
 
@@ -4811,10 +4819,12 @@ def test_there_are_no_panel_position_settings_any_more():
     assert tuple(config.PANEL_ANCHORS) == ob.PANEL_PRESETS
 
 
-def test_the_sidebar_keeps_only_the_four_system_switches():
-    system = HTML.split('<div class="card-title">System</div>', 1)[1].split("</div>\n\n", 1)[0]
-    labels = re.findall(r"<span>([^<]+)</span><div class=\"sw\"", system)
-    assert labels == ["Wake word (beta)", "Captions", "Floating orb", "Task panels"]
+def test_the_sidebar_has_no_switches_and_general_holds_the_on_screen_ones():
+    side = HTML.split('<div class="sidebar">', 1)[1].split('<div class="center">', 1)[0]
+    assert 'class="sw"' not in side and '<div class="card-title">System</div>' not in HTML
+    general = HTML.split('id="pane-general"', 1)[1].split('id="pane-voice"', 1)[0]
+    labels = re.findall('<span class="set-name">([^<]+)</span>', general)
+    assert labels[:3] == ["Captions", "Floating orb", "Task panels"]
     for gone in ("Orb follows the task", "Orb points before clicking", "Idle drift",
                  "Reset panel positions", "Panels: top right", 'id="sel-panel_anchor"',
                  'id="btn-panel_reset"', "sw-orb_flight", "sw-orb_pointer", "sw-orb_idle_drift"):
@@ -4823,7 +4833,8 @@ def test_the_sidebar_keeps_only_the_four_system_switches():
     for fn in ("get_orb_options", "set_orb_option", "get_floating_orb", "set_floating_orb"):
         assert callable(getattr(Api, fn))
     assert "pywebview-drag-region" in PANEL_HTML                 # panels drag by their top strip
-    assert set(re.findall(r"pywebview\.api\.(\w+)", PANEL_HTML)) == {"panel_state", "dismiss"}
+    assert set(re.findall(r"pywebview\.api\.(\w+)", PANEL_HTML)) == {"panel_state", "dismiss",
+                                                                     "stop_talking"}
 
 
 _SIDEBAR = r"""

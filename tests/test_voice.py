@@ -5,92 +5,90 @@
 # Wake word, push-to-talk, voice turns, voice timing and diagnostics.
 #
 # SECTION INDEX
-#   1. WAKE WORD
-#   2. WAKE WORD HELPERS
-#   3. WAKE WORD TESTS
-#   4. WAKE WORD HELPERS (2)
-#   5. WAKE WORD TESTS (2)
-#   6. WAKE WORD HELPERS (3)
-#   7. WAKE WORD TESTS (3)
-#   8. WAKE WORD MIC
-#   9. WAKE WORD MAKE API
-#   10. WAKE WORD TESTS (4)
-#   11. WAKE WORD HELPERS (4)
-#   12. WAKE WORD TESTS (5)
-#   13. VOICE TIMING
-#   14. VOICE TIMING HELPERS
-#   15. VOICE TIMING TESTS
-#   16. VOICE TIMING MIC
-#   17. VOICE TIMING LISTEN API
-#   18. VOICE TIMING TESTS (2)
-#   19. VOICE TIMING WAKE API
-#   20. VOICE TIMING TESTS (3)
-#   21. VOICE TIMING LOOP MARKS
-#   22. VOICE TIMING HELPERS (2)
-#   23. VOICE TIMING TESTS (4)
-#   24. PUSH TO TALK
-#   25. PUSH TO TALK INLINE THREAD
-#   26. PUSH TO TALK PTT API
-#   27. PUSH TO TALK HELPERS
-#   28. PUSH TO TALK TESTS
-#   29. PUSH TO TALK HELPERS (2)
-#   30. PUSH TO TALK TESTS (2)
-#   31. PUSH TO TALK RECORDING LOCK
-#   32. PUSH TO TALK TESTS (3)
-#   33. SECOND PRESS
-#   34. SECOND PRESS HELPERS
-#   35. SECOND PRESS STREAM
-#   36. SECOND PRESS MIC
-#   37. SECOND PRESS REC
-#   38. SECOND PRESS API
-#   39. SECOND PRESS HELPERS (2)
-#   40. SECOND PRESS TESTS
-#   41. LISTEN SETTINGS
-#   42. LISTEN SETTINGS HELPERS
-#   43. LISTEN SETTINGS CLOCK
-#   44. LISTEN SETTINGS MIC
-#   45. LISTEN SETTINGS REC
-#   46. LISTEN SETTINGS HELPERS (2)
-#   47. LISTEN SETTINGS TESTS
-#   48. VOICE DIAGNOSTICS
-#   49. VOICE DIAGNOSTICS HELPERS
-#   50. VOICE DIAGNOSTICS MIC
-#   51. VOICE DIAGNOSTICS HELPERS (2)
-#   52. VOICE DIAGNOSTICS API
-#   53. VOICE DIAGNOSTICS HELPERS (3)
-#   54. VOICE DIAGNOSTICS TESTS
-#   55. VOICE TURNS
-#   56. VOICE TURNS HELPERS
-#   57. VOICE TURNS VOICE API
-#   58. VOICE TURNS HELPERS (2)
-#   59. VOICE TURNS TESTS
-#   60. VOICE TURNS CONVERSATION API
-#   61. VOICE TURNS TESTS (2)
-#   62. VOICE TURNS HELPERS (3)
-#   63. VOICE TURNS TESTS (3)
-#   64. VOICE FALLBACK
-#   64. VOICE TURNS HELPERS (4)
-#   65. API ERROR RESULT
-#   66. VOICE TURNS TESTS (4)
-#   67. VOICE TURNS HELPERS (5)
-#   68. VOICE TURNS TESTS (5)
-#   69. VOICE TURNS HELPERS (6)
-#   70. VOICE TURNS FAKE TIMER
-#   71. VOICE TURNS HELPERS (7)
-#   72. VOICE TURNS TESTS (6)
-#   73. AUDIO LEVELS
-#   74. AUDIO LEVELS HELPERS
-#   75. AUDIO LEVELS TESTS
-#   76. WELCOME HOME PHRASES
-#   77. WELCOME HOME PHRASE TESTS
-#   78. WELCOME HOME SPOKEN TRIGGER
-#   79. WELCOME HOME SPOKEN TRIGGER HELPERS
-#   80. WELCOME HOME SPOKEN TRIGGER TESTS
-#   81. CLAP DETECTOR
-#   82. CLAP DETECTOR SYNTHETIC AUDIO
-#   83. CLAP DETECTOR TESTS
-#   84. CLAP WAKE LOOP HELPERS
-#   85. CLAP WAKE LOOP TESTS
+#   1. LISTENING LOOP
+#   2. WAKE WORD HELPERS (3)
+#   3. WAKE WORD TESTS (3)
+#   4. WAKE WORD MIC
+#   5. WAKE WORD MAKE API
+#   6. WAKE WORD TESTS (4)
+#   7. WAKE WORD HELPERS (4)
+#   8. WAKE WORD TESTS (5)
+#   9. VOICE TIMING
+#   10. VOICE TIMING HELPERS
+#   11. VOICE TIMING TESTS
+#   12. VOICE TIMING MIC
+#   13. VOICE TIMING LISTEN API
+#   14. VOICE TIMING TESTS (2)
+#   15. VOICE TIMING WAKE API
+#   16. VOICE TIMING TESTS (3)
+#   17. VOICE TIMING LOOP MARKS
+#   18. VOICE TIMING HELPERS (2)
+#   19. VOICE TIMING TESTS (4)
+#   20. PUSH TO TALK
+#   21. PUSH TO TALK INLINE THREAD
+#   22. PUSH TO TALK PTT API
+#   23. PUSH TO TALK HELPERS
+#   24. PUSH TO TALK TESTS
+#   25. PUSH TO TALK HELPERS (2)
+#   26. PUSH TO TALK TESTS (2)
+#   27. PUSH TO TALK RECORDING LOCK
+#   28. PUSH TO TALK TESTS (3)
+#   29. SECOND PRESS
+#   30. SECOND PRESS HELPERS
+#   31. SECOND PRESS STREAM
+#   32. SECOND PRESS MIC
+#   33. SECOND PRESS REC
+#   34. SECOND PRESS API
+#   35. SECOND PRESS HELPERS (2)
+#   36. SECOND PRESS TESTS
+#   37. LISTEN SETTINGS
+#   38. LISTEN SETTINGS HELPERS
+#   39. LISTEN SETTINGS CLOCK
+#   40. LISTEN SETTINGS MIC
+#   41. LISTEN SETTINGS REC
+#   42. LISTEN SETTINGS HELPERS (2)
+#   43. LISTEN SETTINGS TESTS
+#   44. VOICE DIAGNOSTICS
+#   45. VOICE DIAGNOSTICS HELPERS
+#   46. VOICE DIAGNOSTICS MIC
+#   47. VOICE DIAGNOSTICS HELPERS (2)
+#   48. VOICE DIAGNOSTICS API
+#   49. VOICE DIAGNOSTICS HELPERS (3)
+#   50. VOICE DIAGNOSTICS TESTS
+#   51. VOICE TURNS
+#   52. VOICE TURNS HELPERS
+#   53. VOICE TURNS VOICE API
+#   54. VOICE TURNS HELPERS (2)
+#   55. VOICE TURNS TESTS
+#   56. VOICE TURNS HELPERS (3)
+#   57. VOICE TURNS TESTS (3)
+#   58. VOICE TURNS HELPERS (4)
+#   59. API ERROR RESULT
+#   60. VOICE TURNS TESTS (4)
+#   61. VOICE TURNS HELPERS (5)
+#   62. VOICE TURNS TESTS (5)
+#   63. VOICE TURNS HELPERS (6)
+#   64. VOICE TURNS FAKE TIMER
+#   65. VOICE TURNS HELPERS (7)
+#   66. VOICE TURNS TESTS (6)
+#   67. AUDIO LEVELS
+#   68. AUDIO LEVELS HELPERS
+#   69. AUDIO LEVELS TESTS
+#   70. VOICE FALLBACK
+#   71. WELCOME HOME PHRASES
+#   72. WELCOME HOME PHRASE TESTS
+#   73. WELCOME HOME SPOKEN TRIGGER
+#   74. WELCOME HOME SPOKEN TRIGGER HELPERS
+#   75. WELCOME HOME SPOKEN TRIGGER TESTS
+#   76. CLAP DETECTOR
+#   77. CLAP DETECTOR SYNTHETIC AUDIO
+#   78. CLAP DETECTOR TESTS
+#   79. CLAP WAKE LOOP HELPERS
+#   80. CLAP WAKE LOOP TESTS
+#   81. SPOKEN ANSWER BUDGET TESTS
+#   82. SPEECH NARRATION TESTS
+#   83. PAGE UPDATES AND PUSH-TO-TALK HANDOFF MARKS
+#   84. INPUT CLIPPING
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -108,8 +106,6 @@ import pytest
 import speech_recognition as sr
 
 from core.config import (
-    fuzzy_wake,
-    strip_wake_prefix,
     WAKE_ENERGY_MAX,
     WAKE_ENERGY_MIN,
     wake_clips_enabled,
@@ -125,151 +121,21 @@ from test_planner import CHAT, _finish, _routing_api
 
 
 # ============================================================
-# WAKE WORD
+# LISTENING LOOP
 # ============================================================
 
-# Text-layer wake-word harness: transcript -> wake / soft / none.
-#
-# CURRENT pins what fuzzy_wake does today, including the command it hands on.
-# DESIRED lists real-log gaps (the wake loop heard "hey miss" when the user said
-# "hey mist") as strict xfails. When matching changes, they XPASS, which fails
-# the run, so whoever flips them has to move them into CURRENT on purpose.
-#
-# "soft" (planned): the wake is accepted, but any inline command is dropped and
-# the user is asked "Yes?" first. fuzzy_wake has no soft tier yet, so
-# classify() returns only "wake" or "none" for now.
-#
-# Merged by area (pure moves, no test changed) from: test_wake_matching.py, test_wake_word_safety.py, test_wake_calibration.py, test_wake_clips.py.
+# The always-on loop listens only for the Welcome home phrase and double
+# claps; there is no general wake word (voice commands go through Talk).
+# Its shared internals stay pinned below: calibration, clip counting and
+# saving, the mic lock, push-to-talk yielding.
 
 
-# ============================================================
-# WAKE WORD HELPERS
-# ============================================================
-
-def classify(text):
-    ww, _ = fuzzy_wake(text)
-    return "wake" if ww else "none"
-
-
-# (transcript, expected canonical wake word or None, expected command)
-CURRENT = [
-    # Exact wake phrases (tier 1).
-    ("mist", "mist", ""),
-    ("Mist, open calculator", "mist", "open calculator"),
-    ("hey mist", "hey mist", ""),
-    ("Hey Mist, open the calculator", "hey mist", "open the calculator"),
-    ("mistai", "mistai", ""),
-    ("mist ai open notepad", "mist ai", "open notepad"),
-    ("hey mist stop", "hey mist", "stop"),
-    # Listed STT alternatives (tier 1).
-    ("myst open calculator", "mist", "open calculator"),
-    ("mest", "mist", ""),
-    ("hey myst", "hey mist", ""),
-    ("hey mest", "hey mist", ""),
-    ("misty ai what time is it", "mistai", "what time is it"),
-    ("miss eye", "mistai", ""),
-    # First-word near-miss of "mist" (tier 2, ratio >= 0.85).
-    ("mst", "mist", ""),
-    # Rejected today.
-    ("mists", None, None),           # "mist" + letters is never tier 2
-    ("miss", None, None),
-    ("missed", None, None),
-    ("miss open calculator", None, None),
-    ("a mist", None, None),
-    ("hello", None, None),
-    ("stop", None, None),
-    ("", None, None),
-    ("hey must be nice", None, None),
-    ("hey missed you", None, None),
-    ("hey listen", None, None),
-    ("hey mister", None, None),
-    ("they missed it", None, None),
-    # Real-log transcripts the matcher is not meant to rescue. A lone "hey"
-    # is a segmentation problem (the quiet "mist" was trimmed from the clip),
-    # and so is "amidst" (ratio 0.80 vs "mist", not hey-led).
-    ("hey", None, None),
-    ("amidst", None, None),
-]
-
-
-# ============================================================
-# WAKE WORD TESTS
-# ============================================================
-
-@pytest.mark.parametrize("text,wake,command", CURRENT)
-def test_current_wake_matching(text, wake, command):
-    assert fuzzy_wake(text) == (wake, command)
-
-
-# ============================================================
-# WAKE WORD HELPERS (2)
-# ============================================================
-
-# Real-log gaps: a near-miss of "mist" right after "hey". Each should become a
-# soft wake. "hey missed" / "hey must" are left out on purpose because they
-# collide with the negatives "hey missed you" / "hey must be nice".
-DESIRED_SOFT = [
-    "hey miss",                    # real log
-    "hey miss open calculator",    # soft: the inline command must be dropped
-    "hey midst",
-    "hey mists",
-]
-
-
-# ============================================================
-# WAKE WORD TESTS (2)
-# ============================================================
-
-@pytest.mark.parametrize("text", DESIRED_SOFT)
-@pytest.mark.xfail(strict=True, reason="documented gap: no soft wake after 'hey' yet")
-def test_desired_soft_wake_after_hey(text):
-    assert classify(text) == "soft"
-
-
-# ==========================================================================
-# moved from tests/test_wake_word_safety.py
-# Regression coverage for wake-word recognition and task cleanup.
-# ==========================================================================
-
-@pytest.mark.parametrize(
-    "utterance",
-    [
-        "list",
-        "must",
-        "most",
-        "mint",
-        "mistake",
-        "dismiss",
-        "optimistic",
-    ],
-)
-def test_wake_detection_does_not_match_inside_or_near_other_words(utterance):
-    assert fuzzy_wake(utterance) == (None, None)
-
-
-@pytest.mark.parametrize(
-    "utterance",
-    [
-        "I miss you",
-        "missed the bus",
-        "the midst of nowhere",
-        "I walked through the mist today",
-        "misty morning",
-    ],
-)
-def test_wake_alternatives_do_not_turn_ordinary_speech_into_commands(utterance):
-    assert fuzzy_wake(utterance) == (None, None)
-
-
-def test_wake_is_detected_and_prefix_is_removed_before_planning():
-    assert fuzzy_wake("Mist, open calculator") == ("mist", "open calculator")
-    assert strip_wake_prefix("Hey Mist, open calculator") == "open calculator"
-
-
-def test_prefix_stripping_only_removes_an_actual_leading_wake_phrase():
-    command = "Please tell Mist hello when you see her"
-
-    assert strip_wake_prefix(command) == command
+def test_the_general_wake_word_is_gone():
+    for name in ("WAKE_WORDS", "WAKE_WORD_ALTERNATIVES", "fuzzy_wake", "strip_wake_prefix"):
+        assert not hasattr(config, name), name
+    for name in ("_on_wake", "_conversation_loop", "_is_end_of_conversation"):
+        assert not hasattr(Api, name), name
+    assert "handleWakeWordDetected" not in HTML
 
 
 # ==========================================================================
@@ -742,8 +608,6 @@ def _wake_api(monkeypatch, transcripts, during_recognize=None):
     api.microphone = _VoiceTimingMic()
     api.tts = SimpleNamespace(speaking=False, wait_until_done=lambda timeout=None: None)
     api._wait_for_tts = lambda timeout=None: True
-    api.woken = []
-    api._on_wake = lambda command=None: api.woken.append(command)
     queue = list(transcripts)
 
     class FakeRec:
@@ -781,11 +645,10 @@ def test_clip_transcribed_while_a_listen_waits_is_logged_without_content(monkeyp
     compete = [l for l in capsys.readouterr().out.splitlines() if "[MicCompete]" in l]
     assert compete[0] == (
         "[MicCompete] Wake loop handled a clip (4 words) while a _listen_once "
-        "was waiting for the mic; outcome: dropped (no wake word)"
+        "was waiting for the mic; outcome: dropped (not the phrase)"
     )
     assert "outcome: untranscribed" in compete[1]
     assert not any(w in l for l in compete for w in VOICE_TIMING_SECRET_WORDS)
-    assert api.woken == []          # behavior unchanged: still dropped
 
 
 def test_no_compete_log_when_nothing_is_listening(monkeypatch, capsys):
@@ -794,16 +657,15 @@ def test_no_compete_log_when_nothing_is_listening(monkeypatch, capsys):
     assert "[MicCompete]" not in capsys.readouterr().out
 
 
-def test_wake_match_starts_a_voice_turn(monkeypatch):
-    api = _wake_api(monkeypatch, ["hey mist open calculator"])
-    lines = []
+def test_a_spoken_mist_command_starts_nothing(monkeypatch):
+    """"Mist, open Notepad" heard by the listening loop: no voice turn, no
+    conversation, nothing reaches ask_mistai (voice commands go through Talk)."""
+    api = _wake_api(monkeypatch, ["hey mist open notepad", "mist open calculator"])
+    lines, asked = [], []
     api.voice_timer = VoiceTimer(log=lines.append)
-    started = threading.Event()
-    api._on_wake = lambda command=None: (api.woken.append(command), started.set())
+    api.ask_mistai = lambda *a, **k: asked.append(a)
     api._google_wake_loop()
-    assert started.wait(2)
-    assert api.woken == ["open calculator"]
-    assert len(lines) == 1 and lines[0].startswith("[VoiceTiming] wake: wake_heard +")
+    assert lines == [] and asked == [] and not api._conversation_lock.locked()
 
 
 # -- ask_mistai ---------------------------------------------------------------
@@ -823,7 +685,7 @@ def test_router_and_first_step_are_marked_in_voice_mode_only(monkeypatch, mode):
     api.agent.callbacks["on_done"]({"success": True, "steps": 2})
 
     names = [l.split(": ", 1)[1].split(" +")[0] for l in lines]
-    assert names == (["router_done", "first_step"] if mode == "voice" else [])
+    assert names == (["router_start", "router_done", "first_step"] if mode == "voice" else [])
     assert not any(w in l for l in lines for w in VOICE_TIMING_SECRET_WORDS)
 
 
@@ -1034,7 +896,7 @@ def _states(api):
 # ============================================================
 
 def test_a_press_listens_once_and_runs_the_normal_voice_turn(monkeypatch, capsys):
-    api = _ptt_api(monkeypatch, heard="Hey Mist open my banking password")
+    api = _ptt_api(monkeypatch, heard="open my banking password")
     assert api.push_to_talk() == {"success": True}
     assert api.events == [
         "tts.interrupt",                                  # Mist stops talking first
@@ -1047,15 +909,14 @@ def test_a_press_listens_once_and_runs_the_normal_voice_turn(monkeypatch, capsys
         "ask_mistai",
         'handleVoiceReply(true,"",0,"")',
     ]
-    # Wake prefix stripped, saved gender, voice mode; the mic flag is already
-    # clear (the wake loop can hear "stop" mid-task) but the turn still owns
-    # the conversation lock while the task runs.
+    # The words as heard, saved gender, voice mode; the mic flag is already
+    # clear but the turn still owns the conversation lock while the task runs.
     assert api.asked == [("open my banking password", "female", "voice", False, True)]
     assert not api._ptt_waiting.is_set() and not api._conversation_lock.locked()
     assert not any(w in capsys.readouterr().out for w in VOICE_TIMING_SECRET_WORDS)
 
 
-def test_sir_or_maam_in_the_command_sets_the_gender_as_in_on_wake(monkeypatch):
+def test_sir_or_maam_in_the_command_sets_the_gender(monkeypatch):
     api = _ptt_api(monkeypatch, heard="open notepad sir")
     api.push_to_talk()
     assert api.asked[0][:3] == ("open notepad sir", "male", "voice")
@@ -1078,8 +939,7 @@ def _listens(api):
 # ============================================================
 
 @pytest.mark.parametrize("heard, listens", [
-    (None, 1), (sr.UnknownValueError(), 1), ("", 1),
-    ("hey mist", 2),            # wake phrase only: one follow-up, then give up
+    (None, 1), (sr.UnknownValueError(), 1), ("", 1), ("   ", 1),
 ])
 def test_no_words_shows_a_status_line_and_runs_nothing(monkeypatch, heard, listens):
     api = _ptt_api(monkeypatch, heard=heard)
@@ -1091,48 +951,23 @@ def test_no_words_shows_a_status_line_and_runs_nothing(monkeypatch, heard, liste
     assert not api._ptt_waiting.is_set() and not api._conversation_lock.locked()
 
 
-# -- only the wake phrase heard: one silent follow-up listen ---------------------------
-
-def test_wake_phrase_then_a_command_runs_the_command(monkeypatch, capsys):
-    api = _ptt_api(monkeypatch, heard=["hey mist", "open my banking password"])
+def test_a_spoken_mist_prefix_is_not_special_any_more(monkeypatch):
+    """No wake-word handling in Talk: the words go on as heard, one listen."""
+    api = _ptt_api(monkeypatch, heard=["hey mist", "open notepad"])
     api.push_to_talk()
-    assert _listens(api) == ["listen timeout=6", "listen timeout=5"]   # 5s to start
-    assert api.asked == [("open my banking password", "female", "voice", False, True)]
-    assert "tts.say" not in api.events                   # silent: no "Yes?"
-    assert _states(api) == [
-        'handleListenState("waiting","")',
-        'handleListenState("listening","")',
-        'handleListenState("listening","")',             # the follow-up's mic is open
-        'handleListenState("idle","")',
-    ]
-    assert not any(w in capsys.readouterr().out for w in VOICE_TIMING_SECRET_WORDS)
-
-
-def test_the_follow_up_strips_the_wake_phrase_too(monkeypatch):
-    api = _ptt_api(monkeypatch, heard=["mist", "hey mist open notepad"])
-    api.push_to_talk()
-    assert [a[0] for a in api.asked] == ["open notepad"]
-
-
-@pytest.mark.parametrize("follow_up", ["hey mist", None, sr.UnknownValueError()],
-                         ids=["wake phrase twice", "then silence", "then unclear"])
-def test_one_follow_up_only_then_didnt_catch_that(monkeypatch, follow_up):
-    api = _ptt_api(monkeypatch, heard=["hey mist", follow_up, "open notepad"])
-    api.push_to_talk()
-    assert len(_listens(api)) == 2                        # never a third listen
-    assert _states(api)[-1] == NOTHING and api.asked == []
-    assert "tts.say" not in api.events
+    assert _listens(api) == ["listen timeout=6"]
+    assert [a[0] for a in api.asked] == ["hey mist"]
 
 
 @pytest.mark.parametrize("heard", [None, "open notepad"], ids=["silence", "a command"])
-def test_no_follow_up_unless_only_the_wake_phrase_was_heard(monkeypatch, heard):
+def test_a_press_never_listens_twice(monkeypatch, heard):
     api = _ptt_api(monkeypatch, heard=[heard, "should never be heard"])
     api.push_to_talk()
     assert _listens(api) == ["listen timeout=6"]
 
 
-def test_the_wake_loop_stays_off_the_mic_through_the_follow_up(monkeypatch):
-    api = _ptt_api(monkeypatch, heard=["hey mist", "open notepad"])
+def test_the_listening_loop_stays_off_the_mic_through_the_listen(monkeypatch):
+    api = _ptt_api(monkeypatch, heard=["open notepad"])
     flags = []
     real = api._listen_once
 
@@ -1144,8 +979,8 @@ def test_the_wake_loop_stays_off_the_mic_through_the_follow_up(monkeypatch):
 
     api._listen_once = listen
     api.push_to_talk()
-    assert flags == [True, True, True, True]
-    assert api.asked[0][3] is False                       # cleared after the LAST listen
+    assert flags == [True, True]
+    assert api.asked[0][3] is False                       # cleared after the listen
 
 
 def test_refused_while_a_task_runs_without_touching_the_mic(monkeypatch):
@@ -1153,7 +988,8 @@ def test_refused_while_a_task_runs_without_touching_the_mic(monkeypatch):
     api._agent_lock.acquire()
     assert api.push_to_talk() == {"success": False, "error": "busy",
                                   "message": "Mist is working. Press Stop or say stop."}
-    assert api.events == [] and not api._conversation_lock.locked()
+    # The press still cuts Mist's speech off; the mic is never touched.
+    assert api.events == ["tts.interrupt"] and not api._conversation_lock.locked()
 
 
 def test_refused_while_a_conversation_is_active(monkeypatch):
@@ -1161,20 +997,18 @@ def test_refused_while_a_conversation_is_active(monkeypatch):
     api._conversation_lock.acquire()          # e.g. a wake conversation
     assert api.push_to_talk() == {"success": False, "error": "listening",
                                   "message": "Already listening."}
-    assert api.events == []
+    assert api.events == ["tts.interrupt"]
     assert api._conversation_lock.locked()    # still the wake conversation's
 
 
-@pytest.mark.parametrize("where", ["interrupt", "listen", "ask"])
+@pytest.mark.parametrize("where", ["listen", "ask"])
 def test_the_lock_and_flag_are_released_on_every_exception(monkeypatch, capsys, where):
     api = _ptt_api(monkeypatch)
 
     def boom(*_a, **_k):
         raise RuntimeError("open my banking password")
 
-    if where == "interrupt":
-        api.tts.interrupt = boom
-    elif where == "listen":
+    if where == "listen":
         api._listen_once = boom
     else:
         api.ask_mistai = boom
@@ -1290,12 +1124,9 @@ def test_wake_loop_does_not_take_the_mic_while_a_press_waits(monkeypatch):
             api._ptt_waiting.clear()
 
     monkeypatch.setattr(api_mod.time, "sleep", sleep)
-    started = threading.Event()
-    api._on_wake = lambda command=None: (api.woken.append(command), started.set())
     api._google_wake_loop()
     assert len(spins) >= 5                      # it waited while the press was on
-    assert lock.takes and not any(lock.takes)   # never tried the mic meanwhile
-    assert started.wait(2) and api.woken == ["open calculator"]   # then resumed
+    assert lock.takes and not any(lock.takes)   # never tried the mic meanwhile, then resumed
 
 
 def test_wake_calibration_also_waits_for_a_press(monkeypatch):
@@ -1319,16 +1150,26 @@ def test_wake_calibration_also_waits_for_a_press(monkeypatch):
     assert len(spins) == 5 and lock.takes == []    # never touched the mic
 
 
-def test_voice_stop_during_a_task_is_unchanged(monkeypatch):
-    """The stop-word path never looks at the press flag once it is clear."""
+def test_during_a_task_the_loop_leaves_the_mic_alone_and_sends_nothing(monkeypatch, capsys):
+    """Welcome home never runs during a task, so the loop neither opens the
+    mic nor sends a clip then (there is no spoken "stop" any more: Stop, a
+    Talk press or the orb cut a task's speech)."""
     api = _wake_api(monkeypatch, ["stop"])
     api._ptt_waiting = threading.Event()
+    api._mic_lock = lock = _RecordingLock(api)
     api._agent_lock.acquire()
-    stopped, spoken = [], []
+    stopped, spins = [], []
     api.stop_current_task = lambda: stopped.append(1)
-    api.speak = lambda text, interrupt=False: spoken.append(text)
+
+    def sleep(_s):
+        spins.append(1)
+        if len(spins) == 5:
+            api._wake_shutdown.set()
+
+    monkeypatch.setattr(api_mod.time, "sleep", sleep)
     api._google_wake_loop()
-    assert stopped == [1] and spoken == ["Stopping."]
+    assert lock.takes == [] and stopped == []
+    assert "[Wake] Heard" not in capsys.readouterr().out
 
 
 # ============================================================
@@ -1511,26 +1352,6 @@ def test_without_a_press_the_listen_ends_by_the_pause(monkeypatch):
     pause_chunks = int(2.0 / (1024 / 16000))          # PTT_PAUSE_THRESHOLD of silence
     assert stream.reads > 10 + pause_chunks
     assert [a[0] for a in api.asked] == ["open notepad"]
-
-
-def test_a_stop_after_only_the_wake_phrase_skips_the_follow_up(monkeypatch):
-    api = _second_press_api(monkeypatch, [], heard=["hey mist"])
-    stream = _Stream("LLLLL", press_at=4, press=_second_press_press(api))
-    api.microphone.streams = [stream, _Stream("LLLLLLLL")]   # a follow-up would open this
-    api.push_to_talk()
-    assert len(api.microphone.opened) == 1 and api.ptt_recognizer.recognized == 1
-    assert _states(api)[-1] == NOTHING and api.asked == []
-
-
-def test_a_stop_before_speech_in_the_follow_up_cancels(monkeypatch):
-    api = _second_press_api(monkeypatch, [], heard=["hey mist"])
-    first = _Stream("LLLLLLLL")                       # "hey mist", ended by the pause
-    follow = _Stream("qqqq", press_at=3, press=_second_press_press(api))
-    api.microphone.streams = [first, follow]
-    api.push_to_talk()
-    assert len(api.microphone.opened) == 2 and follow.reads == 3
-    assert api.ptt_recognizer.recognized == 1         # only the first listen
-    assert api.asked == [] and NOTHING not in _states(api)
 
 
 # -- the stop never leaks -------------------------------------------------------------------
@@ -1808,8 +1629,8 @@ def test_the_shared_listen_keeps_its_defaults(setup):
 
 
 def test_only_push_to_talk_passes_ptt():
-    """The wake conversation, voice ask_user and confirmations call
-    _listen_once without ptt; only the two push-to-talk listens pass it."""
+    """Voice ask_user and confirmations call _listen_once without ptt; only
+    push-to-talk's one listen passes it."""
     found = []
     for rel in ("core/api.py", "core/agent.py", "core/planner.py"):
         with open(os.path.join(REPO, rel), encoding="utf-8") as f:
@@ -1817,10 +1638,10 @@ def test_only_push_to_talk_passes_ptt():
                 if re.search(r"\b(?:self|api)\._listen_once\(", line):
                     found.append((rel, "ptt=True" in line))
     ptt = [rel for rel, on in found if on]
-    assert ptt == ["core/api.py", "core/api.py"]
-    # The other callers, all default: the wake conversation (3), voice ask_user,
-    # and Api.ask_confirmation (the agent's and the planner's confirmations).
-    assert len(found) - len(ptt) >= 5
+    assert ptt == ["core/api.py"]
+    # The other callers, all default: voice ask_user and Api.ask_confirmation
+    # (the agent's and the planner's confirmations).
+    assert len(found) - len(ptt) >= 2
 
 
 # ============================================================
@@ -2150,53 +1971,6 @@ def test_push_to_talk_shows_the_turn(monkeypatch, capsys):
     assert not any(w in out for w in VOICE_TURNS_SECRET_WORDS)       # ...but never its words
 
 
-# ============================================================
-# VOICE TURNS CONVERSATION API
-# ============================================================
-
-def _conversation_api(monkeypatch, heard_after):
-    api = _voice_api()
-    api.voice_timer = VoiceTimer()
-    api.spoken = []
-    api.speak = lambda text, interrupt=False: api.spoken.append(text)
-    api._wait_for_tts = lambda timeout=None: True
-    api.memory = SimpleNamespace(set_profile=lambda *a: None)
-    api.tts = SimpleNamespace(set_gender=lambda g: None)
-    queue = list(heard_after)
-    api._listen_once = lambda timeout=6, on_listening=None: queue.pop(0) if queue else None
-    return api
-
-
-# ============================================================
-# VOICE TURNS TESTS (2)
-# ============================================================
-
-def test_the_wake_conversation_shows_each_turn(monkeypatch, capsys):
-    api = _conversation_api(monkeypatch, ["hey mist " + HEARD.replace("open", "close")])
-    api._conversation_loop(HEARD, "none")
-    second = HEARD.replace("open", "close")
-    assert [e for e in api.events if isinstance(e, str)] == [
-        _turn(HEARD), _reply(True, REPLY, 2, ""), _turn(second), _reply(True, REPLY, 2, ""),
-    ]
-    assert [e[1] for e in api.events if isinstance(e, tuple)] == [HEARD, second]
-    assert not any(w in capsys.readouterr().out for w in VOICE_TURNS_SECRET_WORDS)
-
-
-def test_filler_in_the_wake_conversation_stays_unshown(monkeypatch):
-    api = _conversation_api(monkeypatch, [])
-    api._conversation_loop("thanks", "none")
-    assert api.spoken == ["You're welcome."]
-    assert api.events == []                       # no ask_mistai, nothing in the chat
-
-
-def test_the_wake_conversation_still_ends_on_a_busy_reply(monkeypatch):
-    api = _conversation_api(monkeypatch, ["should not be heard"])
-    busy = {"success": False, "command": {"speech": "busy"}, "steps": 0, "error": "busy"}
-    api.ask_mistai = lambda *a, **k: busy
-    api._conversation_loop(HEARD, "none")
-    assert api.events == [_turn(HEARD), _reply(False, "busy", 0, "busy")]
-
-
 # -- the page -----------------------------------------------------------------------
 
 def test_page_handlers_use_text_only_and_reset_the_step_card():
@@ -2424,8 +2198,11 @@ def clock(monkeypatch):
     return now
 
 
-def _voice_task(monkeypatch, message="open notepad", mode="voice", reply=TASK, **kw):
+def _voice_task(monkeypatch, message="open notepad", mode="voice", reply=TASK, level="full",
+                **kw):
+    # Full = the ack and heartbeat as they always were (speech level, tts NARRATION BUDGET).
     api = _routing_api(monkeypatch, reply, **kw)
+    api.speech_level = lambda: level
     result = Api.ask_mistai(api, message, input_mode=mode)
     return api, result
 
@@ -2468,6 +2245,7 @@ def test_narration_mode(monkeypatch, value, mode):
 
 def test_a_voice_task_hears_on_it_exactly_once_before_the_minimize(monkeypatch, clock):
     api = _routing_api(monkeypatch, TASK)
+    api.speech_level = lambda: "full"
     order = []
     api.speak = lambda text: order.append(("speak", text))     # no keyword arguments
     api.minimize_window = lambda: order.append(("minimize",))
@@ -2584,6 +2362,7 @@ def test_the_run_ending_cancels_the_heartbeat(monkeypatch, clock, end):
 
 def test_an_error_before_the_agent_thread_starts_cancels_it(monkeypatch, clock):
     api = _routing_api(monkeypatch, TASK)
+    api.speech_level = lambda: "full"
 
     def boom(*_a, **_k):
         raise RuntimeError("no agent")
@@ -2617,6 +2396,7 @@ def test_the_real_timer_thread_never_outlives_the_task(monkeypatch):
     monkeypatch.delenv("MISTAI_NARRATION", raising=False)
     monkeypatch.setattr(api_mod, "HEARTBEAT_SECONDS", 0.05)
     api = _routing_api(monkeypatch, TASK)
+    api.speech_level = lambda: "full"
     heard = threading.Event()
     spoken = []
     api.speak = lambda text: (spoken.append(text), text == "Still working." and heard.set())
@@ -3113,8 +2893,7 @@ def _wh(saved=None):
 
 @pytest.mark.parametrize("heard", [
     "I'm home", "i'm home", "I'M HOME!", "Im home", "im home.", "I am home",
-    "I’m home", "I`m home", "i´m home", "Mist, I'm home", "mist i'm home",
-    "Hey Mist, I'm home.", "  I'm   home  ", "...I'm home?!",
+    "I’m home", "I`m home", "i´m home", "  I'm   home  ", "...I'm home?!",
 ])
 def test_im_home_variants_match(heard):
     from core.greeting import phrase_matches
@@ -3123,7 +2902,7 @@ def test_im_home_variants_match(heard):
 
 
 @pytest.mark.parametrize("heard", [
-    "Daddy's home", "daddys home", "Daddy is home", "DADDY’S HOME", "Mist, daddy's home!",
+    "Daddy's home", "daddys home", "Daddy is home", "DADDY’S HOME", "Daddy's home!",
     "daddy s home",
 ])
 def test_daddys_home_variants_match_only_when_selected(heard):
@@ -3140,6 +2919,8 @@ def test_daddys_home_variants_match_only_when_selected(heard):
 @pytest.mark.parametrize("heard", [
     "", "home", "I'm", "I'm home sick, email my teacher", "when I'm home remind me",
     "I'm not home", "I'm home I'm home", "I'm homeless", "Mommy's home", "I'm going home",
+    # No wake-word lead-in any more: the whole utterance must be the phrase.
+    "Mist, I'm home", "mist i'm home", "Hey Mist, I'm home.",
 ])
 def test_non_matches(heard):
     from core.greeting import phrase_matches
@@ -3151,7 +2932,7 @@ def test_custom_phrase_replaces_the_preset_and_matches_its_variants():
     from core.greeting import phrase_matches
 
     s = _wh({"preset": "daddy", "custom_phrase": "Honey, I'm home"})
-    for heard in ("honey im home", "Honey I am home!", "Mist, honey, I'm home"):
+    for heard in ("honey im home", "Honey I am home!", "Honey, I'm home."):
         assert phrase_matches(s, heard) == "custom"
     assert phrase_matches(s, "Daddy's home") is None
     s = _wh({"custom_phrase": "Honey im home"})          # typed without the apostrophe
@@ -3171,17 +2952,16 @@ def test_phrase_tokens_expand_contractions_generally():
 
     assert phrase_tokens("Daddy's home") == ["daddy", "is", "home"]
     assert phrase_tokens("We're back, aren't we") == ["we", "are", "back", "are", "not", "we"]
-    assert phrase_tokens("Mist, I'm home") == ["i", "am", "home"]
-    assert phrase_tokens("Mist, I'm home", strip_wake=False) == ["mist", "i", "am", "home"]
+    assert phrase_tokens("Mist, I'm home") == ["mist", "i", "am", "home"]   # no lead-in strip
 
 
 # ============================================================
 # WELCOME HOME SPOKEN TRIGGER
 # ============================================================
 
-# Push-to-talk (through ask_mistai, before the router) and the wake loop (the
-# selected phrase works without "Mist"; with "Mist" it skips the "Yes?").
-# Feature off, or a bare Api without a database: the wake loop is unchanged.
+# Push-to-talk (through ask_mistai, before the router) and the listening loop
+# (the selected phrase, the whole utterance, is the only thing it acts on).
+# Feature off, or a bare Api without a database: nothing is triggered.
 
 
 # ============================================================
@@ -3189,15 +2969,15 @@ def test_phrase_tokens_expand_contractions_generally():
 # ============================================================
 
 def _wake_welcome_api(monkeypatch, transcripts, saved=None, with_memory=True):
-    """The real wake loop (_make_api) with a profile store; records welcome
-    triggers and wake conversations instead of running them."""
+    """The real listening loop (_make_api) with a profile store; records
+    welcome triggers instead of running them, and anything sent to ask_mistai."""
     api = _make_api(monkeypatch, transcripts, [300])
     rows = {} if saved is None else {"welcome_home": json.dumps(saved)}
     if with_memory:
         api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d))
-    api.triggered, api.woke = [], []
+    api.triggered, api.asked = [], []
     api._welcome_trigger = lambda source, kind="preset", heard_at=None:         api.triggered.append((source, kind))
-    api._on_wake = lambda cmd=None: api.woke.append(cmd)
+    api.ask_mistai = lambda *a, **k: api.asked.append(a)
     api._voice_start = lambda *a, **k: None
     api._voice_mark = lambda *a, **k: None
     monkeypatch.setattr(api_mod.threading, "Thread", _InlineThread)
@@ -3211,40 +2991,46 @@ def _wake_welcome_api(monkeypatch, transcripts, saved=None, with_memory=True):
 def test_wake_loop_hears_the_phrase_without_the_wake_word(monkeypatch):
     api = _wake_welcome_api(monkeypatch, ["i'm home"])
     api._google_wake_loop()
-    assert api.triggered == [("wake", "preset")] and api.woke == []
+    assert api.triggered == [("wake", "preset")] and api.asked == []
 
 
-def test_wake_loop_phrase_after_the_wake_word_skips_the_yes(monkeypatch):
+def test_wake_loop_phrase_after_mist_is_not_the_phrase(monkeypatch):
     api = _wake_welcome_api(monkeypatch, ["mist i'm home"])
     api._google_wake_loop()
-    assert api.triggered == [("wake", "preset")] and api.woke == []
+    assert api.triggered == [] and api.asked == []
 
 
-def test_wake_loop_other_commands_keep_the_current_behavior(monkeypatch):
+def test_wake_loop_other_speech_reaches_nothing(monkeypatch):
     api = _wake_welcome_api(monkeypatch, ["mist open notepad please", "daddy's home",
                                           "open notepad"])
     api._google_wake_loop()
-    assert api.triggered == []
-    assert api.woke == ["open notepad please"]          # only the wake word reaches _on_wake
+    assert api.triggered == [] and api.asked == []      # no wake word, no voice turn
 
 
 @pytest.mark.parametrize("saved,with_memory", [({"enabled": False}, True), (None, False)])
-def test_wake_loop_feature_off_drops_the_bare_phrase_as_before(monkeypatch, saved, with_memory):
+def test_wake_loop_feature_off_drops_the_phrase(monkeypatch, saved, with_memory):
     api = _wake_welcome_api(monkeypatch, ["i'm home", "mist i'm home"], saved=saved,
                             with_memory=with_memory)
     api._google_wake_loop()
-    assert api.triggered == []
-    assert api.woke == ["i'm home"]   # "mist i'm home": the normal wake, as before
+    assert api.triggered == [] and api.asked == []
 
 
 def test_wake_loop_phrase_is_ignored_while_a_task_runs(monkeypatch):
     api = _wake_welcome_api(monkeypatch, ["i'm home"])
+    spins = []
+
+    def sleep(_s):                       # the loop waits for the task; end it after a few
+        spins.append(1)
+        if len(spins) == 5:
+            api._wake_shutdown.set()
+
+    monkeypatch.setattr(api_mod.time, "sleep", sleep)
     api._agent_lock.acquire()
     try:
         api._google_wake_loop()
     finally:
         api._agent_lock.release()
-    assert api.triggered == [] and api.woke == []
+    assert api.triggered == [] and api.asked == [] and len(spins) == 5
 
 
 def test_welcome_trigger_runs_once_under_the_conversation_lock(monkeypatch):
@@ -3278,7 +3064,7 @@ def test_wake_loop_phrase_after_a_clap_run_joins_it_and_reaches_nothing(monkeypa
     api.run_welcome_home = lambda **kw: runs.append(kw)
     assert api._welcome_trigger("clap", "clap") is True and len(runs) == 1
     api._google_wake_loop()
-    assert len(runs) == 1 and api.woke == []
+    assert len(runs) == 1 and api.asked == []
     assert "[WelcomeHome] merged wake into the run already in progress" in capsys.readouterr().out
 
 
@@ -3570,7 +3356,6 @@ def _clap_loop_api(monkeypatch, sig, saved=None, transcripts=()):
         api._wake_shutdown.set()
 
     api._welcome_trigger = trigger
-    api._on_wake = lambda cmd=None: None
     api._ptt_waiting = threading.Event()
     rec_cls = api_mod.sr.Recognizer
 
@@ -3633,15 +3418,23 @@ def test_wake_loop_without_the_feature_never_wraps_the_stream(monkeypatch, saved
     assert all(isinstance(st, _ClapStream) for st in api.streams)
 
 
-def test_clap_while_a_task_runs_is_ignored(monkeypatch, capsys):
+def test_clap_while_a_task_runs_is_ignored(monkeypatch):
     api = _clap_loop_api(monkeypatch, _double(sec=4.0))
+    spins = []
+
+    def sleep(_s):                       # the loop waits for the task; end it after a few
+        spins.append(1)
+        if len(spins) == 5:
+            api._wake_shutdown.set()
+
+    monkeypatch.setattr(api_mod.time, "sleep", sleep)
     api._agent_lock.acquire()
     try:
         api._google_wake_loop()
     finally:
         api._agent_lock.release()
     assert api.triggered == []
-    assert "[Clap] ignored (task running)" in capsys.readouterr().out
+    assert api.streams == [] and api.sent == []          # the mic was never opened
 
 
 def test_clap_only_mode_never_calls_the_speech_service(monkeypatch):
@@ -3687,3 +3480,538 @@ def test_clap_detector_follows_the_sensitivity_setting():
     assert api._clap_detector(state, {"enabled": True, "clap_sensitivity": "low"}).sensitivity == "low"
     assert api._clap_detector(state, {"enabled": False}) is None
     assert api._clap_detector(state, None) is None
+
+
+# ============================================================
+# SPOKEN ANSWER BUDGET TESTS
+# ============================================================
+
+from core.tts import (POINTER_DETAILS, POINTER_LINKS, POINTER_LIST,  # noqa: E402
+                      spoken_answer)
+
+_LONG = ("The report has three parts and covers the whole year. "
+         "Sales rose in every quarter, mostly in the north. "
+         "Costs stayed flat, which kept the margin high. "
+         "The team expects the same next year.")
+_LINKS = ("Here are the pages I found.\n"
+          "1. Weather today - https://weather.example.com/today\n"
+          "2. Radar map - https://www.example.org/radar")
+_LIST = "You have three files:\n- notes.txt\n- plan.docx\n- budget.xlsx"
+
+
+def test_full_is_exactly_the_answer():
+    for text in ("Done.", _LONG, _LINKS, _LIST):
+        assert spoken_answer(text, "full") == text.strip()
+
+
+def test_quiet_says_nothing_except_errors():
+    for text in ("Done.", _LONG, _LINKS, _LIST):
+        assert spoken_answer(text, "quiet") == ""
+    err = spoken_answer(_LONG, "quiet", kind="error")
+    assert err and len(err.split()) <= 20
+
+
+def test_a_short_answer_is_said_whole_at_every_spoken_level():
+    for level in ("brief", "normal"):
+        assert spoken_answer("It is 72 degrees and sunny.", level) == "It is 72 degrees and sunny."
+
+
+def test_long_answers_keep_whole_sentences_within_the_budget():
+    brief = spoken_answer(_LONG, "brief")
+    normal = spoken_answer(_LONG, "normal")
+    assert brief == ("The report has three parts and covers the whole year. "
+                     "Sales rose in every quarter, mostly in the north.")      # 19 words
+    assert normal.startswith(brief) and len(normal.split()) <= 45
+    assert normal == _LONG                      # 32 words: all of it fits in Normal
+    for said in (brief, normal):
+        assert said.endswith(".") and _LONG.startswith(said.split(". ")[0])
+
+
+def test_a_first_sentence_over_the_budget_is_cut_at_a_clause():
+    text = ("The meeting moved to Thursday afternoon at three in the large room upstairs, "
+            "because the projector downstairs broke and nobody could fix it before Friday.")
+    said = spoken_answer(text, "brief")
+    assert said == ("The meeting moved to Thursday afternoon at three in the large room "
+                    "upstairs, because the projector downstairs broke.")      # cut before "and"
+    assert len(said.split()) <= 20
+
+
+def test_links_lists_and_paths_are_never_spoken():
+    said = spoken_answer(_LINKS, "brief")
+    assert said == "Here are the pages I found. " + POINTER_LINKS
+    assert "http" not in said and "example" not in said
+    listed = spoken_answer(_LIST, "normal")
+    assert listed == "You have three files. " + POINTER_LIST and "notes.txt" not in listed
+    path = spoken_answer(r"I saved it. The file is at C:\Users\me\Documents\plan.txt.", "brief")
+    assert path == "I saved it. " + POINTER_DETAILS and "Users" not in path
+    inline = spoken_answer("Open example.com/login to sign in.", "brief")
+    assert "example" not in inline and inline.endswith(POINTER_LINKS)
+
+
+def test_the_models_short_line_wins_and_the_pointer_still_comes_from_the_full_answer():
+    said = spoken_answer(_LINKS, "brief", short="I found two weather pages.")
+    assert said == "I found two weather pages. " + POINTER_LINKS
+    long_short = " ".join(["word"] * 40) + "."
+    assert len(spoken_answer("x", "brief", short=long_short).split()) <= 20
+
+
+def test_markup_is_dropped_before_speaking():
+    assert spoken_answer("**Done.** The `file` is saved.", "brief") == "Done. The file is saved."
+
+
+# ============================================================
+# SPEECH NARRATION TESTS
+# ============================================================
+# Narration and status lines go through the speech level (core/tts.py
+# NARRATION BUDGET, Api.speak_narration): Quiet none, Brief only a long task's
+# "On it.", Normal major lines rate-limited and never repeated, Full as before.
+# Questions, confirmations, errors and the greeting (Api.speak) always speak,
+# cut any narration first, and below Full carry no URL, path or identifier.
+
+from core import tts as tts_mod  # noqa: E402
+from core.planner import expects_long_task  # noqa: E402
+from core.tts import (NARRATION_GAP_S, POINTER_FILE, POINTER_ITEM,  # noqa: E402
+                      NarrationGate, speakable)
+
+_VIDEO_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+class _NarrTTS:
+    """Records the order of what reaches the engine: ("say", text),
+    ("narr", text) and ("cut",)."""
+
+    def __init__(self):
+        self.events = []
+
+    def say(self, text, interrupt=False):
+        if text:
+            self.events.append(("say", text))
+
+    def say_narration(self, text):
+        self.events.append(("narr", text))
+
+    def cut_narration(self):
+        self.events.append(("cut",))
+        return 1
+
+    def said(self, kind):
+        return [e[1] for e in self.events if e[0] == kind]
+
+
+def _narr_api(monkeypatch, level):
+    now = [100.0]
+    monkeypatch.setattr(api_mod.time, "monotonic", lambda: now[0])
+    api = Api.__new__(Api)
+    api.memory = SimpleNamespace(
+        get_profile=lambda key, default: level if key == "speech_level" else default)
+    api.captions_enabled, api.caption_window = False, None
+    api.tts = _NarrTTS()
+    return api, now
+
+
+def _multi_step_script(api, now):
+    """One voice task, as the handlers narrate it: the ack, a navigation, a
+    minor readout, a search, the same navigation again, a heartbeat, then a
+    question, an error and the final answer."""
+    api._reset_narration()
+    for at, text, kw in [
+        (0, api_mod.TASK_ACK_SPEECH, {"major": True, "start": True, "long_task": True}),
+        (1, f"Navigating to {_VIDEO_URL}", {"major": True}),
+        (2, "Clipboard: hello", {}),
+        (10, "Searching for lofi beats", {"major": True}),
+        (12, f"Navigating to {_VIDEO_URL}", {"major": True}),
+        (25, api_mod.HEARTBEAT_SPEECH, {"major": True, "key": "heartbeat 1"}),
+    ]:
+        now[0] = 100.0 + at
+        api.speak_narration(text, **kw)
+    now[0] = 130.0
+    api.speak("Which video should I play?")
+    api.speak("The network dropped while loading the page.")
+    api.speak_answer(f"Playing Lofi Girl. The link is {_VIDEO_URL}", short="Playing Lofi Girl.")
+
+
+@pytest.mark.parametrize("level, narration", [
+    ("quiet", []),
+    ("brief", ["On it."]),
+    ("normal", ["On it.", "Searching for lofi beats", "Still working."]),
+    ("full", ["On it.", f"Navigating to {_VIDEO_URL}", "Clipboard: hello",
+              "Searching for lofi beats", f"Navigating to {_VIDEO_URL}", "Still working."]),
+])
+def test_each_level_narrates_a_multi_step_task_by_its_rules(monkeypatch, level, narration):
+    api, now = _narr_api(monkeypatch, level)
+    _multi_step_script(api, now)
+    assert api.tts.said("narr") == narration
+    said = api.tts.said("say")
+    assert said[:2] == ["Which video should I play?",            # questions and errors:
+                        "The network dropped while loading the page."]   # every level
+    answer = said[2:]
+    if level == "quiet":
+        assert answer == []
+    elif level == "full":
+        assert answer == [f"Playing Lofi Girl. The link is {_VIDEO_URL}"]
+    else:
+        assert answer[0].startswith("Playing Lofi Girl.") and "http" not in answer[0]
+
+
+def test_brief_says_on_it_only_for_a_task_expected_to_be_long(monkeypatch):
+    api, _ = _narr_api(monkeypatch, "brief")
+    api._reset_narration()
+    assert api.speak_narration("On it.", major=True, start=True, long_task=False) == ""
+    assert api.speak_narration("On it.", major=True, start=True, long_task=True) == "On it."
+    assert api.speak_narration("On it.", major=True, start=True, long_task=True) == ""  # once
+    api._reset_narration()                                     # the next task
+    assert api.speak_narration("On it.", major=True, start=True, long_task=True) == "On it."
+
+
+@pytest.mark.parametrize("goal, long", [
+    ("open notepad", False),
+    ("what time is it", False),
+    ("is Edge open?", False),
+    ("search YouTube for lofi beats and play the first video", True),
+    ("go to wikipedia and tell me what Python is", True),
+    ("open notepad, write a shopping list and save it on the desktop", True),
+    ("", False),
+])
+def test_expects_long_task(goal, long):
+    assert expects_long_task(goal) is long
+
+
+def test_urls_paths_and_identifiers_become_names_or_pointers():
+    assert speakable("Navigating to https://en.wikipedia.org/wiki/Python") == \
+        "Navigating to Wikipedia"
+    assert speakable(f"Navigating to {_VIDEO_URL}") == "Navigating to Youtube"
+    assert speakable("Open example.co.uk now") == "Open Example now"
+    assert speakable(r"Saved to C:\Users\me\Documents\report.docx") == "Saved to report"
+    assert speakable(r'Saved as "C:\Users\Bob Smith\notes.txt".') == 'Saved as "notes".'
+    assert speakable(r"Saved to {desktop}\shot_20261207_101010.png") == f"Saved to {POINTER_FILE}"
+    assert speakable("Last commit 3f9a2b7c1d4e") == f"Last commit {POINTER_ITEM}"
+    for plain in ("Brightness set to 50%", "Version 3.13 and 1/2", "Reply to a@b.com"):
+        assert speakable(plain) == plain
+
+
+def test_below_full_no_spoken_line_carries_a_url_or_path(monkeypatch):
+    for level in ("quiet", "brief", "normal"):
+        api, _ = _narr_api(monkeypatch, level)
+        api.speak(r"I could not open C:\Users\me\Secret Plans\budget.xlsx.")
+        api.speak(f"Should I open {_VIDEO_URL}?")
+        for text in api.tts.said("say"):
+            assert "\\" not in text and "http" not in text and "Users" not in text
+    api, _ = _narr_api(monkeypatch, "normal")
+    api._reset_narration()
+    assert api.speak_narration(f"Navigating to {_VIDEO_URL}", major=True) == \
+        "Navigating to Youtube"
+    api, _ = _narr_api(monkeypatch, "full")                    # Full: word for word
+    api.speak(f"Should I open {_VIDEO_URL}?")
+    assert api.tts.said("say") == [f"Should I open {_VIDEO_URL}?"]
+
+
+def test_normal_rate_limits_narration_and_never_repeats_a_step():
+    gate = NarrationGate()
+    assert gate.decide("Opening Notepad", "normal", 0.0)[1] == "said"
+    assert gate.decide("Typing the list", "normal", 3.0) == ("", "rate")
+    assert gate.decide("Typing the list", "normal", NARRATION_GAP_S + 0.1)[1] == "said"
+    assert gate.decide("Opening Notepad", "normal", 60.0) == ("", "repeat")
+    assert gate.decide("Still working.", "normal", 80.0, key="heartbeat 1")[1] == "said"
+    assert gate.decide("Still working.", "normal", 100.0, key="heartbeat 2")[1] == "said"
+    assert gate.decide("Battery 80%", "normal", 200.0, major=False) == ("", "minor")
+    long_line = "Navigating to the page about " + " ".join(["word"] * 20)
+    assert len(gate.decide(long_line, "normal", 300.0)[0].split()) <= tts_mod.NARRATION_MAX_WORDS
+
+
+def test_quiet_and_brief_never_start_the_heartbeat(monkeypatch):
+    for level, expect in (("quiet", None), ("brief", None)):
+        api, _ = _narr_api(monkeypatch, level)
+        assert api._start_heartbeat(gen=1) is None
+
+
+def test_the_answer_and_a_question_cut_narration_first(monkeypatch):
+    api, _ = _narr_api(monkeypatch, "full")
+    api._reset_narration()
+    api.speak_narration("Navigating to the results page", major=True)
+    api.speak_answer("Done.")
+    api.speak("Which one?")
+    assert api.tts.events == [("narr", "Navigating to the results page"), ("cut",),
+                              ("say", "Done."), ("cut",), ("say", "Which one?")]
+
+
+def _bare_engine(monkeypatch):
+    from queue import Queue
+
+    t = tts_mod.NeuralTTS.__new__(tts_mod.NeuralTTS)
+    t._q, t._cv, t._outstanding, t.finished_at = Queue(), threading.Condition(), 0, None
+    t._generation, t._seq, t._narration_cut_seq, t._current_narration = 0, 0, 0, False
+    t._sounddevice_playing, t._engine, t._fallback_speaking = threading.Event(), None, False
+    stops = []
+    monkeypatch.setattr(tts_mod, "sd", SimpleNamespace(stop=lambda **_k: stops.append(1)))
+    return t, stops
+
+
+def test_cut_narration_drops_queued_narration_and_keeps_the_rest(monkeypatch):
+    t, stops = _bare_engine(monkeypatch)
+    t.say_narration("Navigating to the page")
+    t.say("Which one?")
+    t.say_narration("Still working.")
+    assert t._outstanding == 3
+    assert t.cut_narration() == 2
+    assert list(t._q.queue) == [(0, "Which one?")] and t._outstanding == 1
+    assert stops == []                                     # nothing was playing
+
+
+def test_cut_narration_stops_the_narration_now_playing_only(monkeypatch):
+    t, stops = _bare_engine(monkeypatch)
+    t.say("Earlier answer")
+    t._current_narration = True                            # narration is being spoken
+    t._sounddevice_playing.set()
+    assert t.cut_narration() == 1
+    assert t._generation == 1 and list(t._q.queue) == [(1, "Earlier answer")]  # re-stamped
+    assert stops == [1]
+
+
+def test_the_worker_skips_narration_cut_while_it_was_being_dequeued(monkeypatch):
+    t, _ = _bare_engine(monkeypatch)
+    spoken = []
+    t._speak_one = lambda gen, text: spoken.append(text)
+    t.say_narration("Navigating to the page")
+    t.say("The answer.")
+    with t._cv:
+        t._narration_cut_seq = t._seq      # cut after the worker took it off the queue
+    threading.Thread(target=t._worker, daemon=True).start()
+    t._q.join()
+    assert spoken == ["The answer."] and not t.speaking
+
+
+def test_questions_errors_and_the_greeting_speak_at_every_level(monkeypatch):
+    for level in ("quiet", "brief", "normal", "full"):
+        api, _ = _narr_api(monkeypatch, level)
+        api.speak("Should I send it?")                         # confirmation
+        api.speak("What should the file be called?")           # ask_user
+        api.speak("I couldn't reach the model service.")      # error
+        api.speak("Welcome home. You were in MistAI.")         # Welcome home greeting
+        assert len(api.tts.said("say")) == 4, level
+
+
+# ============================================================
+# PAGE UPDATES AND PUSH-TO-TALK HANDOFF MARKS
+# ============================================================
+
+# A push-to-talk press from the Talk shortcut logged router_done 12.2 s after
+# stt_done while the router call took 2.95 s: the turn waited on
+# evaluate_js (the shared WinForms UI thread) for its page updates. Page
+# updates now go through one ordered sender thread; the caller waits at most
+# Api.NOTIFY_WAIT_S. Each handoff of the turn is a [VoiceTiming] mark.
+
+from core.api import js_label  # noqa: E402
+
+
+class _SlowWindow:
+    """evaluate_js blocks until released, like a busy UI thread."""
+
+    def __init__(self):
+        self.calls, self.release = [], threading.Event()
+
+    def evaluate_js(self, js):
+        self.release.wait(5)
+        self.calls.append(js)
+
+
+def _page_api(monkeypatch, window):
+    api = Api.__new__(Api)
+    api._window = window
+    monkeypatch.setattr(Api, "NOTIFY_WAIT_S", 0.05)
+    monkeypatch.setattr(Api, "NOTIFY_SLOW_S", 0.1)
+    return api
+
+
+def test_a_busy_page_never_holds_the_caller(monkeypatch, capsys):
+    window = _SlowWindow()
+    api = _page_api(monkeypatch, window)
+    t0 = time.monotonic()
+    api._notify_js(f'handleListenState("idle","{esc(HEARD)}")')
+    api._notify_js(f'handleVoiceTurn("{esc(HEARD)}")')
+    assert time.monotonic() - t0 < 1.0                     # not the UI thread's wait
+    out = capsys.readouterr().out
+    assert "[UI] page busy: not waiting for handleListenState (over 0.05s)" in out
+    assert out.count("[UI] page busy") == 1                # rate-limited
+    window.release.set()
+    deadline = time.monotonic() + 3
+    while len(window.calls) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    # Delivered, in order, exactly as sent.
+    assert window.calls == [f'handleListenState("idle","{esc(HEARD)}")',
+                            f'handleVoiceTurn("{esc(HEARD)}")']
+    time.sleep(0.05)
+    out = capsys.readouterr().out
+    assert "[UI] page update took" in out and "(handleListenState)" in out
+    assert not any(w in out for w in VOICE_TURNS_SECRET_WORDS)
+
+
+def test_a_quick_page_is_waited_for_and_logs_nothing(monkeypatch, capsys):
+    window = SimpleNamespace(calls=[])
+    window.evaluate_js = window.calls.append
+    api = _page_api(monkeypatch, window)
+    monkeypatch.setattr(Api, "NOTIFY_WAIT_S", 2.0)
+    for i in range(5):
+        api._notify_js(f"handleStep({i})")
+    assert window.calls == [f"handleStep({i})" for i in range(5)]   # each done on return
+    assert "[UI]" not in capsys.readouterr().out
+
+
+def test_no_window_sends_nothing_and_starts_no_thread():
+    api = Api.__new__(Api)
+    api._window = None
+    api._notify_js("handleListenState('idle','')")
+    assert "_js_queue" not in api.__dict__
+
+
+def test_a_failing_page_update_never_raises(monkeypatch):
+    def boom(js):
+        raise RuntimeError("page gone")
+
+    api = _page_api(monkeypatch, SimpleNamespace(evaluate_js=boom))
+    api._notify_js("handleListenState('idle','')")
+    api._notify_js("handleListenState('idle','')")
+
+
+@pytest.mark.parametrize("js, label", [
+    ('handleListenState("idle","open my banking password")', "handleListenState"),
+    ("  showPttNote('x')", "showPttNote"),
+    ("window.foo.bar(1)", "window.foo.bar"),
+    ("1+1", "script"),
+    ("", "script"),
+])
+def test_js_label_names_the_function_only(js, label):
+    assert js_label(js) == label
+
+
+def test_ptt_turn_marks_every_handoff_from_the_press(monkeypatch):
+    lines = []
+    api = _ptt_api(monkeypatch, heard="open my banking password")
+    api.voice_timer = VoiceTimer(log=lines.append)
+
+    def ask(message, gender=None, input_mode="text", model=None):
+        api._voice_mark("router_start")                   # ask_mistai's mark (voice mode)
+        return _ok()
+
+    api.ask_mistai = ask
+    api.push_to_talk()
+    names = [re.match(r"\[VoiceTiming\] ptt: (\S+) \+", l).group(1) for l in lines]
+    assert names[:2] == ["turn_thread", "page_waiting"]   # timer started at the press
+    order = ["stt_done", "page_idle", "profile_read", "turn_shown", "router_start"]
+    assert [n for n in names if n in order] == order
+    # The heard words never reach a mark ("open" is also in the mark mic_open).
+    assert not any(w in l for l in lines for w in VOICE_TIMING_SECRET_WORDS if w != "open")
+
+
+def test_the_press_time_is_the_turns_start(monkeypatch):
+    class Clock:
+        t = 100.0
+
+        def __call__(self):
+            return self.t
+
+    clock = Clock()
+    lines = []
+    api = _ptt_api(monkeypatch, heard=None)
+    api.voice_timer = VoiceTimer(clock=clock, log=lines.append)
+    real_turn = Api._ptt_turn
+
+    def delayed_turn(self):
+        clock.t += 1.5                                     # the thread starts late
+        return real_turn(self)
+
+    monkeypatch.setattr(Api, "_ptt_turn", delayed_turn)
+    api.push_to_talk()
+    assert lines[0] == "[VoiceTiming] ptt: turn_thread +1.50s (total 1.50s)"
+
+
+# ============================================================
+# INPUT CLIPPING
+# ============================================================
+
+# Peaks at full scale on claps and listen clips: counted (numbers only), one
+# log line when clipping starts and stops, and a one-line hint under
+# Settings > Voice & Listening.
+
+from core import greeting as greeting_mod  # noqa: E402
+
+
+def test_peak_dbfs_maps_samples_to_dbfs():
+    assert greeting_mod.peak_dbfs(32767) == pytest.approx(0.0, abs=0.001)
+    assert greeting_mod.peak_dbfs(16384) == pytest.approx(-6.02, abs=0.01)
+    assert greeting_mod.peak_dbfs(None) is None
+
+
+def test_clip_watch_needs_repeated_full_scale_peaks():
+    w = greeting_mod.ClipWatch()
+    assert (w.window, w.repeat, w.limit_db) == (10, 3, -0.1)
+    assert w.note(-0.05, "clap") == "" and w.note(0.0, "clip") == ""    # two: not yet
+    assert w.note(-12.0, "clip") == ""
+    assert w.note(-0.0, "clap") == "on" and w.clipping                  # the third
+    assert w.note(-0.0, "clap") == ""
+    assert w.counts() == (4, 5, {"clap": 3, "clip": 1})
+    for _ in range(8):                                                  # quiet peaks push them out
+        w.note(-20.0, "clip")
+    assert not w.clipping
+    assert w.note(None) == ""                                           # unknown peak: ignored
+
+
+def test_clip_watch_ends_when_fewer_than_repeat_remain():
+    w = greeting_mod.ClipWatch(window=4, repeat=2)
+    w.note(0.0)
+    assert w.note(0.0) == "on"
+    changes = [w.note(-30.0) for _ in range(3)]
+    assert changes == ["", "", "off"]
+
+
+def _clip_api():
+    api = Api.__new__(Api)
+    return api
+
+
+def test_repeated_clipping_logs_counts_only_and_shows_the_hint(capsys):
+    api = _clip_api()
+    assert api.get_input_clipping() == {"clipping": False, "hint": ""}
+    api._on_clap = Api._on_clap.__get__(api)
+    api._welcome_trigger = lambda *a, **k: False
+    for _ in range(2):
+        api._on_clap({"peak_db": -0.0, "gap": 0.3})
+    api._note_audio_peak(sr.AudioData(struct.pack("<h", 32767) * 800, 16000, 2), "clip")
+    out = capsys.readouterr().out
+    assert ("[Mic] input clipping detected: 3 of the last 3 peaks at full scale "
+            "(session: clap 2, clip 1)") in out
+    assert api.get_input_clipping() == {"clipping": True, "hint": greeting_mod.CLIP_HINT}
+    assert greeting_mod.CLIP_HINT == "Input is clipping, move the mic away or lower input volume."
+    for _ in range(10):
+        api._note_audio_peak(sr.AudioData(struct.pack("<h", 3000) * 800, 16000, 2))
+    assert "[Mic] input clipping stopped: 2 of the last 10 peaks" in capsys.readouterr().out
+    assert api.get_input_clipping()["hint"] == ""
+
+
+def test_a_bad_clip_never_raises():
+    api = _clip_api()
+    api._note_audio_peak(object())
+    api._note_input_peak("loud", "clip")
+    assert api.get_input_clipping()["clipping"] is False
+
+
+def test_the_listen_notes_its_clip_peak(monkeypatch):
+    lines = []
+    api, _ = _listen_api(lines, lambda: "ok")
+    noted = []
+    api._note_audio_peak = lambda audio, source="clip": noted.append(source)
+
+    class Rec(type(api.recognizer)):
+        def listen(self, src, timeout=None, phrase_time_limit=None):
+            return sr.AudioData(b"\x00\x00" * 160, 16000, 2)
+
+    api.recognizer = Rec()
+    api.voice_timer.start("followup")
+    assert api._listen_once(timeout=5) == "ok"
+    assert noted == ["clip"]
+
+
+def test_settings_shows_the_clip_hint_under_listening():
+    voice = HTML.split('id="pane-voice"', 1)[1].split("</section>", 1)[0]
+    assert 'id="clip-hint"' in voice and HTML.count('id="clip-hint"') == 1
+    assert "runStep('clip',loadClipHint)" in HTML
+    assert "pywebview.api.get_input_clipping()" in HTML

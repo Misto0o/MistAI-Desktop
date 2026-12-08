@@ -3220,7 +3220,24 @@ class PanelBridge:
     def panel_state(self):
         st = self._panels.model.state(self._kind)
         st["side"] = self._panels.side
+        if self._kind == "answer":
+            # The answer panel's "Stop talking" shows while Mist speaks.
+            tts = getattr(getattr(self._panels, "_api", None), "tts", None)
+            st["speaking"] = bool(getattr(tts, "speaking", False))
         return st
+
+    def stop_talking(self):
+        """The answer panel's "Stop talking": cuts Mist's speech off at once
+        (the same interrupt as Stop); the panel and the task are untouched."""
+        tts = getattr(getattr(self._panels, "_api", None), "tts", None)
+        if tts is None:
+            return {"ok": False}
+        try:
+            tts.interrupt()
+        except Exception as e:
+            print(f"[OrbPanels] stop talking failed ({type(e).__name__})")
+            return {"ok": False}
+        return {"ok": True}
 
     def dismiss(self):
         """The task panels' close button; the status panels have none."""

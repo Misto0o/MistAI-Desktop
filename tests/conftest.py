@@ -51,6 +51,19 @@ def _guard_and_audit_isolated(monkeypatch, tmp_path):
     api_mod = sys.modules.get("core.api")
     if api_mod is not None and hasattr(api_mod.Api, "_guard_prepare"):
         monkeypatch.setattr(api_mod.Api, "_guard_prepare", lambda self, action: None)
+    # The launch title check raises a real window (switch_to_app) and the
+    # Welcome home clap window starts a real timer: neither runs in tests
+    # unless a test patches them back in. "" = no check (the screen is read).
+    # The real methods stay reachable as API_ORIGINALS[name].
+    stubs = {"launch_window_check": lambda self, app: ("", ""),
+             "_welcome_after": lambda self, delay, fn: None}
+    for name, stub in stubs.items():
+        if api_mod is not None and hasattr(api_mod.Api, name):
+            API_ORIGINALS.setdefault(name, getattr(api_mod.Api, name))
+            monkeypatch.setattr(api_mod.Api, name, stub)
+
+
+API_ORIGINALS = {}
 
 
 # ============================================================

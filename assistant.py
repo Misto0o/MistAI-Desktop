@@ -89,9 +89,12 @@ def main():
     )
     api._window = window
     api.start_floating_orb_if_enabled()   # Settings > Floating orb (off by default)
-    # Settings > Welcome home "Start listening when MistAI starts" (off by
-    # default): the wake loop starts now; otherwise its switch stays off.
+    # Settings > Voice & Listening "Start listening when MistAI starts" (off
+    # by default): runtime listening starts on now; otherwise it starts off.
     api.start_listening_at_launch()
+    # The Talk shortcut (default Alt+M; Settings can change or turn it off):
+    # Windows RegisterHotKey on its own thread; a failure leaves Talk working.
+    api.start_talk_shortcut()
     # Welcome home's work notes (only while it is on): VS Code's project and
     # its git state, read while VS Code is in front; no screenshots.
     api.start_work_notes()
@@ -103,6 +106,10 @@ def main():
             pass
         try:
             api.save_work_notes_at_exit()
+        except Exception:
+            pass
+        try:
+            api.stop_talk_shortcut()
         except Exception:
             pass
     atexit.register(_cleanup)

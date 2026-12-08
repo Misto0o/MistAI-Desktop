@@ -392,6 +392,7 @@ def test_both_routes_blocked_is_a_failure_with_no_page_content(google):
 
 def test_a_normal_results_page_is_untouched(google):
     api = _block_fallback_api([("https://www.google.com/search?q=x", "x - Google Search", BLOCK_FALLBACK_RESULTS)])
+    api.speech_level = lambda: "full"            # Full: the status line as before
     assert Api._act_browser_search(api, "marblewood hours") is True
     assert len(api.browser.visited) == 1
     excerpt = " ".join(BLOCK_FALLBACK_RESULTS.split())
@@ -429,12 +430,26 @@ def test_navigate_marks_a_block_page_and_suggests_browser_search():
 
 def test_navigate_to_a_normal_page_is_untouched():
     api = _block_fallback_api([("https://example.org/", "Example", "Hello world")])
+    api.speech_level = lambda: "full"            # Full: the status line, URL and all, as before
     assert Api._act_browser_navigate(api, "example.org") is True
     assert api.last_result_text == (
         "Navigated to https://example.org/ (Example). PAGE TEXT (already read -- do NOT "
         "navigate again; use browser_get_text with a selector only if you need more): "
         "Hello world")
     assert api.spoken == ["Navigating to https://example.org/"]
+
+
+def test_navigate_and_search_status_lines_follow_the_speech_level():
+    """The real handlers narrate through Api.speak_narration: nothing at
+    Brief (the default), the site name and no URL at Normal."""
+    api = _block_fallback_api([("https://example.org/", "Example", "Hello world")])
+    api.speech_level = lambda: "brief"
+    assert Api._act_browser_navigate(api, "example.org") is True
+    assert api.spoken == []
+    api = _block_fallback_api([("https://example.org/", "Example", "Hello world")])
+    api.speech_level = lambda: "normal"
+    assert Api._act_browser_navigate(api, "example.org") is True
+    assert api.spoken == ["Navigating to Example"]
 
 
 def test_the_page_limit_is_a_config_constant():
@@ -1649,14 +1664,15 @@ def test_the_api_hands_the_setting_to_the_browser_session():
 def test_the_setting_moved_into_settings_under_browser_sign_ins():
     from ui.html import HTML
     assert 'id="sw-firefox_signins"' not in HTML and "Use my Firefox sign-ins" not in HTML
-    sec = HTML.index('id="sec-signins"')
+    sec = HTML.index('id="pane-browser"')
     assert sec < HTML.index('id="sw-signins"') < HTML.index('id="sel-signins-browser"') \
-        < HTML.index('id="btn-signin-browser"') < HTML.index('onclick="saveAPIKey()"')
-    assert ('<div class="toggle-row set-toggle"><span>Let Mist use sign-ins from my browser</span>'
-            '<div class="sw" id="sw-signins"></div></div>') in HTML
-    assert ">Sign in inside Mist's browser</button>" in HTML
+        < HTML.index('id="btn-signin-browser"') < HTML.index('id="pane-privacy"')
+    row = HTML.split('data-label="Use my browser\'s sign-ins', 1)[1].split('id="sw-signins"', 1)[0]
+    assert '<span class="set-name">Use my browser\'s sign-ins</span>' in row
+    assert "Let Mist use sign-ins from my browser" in row          # still found by search
+    assert '<span class="set-name">Sign in inside Mist\'s browser</span>' in HTML
     js = HTML.split("<script>")[-1]
-    assert "['sw-signins','Let Mist use sign-ins from my browser']" in js
+    assert "['sw-signins',\"Use my browser's sign-ins\"]" in js
     assert "runStep('signins',loadSignins);" in _fn_text(js, "openAPIModal")
     assert "pywebview.api.set_browser_signins(enabled,source)" in js
     assert "pywebview.api.open_signin_browser()" in js

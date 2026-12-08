@@ -557,7 +557,8 @@ class _Mic:
 # ============================================================
 
 def _wake(monkeypatch, transcripts):
-    """The real wake loop with a fake recognizer; the conversation is stubbed."""
+    """The real listening loop with a fake recognizer (it acts on the Welcome
+    home phrase only; nothing else is handed on)."""
     api = Api.__new__(Api)
     api._wake_shutdown = threading.Event()
     api._wake_enabled = threading.Event()
@@ -846,14 +847,13 @@ class TestVerboseLogs:
         _wake(monkeypatch, [VERBOSE_LOGS_HEARD])
         log = capsys.readouterr().out
         assert "[Wake] Heard: <7 words> (threshold" in log
-        assert "[Wake] Matched wake word 'mist', command: <" in log
+        assert "Matched wake word" not in log            # the loop acts on Welcome home only
         _verbose_logs_no_content(log)
 
     def test_wake_lines_in_full_under_the_flag(self, monkeypatch, capsys, verbose):
         _wake(monkeypatch, [VERBOSE_LOGS_HEARD])
         log = capsys.readouterr().out
         assert f"[Wake] Heard: {VERBOSE_LOGS_HEARD!r}" in log
-        assert "command: 'tell joanne about the lighthouse pier'" in log
 
     def test_the_harness_log_header_says_verbose(self, tmp_path, monkeypatch, verbose):
         import tools.run_scenarios as rs

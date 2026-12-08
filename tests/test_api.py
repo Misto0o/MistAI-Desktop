@@ -55,6 +55,9 @@
 #   48. WELCOME HOME ROUTINE TESTS
 #   49. WELCOME HOME VS CODE TESTS
 #   50. WELCOME HOME TRIGGER GATE TESTS
+#   51. HOW MUCH MIST SPEAKS TESTS
+#   52. TALK SHORTCUT TESTS
+#   53. LISTENING STATE TESTS
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -442,10 +445,10 @@ def real_result(monkeypatch, tmp_path):
 # ============================================================
 
 def test_the_add_facts_button_sits_in_about_me_and_opens_a_popup():
-    assert '<button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts about me</button>' in HTML
+    assert '<button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts</button>' in HTML
     assert 'id="btn-import-facts"' not in HTML and "Import my facts" not in HTML
-    about = HTML.index('id="sec-about"')
-    assert about < HTML.index('id="btn-add-facts"') < HTML.index('id="sec-messages"')
+    about = HTML.index('<h3 class="set-group">About me</h3>')
+    assert HTML.index('id="pane-general"') < about < HTML.index('id="btn-add-facts"') < HTML.index('id="pane-voice"')
     assert '<div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="facts-title">' in HTML
     assert "Type or paste things Mist should know about you, one per line" in HTML
     assert '<textarea class="modal-input facts-input" id="factsInput"' in HTML
@@ -682,8 +685,9 @@ def test_flags_that_never_load_leave_the_page_as_a_build(tmp_path, fail):
 # moved from tests/test_ui_ptt.py
 # The push-to-talk button (ui/html.py #btn-ptt) and the single wake switch.
 #
-# The under-orb Wake Word button became push-to-talk; the wake word keeps only
-# its sidebar switch ("Wake word (beta)"), off at startup. String checks always
+# The under-orb Wake Word button became push-to-talk; listening for Welcome
+# home is one Settings switch ("Listen for Welcome home") plus the header
+# chip, both showing Python's runtime flag. String checks always
 # run; the Node tests run the whole page (tests/test_ui_model_card.py harness)
 # with timers under the test's control, and skip when Node is missing.
 # ==========================================================================
@@ -720,13 +724,16 @@ def test_the_under_orb_wake_button_is_now_push_to_talk():
     assert HTML.index('id="btn-ptt"') < HTML.index('id="ctrl-caption"')   # same position
 
 
-def test_wake_word_is_one_sidebar_switch_off_at_startup():
-    assert ('<div class="toggle-row"><span>Wake word (beta)</span>'
-            '<div class="sw" id="sw-wake"></div></div>') in HTML
+def test_listening_is_one_settings_switch_and_the_chip_off_at_startup():
+    row = HTML.split('data-label="Listen for Welcome home', 1)[1].split('id="sw-wake"', 1)[0]
+    assert '<span class="set-name">Listen for Welcome home</span>' in row
+    assert HTML.index('id="pane-voice"') < HTML.index('id="sw-wake"') < HTML.index('id="pane-welcome"')
+    assert '<span id="listen-chip-text">Listening: off</span>' in HTML
+    assert "Wake word" not in HTML and "Wake:" not in HTML
     js = _script()
     assert "let busy=false,wakeOn=false," in js
-    assert js.count("start_wake_word_detection") == 1      # only from the switch
-    assert "swWake.onclick=toggleWake;" in js
+    assert js.count("start_wake_word_detection") == 1      # only from toggleWake
+    assert "swWake.onclick=toggleWake;" in js and "listenChip.onclick=toggleWake;" in js
     wake = js.split("async function toggleWake(){", 1)[1].split("\n}\n", 1)[0]
     assert "btnPtt" not in wake                             # no second control to sync
 
@@ -861,7 +868,7 @@ def test_the_task_status_follows_a_listen_and_wake_mode(tmp_path):
     assert a[1]["text"] == "Listening..."                    # the listen keeps the label
     assert a[2]["text"] == "Working..."
     assert a[3]["text"] == "Ready"
-    assert a[4]["text"] == "Listening for wake word..." and a[4]["wake"] == ["on"]
+    assert a[4]["text"] == "Listening for Welcome home..." and a[4]["wake"] == ["on"]
     assert a[5]["text"] == "Ready" and a[5]["wake"] == []
     assert a[5]["wakeCalls"] == ["start_wake_word_detection", "stop_wake_word_detection"]
     assert a[3]["wakeCalls"] == []                           # nothing started it before
@@ -974,16 +981,18 @@ def test_switch_helpers_run(tmp_path):
 
 def test_settings_is_a_labelled_dialog_that_escape_closes_and_returns_focus():
     assert '<div class="modal-content settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title">' in HTML
-    assert '<div class="modal-title" id="settings-title">SETTINGS</div>' in HTML
+    assert '<div class="modal-title" id="settings-title">Settings</div>' in HTML
     assert "API CONFIGURATION" not in HTML
     close = _fn("closeAPIModal")
     assert "document.getElementById('btn-settings').focus();" in close
-    assert "document.getElementById('apiKeyInput').focus();" in _fn("openAPIModal")
+    assert "setSearch.focus();" in _fn("openAPIModal")         # focus moves into the modal
+    assert "document.getElementById('btn-settings-close').onclick=closeAPIModal;" in _script()
+    assert "trapSettingsTab(e)" in _script()
     assert "if(e.key==='Escape'){if(factsOpen())closeFactsModal();else closeAPIModal();}" in _script()
 
 
 def test_the_api_key_is_a_password_field_cleared_after_saving():
-    assert re.search(r'<input type="password" class="modal-input" id="apiKeyInput"', HTML)
+    assert re.search(r'<input type="password" class="modal-input set-input" id="apiKeyInput"', HTML)
     save = _fn("saveAPIKey")
     assert save.index("set_api_key(key)") < save.index(
         "document.getElementById('apiKeyInput').value='';")
@@ -1012,28 +1021,118 @@ def test_focus_ring_contrast_and_reduced_motion_for_the_rest_of_the_page():
 
 
 def test_orb_options_say_they_need_the_orb_and_dim_without_it():
-    assert re.search(r'id="sw-orb_panels" title="Needs the floating orb\.', HTML)
-    assert 'id="row-orb_panels"' in HTML
+    row = HTML.split('id="row-orb_panels"', 1)[1].split('id="sw-orb_panels"', 1)[0]
+    assert "Needs the floating orb." in row and 'data-dep="orb"' in row
     dep = _fn("showOrbDependents")
     assert "row.classList.toggle('inactive',!orbOn)" in dep
     assert "beside the floating orb: current step" not in HTML
 
 
-def test_settings_has_the_six_sections_in_order_with_save_and_close():
-    order = [HTML.index(f'id="{s}"')
-             for s in ("sec-api", "sec-about", "sec-messages", "sec-signins", "sec-welcome",
-                       "sec-logs")]
-    assert order == sorted(order)
-    titles = re.findall(r'<div class="card-title" id="sec-\w+">([^<]+)</div>', HTML)
-    assert titles == ["API key", "About me", "Messages", "Browser sign-ins", "Welcome home",
-                      "Run logs"]
-    order = order[:4] + order[5:]
-    assert order[0] < HTML.index('id="apiKeyInput"') < HTML.index('id="backend-row"') < order[1]
-    assert "Your MistAI key lets Mist reach its AI service." in HTML
-    assert HTML.index('id="sec-logs"') < HTML.index('onclick="saveAPIKey()"')
-    assert order[4] < HTML.index('id="sw-runlog"') < HTML.index('id="btn-open-logs"')
-    assert "runStep('runlog',loadRunLog)" in HTML
-    assert '<button class="btn-cancel" onclick="closeAPIModal()">Close</button>' in HTML
+# Every setting the old one-column panel and the sidebar had, by element id:
+# the Settings modal must hold each exactly once (nothing lost, no copies).
+OLD_SETTING_IDS = (
+    "sw-wake", "wake-note", "sw-cap", "sw-orb", "sw-orb_panels", "row-orb_panels", "sel-gender",
+    "apiKeyInput", "backend-row", "useBackend", "btn-add-facts", "facts-note", "sw-send",
+    "lbl-send", "send-help", "send-note", "approvals-row", "approvals-note",
+    "btn-forget-approvals", "sw-signins", "sel-signins-browser", "signins-note",
+    "btn-refresh-signins", "btn-signin-browser", "signins-help", "signins-google",
+    "sw-prestart", "prestart-note", "sw-wh", "sel-wh-preset", "wh-phrase", "wh-response",
+    "sw-wh-vscode", "sw-wh-details", "sw-wh-launch", "sw-wh-clap", "sw-wh-combo", "sel-wh-sens",
+    "btn-wh-clear", "wh-note", "sw-runlog", "runlog-note", "btn-open-logs")
+SETTINGS_CATEGORIES = ("general", "voice", "welcome", "browser", "privacy", "about")
+
+
+def _modal_html():
+    return HTML.split('<div class="modal settings-modal" id="apiModal">', 1)[1].split(
+        "<!-- ADD FACTS POPUP", 1)[0]
+
+
+def test_every_old_setting_id_appears_exactly_once_in_the_settings_modal():
+    modal = _modal_html()
+    for el in OLD_SETTING_IDS:
+        assert HTML.count(f'id="{el}"') == 1, el                 # nowhere else on the page
+        assert modal.count(f'id="{el}"') == 1, el
+    side = HTML.split('<div class="sidebar">', 1)[1].split('<div class="center">', 1)[0]
+    assert 'class="sw"' not in side and "<select" not in side    # no second settings UI
+    for el in ("sw-speech", "sel-speech", "btn-talk-change", "btn-talk-reset", "btn-talk-off"):
+        assert modal.count(f'id="{el}"') == (0 if el == "sw-speech" else 1), el
+    js = _script()
+    registry = re.findall(r"\['(sw-[\w-]+)',", js.split("const SETTING_SWITCHES=", 1)[1].split(";", 1)[0])
+    switches = re.findall(r'<div class="sw" id="(sw-[\w-]+)"', modal)
+    assert sorted(registry) == sorted(switches) and len(set(registry)) == len(registry)
+
+
+def test_settings_modal_has_six_categories_rail_search_and_a_close():
+    modal = _modal_html()
+    tabs = re.findall(r'<button class="set-cat" role="tab" id="cat-(\w+)"', modal)
+    panes = re.findall(r'<section class="set-section" id="pane-(\w+)"', modal)
+    assert tuple(tabs) == SETTINGS_CATEGORIES == tuple(panes)
+    labels = re.findall(r'role="tab" id="cat-\w+" data-cat="\w+" aria-controls="pane-\w+">([^<]+)<', modal)
+    assert labels == ["General", "Voice &amp; Listening", "Welcome Home", "Browser",
+                      "Privacy &amp; Data", "About &amp; Advanced"]
+    assert '<input class="modal-input set-search" id="set-search" type="search"' in modal
+    assert 'id="btn-settings-close"' in modal and 'aria-label="Close settings"' in modal
+    order = [modal.index(f'id="pane-{c}"') for c in SETTINGS_CATEGORIES]
+    where = {"sel-gender": 0, "sw-cap": 0, "sw-orb": 0, "sw-orb_panels": 0, "sw-wake": 1,
+             "sw-wh-launch": 1, "sw-wh-clap": 1, "sw-wh-combo": 1, "sel-wh-sens": 1,
+             "sel-speech": 1, "btn-talk-change": 1, "sw-wh": 2, "sel-wh-preset": 2,
+             "sw-signins": 3, "sw-prestart": 3, "sw-runlog": 4, "btn-open-logs": 4,
+             "btn-wh-clear": 4, "apiKeyInput": 5}
+    for el, cat in where.items():
+        at = modal.index(f'id="{el}"')
+        assert order[cat] < at and (cat == 5 or at < order[cat + 1]), el
+    # Saving is live; the key keeps its own Save; no old Save/Close footer.
+    assert 'onclick="saveAPIKey()">Save key</button>' in modal
+    assert "modal-buttons" not in modal
+    assert "runStep('runlog',loadRunLog)" in HTML and "runStep('speech',loadSpeechLevel)" in HTML
+
+
+def test_every_settings_row_has_a_short_label_and_a_one_line_hint():
+    modal = _modal_html()
+    for name in re.findall(r'class="set-name"[^>]*>([^<]+)<', modal):
+        assert 1 <= len(name.replace("&amp;", "&").split()) <= 5, name
+    for hint in re.findall(r'<span class="set-hint"[^>]*>([^<]*)<', modal):
+        assert len(hint) <= 80, hint
+    # The privacy disclosure stays visible text, not a tooltip.
+    assert ('<span class="set-disclosure" id="wake-note">While listening, loud sounds are sent '
+            'to the speech service to detect the phrase.</span>') in modal
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_settings_search_filters_rows_across_categories(tmp_path):
+    """filterSettings on a tiny DOM: one match in another category shows that
+    pane and hides the rest; clearing it returns to the selected category."""
+    js = (_fn("filterSettings") + r"""
+function catTab(cat){return document.getElementById('cat-'+cat);}
+function catPane(cat){return document.getElementById('pane-'+cat);}
+function rowsOf(pane){return pane.querySelectorAll?Array.from(pane.querySelectorAll('.set-row')):[];}
+function el(label,name){const cls=new Set(['set-row']);return {dataset:{label},hidden:false,
+  querySelector:()=>({textContent:name}),classList:{contains:c=>cls.has(c)}};}
+function pane(rows){const cls=new Set();return {rows,querySelectorAll:q=>q==='.set-row'?rows:[],
+  classList:{toggle:(c,on)=>on?cls.add(c):cls.delete(c),has:c=>cls.has(c)}};}
+function tab(){const cls=new Set();return {classList:{toggle:(c,on)=>on?cls.add(c):cls.delete(c),has:c=>cls.has(c)}};}
+const SET_CATS=['general','voice'];let settingsCat='general';
+const P={general:pane([el('Captions','Captions')]),voice:pane([el('Clap sensitivity','Clap sensitivity'),el('How much Mist speaks','How much Mist speaks')])};
+const T={general:tab(),voice:tab()};
+const setSearch={value:'clap'},setNoMatch={hidden:true};
+globalThis.document={getElementById:id=>id.startsWith('pane-')?P[id.slice(5)]:T[id.slice(4)]};
+filterSettings();
+const a={shownG:P.general.classList.has('shown'),shownV:P.voice.classList.has('shown'),
+  rows:P.voice.rows.map(r=>r.hidden),cap:P.general.rows[0].hidden,dimG:T.general.classList.has('no-match'),none:setNoMatch.hidden};
+setSearch.value='zzz';filterSettings();const b={none:setNoMatch.hidden};
+setSearch.value='';filterSettings();
+const c={shownG:P.general.classList.has('shown'),shownV:P.voice.classList.has('shown'),cap:P.general.rows[0].hidden};
+console.log(JSON.stringify({a,b,c}));
+""")
+    f = tmp_path / "search.js"
+    f.write_text(js, encoding="utf-8")
+    out = subprocess.run(["node", str(f)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout)
+    assert r["a"] == {"shownG": False, "shownV": True, "rows": [False, True], "cap": True,
+                      "dimG": True, "none": True}
+    assert r["b"] == {"none": False}
+    assert r["c"] == {"shownG": True, "shownV": False, "cap": False}
 
 
 # ============================================================
@@ -1233,6 +1332,7 @@ def test_information_action_text_reaches_executor_result(monkeypatch):
     spoken = []
     api.list_open_apps = lambda: "MistAI, Notepad"
     api.speak = spoken.append
+    api.speech_level = lambda: "full"          # Full: status readouts are said as before
     api.tools = _Registry({"list_apps": ToolSpec(name="list_apps", settle=0)})
     api.memory = _Recorder()
     api.task_memory = _Recorder()
@@ -2125,8 +2225,10 @@ def test_other_presets_and_longer_sentences_go_to_the_router(monkeypatch, text):
 
 def test_selected_preset_only_and_custom_phrase_replaces_it(monkeypatch):
     api = _welcome_api(monkeypatch, saved={"preset": "daddy"})
-    assert api.ask_mistai("Mist, daddys home")["command"]["speech"].startswith("Welcome home, Dad.")
+    assert api.ask_mistai("daddys home")["command"]["speech"].startswith("Welcome home, Dad.")
     assert api.ask_mistai("I'm home")["command"]["speech"] == "Hi."          # the router's reply
+    # No wake-word lead-in any more: "Mist, ..." is not the phrase.
+    assert api.ask_mistai("Mist, daddys home")["command"]["speech"] == "Hi."
     api = _welcome_api(monkeypatch, saved={"preset": "daddy", "custom_phrase": "the eagle has landed"})
     assert api.ask_mistai("The eagle has landed.")["success"] and api.rec["router"] == []
     api.ask_mistai("Daddy's home")
@@ -2166,21 +2268,27 @@ def test_routine_logs_labels_only(monkeypatch, capsys):
 # ============================================================
 
 def test_settings_page_has_the_welcome_home_controls():
-    sec = HTML[HTML.index('id="sec-welcome"'):HTML.index('id="sec-logs"')]
+    sec = HTML[HTML.index('id="pane-welcome"'):HTML.index('id="pane-browser"')]
     for el in ('id="sw-wh"', 'id="sel-wh-preset"', 'id="wh-phrase"', 'id="wh-response"',
-               'id="sw-wh-vscode"', 'id="sw-wh-details"', 'id="sw-wh-launch"',
-               'id="sw-wh-clap"', 'id="sel-wh-sens"', 'id="btn-wh-clear"'):
+               'id="sw-wh-vscode"', 'id="sw-wh-details"', 'id="wh-note"'):
         assert el in sec, el
-    for text in ("Open VS Code and recap", "Speak recap details",
-                 "Start listening when MistAI starts", "Clap-only mode", "Clear work notes"):
+    for text in ("Open VS Code and recap", "Speak recap details"):
         assert text in sec, text
     assert 'maxlength="40"' in sec and 'maxlength="200"' in sec
+    # Listening and claps sit under Voice & Listening; the notes under Privacy & Data.
+    voice = HTML[HTML.index('id="pane-voice"'):HTML.index('id="pane-welcome"')]
+    for el in ('id="sw-wh-launch"', 'id="sw-wh-clap"', 'id="sw-wh-combo"', 'id="sel-wh-sens"'):
+        assert el in voice, el
+    for text in ("Listen at launch", "Clap-only mode", "Require clap AND phrase"):
+        assert text in voice, text
+    privacy = HTML[HTML.index('id="pane-privacy"'):HTML.index('id="pane-about"')]
+    assert 'id="btn-wh-clear"' in privacy and 'data-label="Clear work notes"' in privacy
     assert "runStep('welcome',loadWelcome)" in HTML
     assert "runStep('wake',loadWakeState)" in HTML
 
 
 def test_wake_switch_has_the_privacy_disclosure_under_it():
-    side = HTML[HTML.index('id="sw-wake"'):HTML.index('id="sw-cap"')]
+    side = HTML[HTML.index('data-label="Listen for Welcome home'):HTML.index('id="sw-wake"')]
     assert "While listening, loud sounds are sent to the speech service to detect the phrase." in side
     assert Api.WAKE_DISCLOSURE in side
     assert "nothing is sent to the speech service" in Api.CLAP_ONLY_DISCLOSURE
@@ -2553,9 +2661,487 @@ def test_require_clap_and_phrase_off_by_default_and_excludes_clap_only(monkeypat
     assert api.ask_mistai("I'm home")["success"] and len(api.opened) == 1
 
 
+def test_trigger_gate_expire_forgets_only_the_same_lone_half():
+    from core.greeting import TriggerGate
+
+    g = TriggerGate()
+    assert g.decide("clap", 0.0, 0.0, combo=True)[0] == "waiting"
+    assert g.expire("clap", 1.0) is False                 # not that clap
+    assert g.expire("clap", 0.0) is True and g.pending is None
+    assert g.expire("clap", 0.0) is False                 # once
+    g.decide("clap", 10.0, 10.0, combo=True)
+    g.decide("phrase", 12.0, 12.0, combo=True)            # the run took it
+    assert g.expire("clap", 10.0) is False
+    g.decide("clap", 100.0, 100.0, combo=True)
+    g.decide("clap", 103.0, 103.0, combo=True)            # a newer clap replaced it
+    assert g.expire("clap", 100.0) is False and g.expire("clap", 103.0) is True
+
+
+def _combo_timers(monkeypatch, api):
+    """Capture _welcome_after's (delay, fn) instead of real timers."""
+    timers = []
+    monkeypatch.setattr(api_mod.Api, "_welcome_after",
+                        lambda self, delay, fn: timers.append((delay, fn)))
+    api.notes = []
+    api._notify_js = api.notes.append
+    return timers
+
+
+def test_clap_without_the_phrase_logs_and_notes_once_per_session(monkeypatch, capsys):
+    from core.greeting import COMBO_EXPIRE_GRACE_S
+
+    api, clock = _gate_api(monkeypatch, saved={"clap_and_phrase": True})
+    timers = _combo_timers(monkeypatch, api)
+    assert api._on_clap(_HIT) is False
+    (delay, fn), = timers
+    assert delay == pytest.approx(6.0 + COMBO_EXPIRE_GRACE_S)   # the window + the late-transcript grace
+    clock.t += delay
+    assert fn() is True
+    out = capsys.readouterr().out
+    assert "[WelcomeHome] phrase not heard within 6s (clap only), no run" in out
+    assert api.notes == [f'handleSystemNote("{api_mod.WELCOME_CLAP_ONLY_NOTE}")']
+    assert api_mod.WELCOME_CLAP_ONLY_NOTE == "Heard the clap but not the phrase"
+    assert api.rec["spoken"] == [] and api.opened == []          # never spoken, nothing run
+    # A second lone clap: logged again, but the chat line only the first time.
+    clock.t += 30
+    api._on_clap(_HIT)
+    clock.t += 9
+    assert timers[-1][1]() is True
+    assert "phrase not heard within 6s" in capsys.readouterr().out
+    assert len(api.notes) == 1
+
+
+def test_a_clap_completed_by_the_phrase_never_expires(monkeypatch, capsys):
+    api, clock = _gate_api(monkeypatch, saved={"clap_and_phrase": True})
+    timers = _combo_timers(monkeypatch, api)
+    api._on_clap(_HIT)
+    clock.t += 4
+    api.ask_mistai("I'm home")
+    assert len(api.opened) == 1
+    clock.t += 6
+    assert timers[0][1]() is False
+    assert "phrase not heard" not in capsys.readouterr().out
+    assert not any("handleSystemNote" in n for n in api.notes)
+
+
+def test_a_late_transcript_inside_the_window_still_completes_the_clap(monkeypatch):
+    """The phrase said 5 s after the clap, its transcription back at 8 s: the
+    expiry check (after the grace) finds the clap already used."""
+    api, clock = _gate_api(monkeypatch, saved={"clap_and_phrase": True})
+    timers = _combo_timers(monkeypatch, api)
+    api._on_clap(_HIT)
+    clap_at = clock.t
+    clock.t += 8
+    assert api._welcome_trigger("wake", "preset", heard_at=clap_at + 5) is True
+    assert timers[0][1]() is False and len(api.opened) == 1
+
+
+def test_no_expiry_timer_outside_combo_mode_or_for_a_lone_phrase(monkeypatch):
+    api, clock = _gate_api(monkeypatch)
+    timers = _combo_timers(monkeypatch, api)
+    api._on_clap(_HIT)                                          # runs at once
+    api2, clock2 = _gate_api(monkeypatch, saved={"clap_and_phrase": True})
+    timers2 = _combo_timers(monkeypatch, api2)
+    api2.ask_mistai("I'm home")                                 # phrase waits for a clap
+    assert timers == [] and timers2 == []
+
+
+def test_system_note_page_function_adds_a_plain_line():
+    from ui.html import HTML
+
+    assert "function handleSystemNote(text){if(text)addMsg(String(text),'system');}" in HTML
+
+
 def test_settings_page_has_the_combo_switch_beside_clap_only():
     from ui.html import HTML
 
     assert 'id="sw-wh-combo"' in HTML and "'sw-wh-combo':'clap_and_phrase'" in HTML
     assert HTML.index('id="sw-wh-clap"') < HTML.index('id="sw-wh-combo"')
     assert "Require clap AND phrase" in HTML
+
+
+# ============================================================
+# HOW MUCH MIST SPEAKS TESTS
+# ============================================================
+
+def _speech_api(level=None):
+    """A bare Api with a profile store (speech_level row) and a speech recorder."""
+    api = Api.__new__(Api)
+    api.memory = _WelcomeMemory({} if level is None else {"speech_level": level})
+    api.said = []
+    api.speak = lambda text, *a, **k: api.said.append(text)
+    return api
+
+
+LONG_ANSWER = ("The report has three parts and covers the whole year. "
+               "Sales rose in every quarter, mostly in the north. "
+               "Costs stayed flat, which kept the margin high. "
+               "The team expects the same next year.")
+
+
+def test_speech_level_defaults_to_brief_and_persists_through_the_profile():
+    api = _speech_api()
+    assert api.get_speech_level()["level"] == "brief"
+    assert api.get_speech_level()["hint"] == "Full answers always appear on screen."
+    r = api.set_speech_level("Normal")
+    assert r["success"] and r["level"] == "normal"
+    assert api.memory.rows["speech_level"] == "normal"
+    again = Api.__new__(Api)                      # a relaunch reads the same row
+    again.memory = api.memory
+    assert again.speech_level() == "normal"
+    bad = api.set_speech_level("loud")
+    assert bad["success"] is False and api.memory.rows["speech_level"] == "normal"
+
+
+def test_an_old_or_odd_speech_row_falls_back_to_brief():
+    for junk in ("", None, "LOUD", "42", "{}"):
+        assert _speech_api(junk).speech_level() == "brief"
+
+
+def test_speak_answer_follows_the_level_and_full_is_unchanged():
+    for level, limit in (("brief", 20), ("normal", 45)):
+        api = _speech_api(level)
+        said = api.speak_answer(LONG_ANSWER)
+        assert api.said == [said] and 0 < len(said.split()) <= limit
+        assert LONG_ANSWER.startswith(said.split(".")[0])          # whole sentences, in order
+    api = _speech_api("full")
+    assert api.speak_answer(LONG_ANSWER) == LONG_ANSWER and api.said == [LONG_ANSWER]
+    api = _speech_api("quiet")
+    assert api.speak_answer(LONG_ANSWER) == "" and api.said == []
+
+
+def test_quiet_still_says_errors_the_greeting_and_questions(monkeypatch):
+    api = _speech_api("quiet")
+    assert api.speak_answer("The search failed. Try again later.", kind="error")
+    assert api.said == ["The search failed. Try again later."]
+    # The Welcome home greeting and ask_user/confirmation questions call
+    # speak() directly, never speak_answer: the level cannot silence them.
+    w = _welcome_api(monkeypatch, saved={"enabled": True, "open_vscode": False})
+    w.memory.rows["speech_level"] = "quiet"
+    w.said = []
+    w.speak = lambda text, *a, **k: w.said.append(text)
+    w.run_welcome_home("typed")
+    assert w.said and w.said[0]
+    import inspect
+    from core import agent as agent_mod
+
+    src = inspect.getsource(agent_mod)
+    assert "self.api.speak(question)" in src and "speak_answer(question" not in src
+
+
+def test_the_budget_note_goes_in_the_task_message_not_the_system_prompt():
+    from core.agent import AgentLoop
+
+    for level, note in (("brief", "at most 20 words"), ("normal", "at most 45 words"),
+                        ("quiet", None), ("full", None)):
+        api = _speech_api(level)
+        text = AgentLoop._task_with_speech_note(SimpleNamespace(api=api), "Find the weather")
+        if note:
+            assert text.startswith("Find the weather\n") and note in text
+            assert "done's parameter" in text
+        else:
+            assert text == "Find the weather"
+    mock = SimpleNamespace(speech_budget_note=lambda: "x")      # stand-ins keep the task as is
+    assert AgentLoop._task_with_speech_note(SimpleNamespace(api=mock), "T") == "T"
+
+
+def test_the_done_menu_line_names_the_spoken_line_at_the_same_length():
+    from core.tools import action_line
+
+    line = action_line("done")
+    assert line == "- done <spoken line>: End; speech = full answer"
+    assert len(line) == len("- done: End the task (its speech is the answer)")   # no prompt growth
+
+
+def test_done_speaks_the_models_short_line_and_keeps_a_caveat():
+    from core.agent import AgentLoop
+
+    api = _speech_api("brief")
+    loop = SimpleNamespace(api=api)
+    full = "Here are the results:\n1. https://a.example.com\n2. https://b.example.com"
+    AgentLoop._speak_done(loop, full, full, "I found two pages.")
+    assert api.said == ["I found two pages. I put the links on screen."]
+    api.said.clear()
+    caveat = "I could not confirm it is playing."
+    AgentLoop._speak_done(loop, "Playing the video. " + caveat, "Playing the video.", "Playing it.")
+    assert api.said == [caveat]                    # a done-check caveat is never dropped
+    api.said.clear()
+    AgentLoop._speak_done(loop, LONG_ANSWER, LONG_ANSWER, "")     # no line: trimmed locally
+    assert len(api.said[0].split()) <= 20
+    plain = SimpleNamespace(said=[])
+    plain.speak = plain.said.append                # a stand-in without speak_answer
+    AgentLoop._speak_done(SimpleNamespace(api=plain), LONG_ANSWER, LONG_ANSWER, "x")
+    assert plain.said == [LONG_ANSWER]
+
+
+def test_a_talk_press_cuts_speech_even_when_refused():
+    api = _locked_api()
+    api._agent_lock.acquire()
+    events = []
+    api.tts = SimpleNamespace(interrupt=lambda: events.append("interrupt"))
+    api._ptt_wants_mic = lambda: False
+    api._conversation_lock = threading.Lock()
+    r = api.push_to_talk()
+    assert r["success"] is False and events == ["interrupt"]
+
+
+def test_the_answer_panel_has_a_stop_talking_button():
+    from ui.html import PANEL_HTML
+
+    assert 'id="stop"' in PANEL_HTML and "Stop talking" in PANEL_HTML
+    assert "stop_talking" in PANEL_HTML
+
+
+# ============================================================
+# TALK SHORTCUT TESTS
+# ============================================================
+
+class _FakeUser32:
+    """RegisterHotKey/UnregisterHotKey stand-in: ``taken`` combos fail with 1409."""
+
+    def __init__(self, taken=()):
+        self.taken = set(taken)
+        self.registered = {}
+        self.calls = []
+        self._err = 0
+
+    def RegisterHotKey(self, hwnd, hid, mods, vk):
+        self.calls.append(("register", mods, vk))
+        if (mods & ~0x4000, vk) in self.taken:
+            self._err = 1409
+            return 0
+        self.registered[hid] = (mods, vk)
+        return 1
+
+    def UnregisterHotKey(self, hwnd, hid):
+        self.calls.append(("unregister",))
+        return 1 if self.registered.pop(hid, None) else 0
+
+    def last_error(self):
+        return self._err
+
+
+def _hotkey(on_press=None, taken=()):
+    from core.live_state import TalkHotkey
+
+    u = _FakeUser32(taken)
+    clock = [100.0]
+    hk = TalkHotkey(on_press or (lambda: None), user32=u, kernel32=object(), clock=lambda: clock[0])
+    return hk, u, clock
+
+
+def test_hotkey_registers_with_norepeat_and_unregisters_the_old_one():
+    from core.config import MOD_ALT, MOD_CONTROL, MOD_NOREPEAT
+
+    hk, u, _ = _hotkey()
+    assert hk._apply((MOD_ALT, ord("M"))) == (True, 0)
+    assert u.calls[-1] == ("register", MOD_ALT | MOD_NOREPEAT, ord("M"))
+    assert hk.current == (MOD_ALT, ord("M"))
+    assert hk._apply((MOD_CONTROL | MOD_ALT, ord("K"))) == (True, 0)
+    assert ("unregister",) in u.calls and hk.current == (MOD_CONTROL | MOD_ALT, ord("K"))
+    assert hk._apply(None) == (True, 0) and hk.current is None and u.registered == {}
+
+
+def test_a_taken_combo_fails_with_its_code_and_keeps_the_previous_one():
+    from core.config import MOD_ALT, MOD_CONTROL
+    from core.live_state import ERROR_HOTKEY_ALREADY_REGISTERED
+
+    hk, u, _ = _hotkey(taken={(MOD_CONTROL | MOD_ALT, ord("K"))})
+    hk._apply((MOD_ALT, ord("M")))
+    ok, code = hk._apply((MOD_CONTROL | MOD_ALT, ord("K")))
+    assert (ok, code) == (False, ERROR_HOTKEY_ALREADY_REGISTERED)
+    assert hk.current == (MOD_ALT, ord("M")) and list(u.registered.values())[0][1] == ord("M")
+
+
+def test_a_press_calls_the_handler_once_and_ignores_auto_repeat():
+    from core.live_state import TALK_HOTKEY_ID, WM_HOTKEY
+
+    presses = []
+    hk, _u, clock = _hotkey(lambda: presses.append(1))
+    assert hk._dispatch(WM_HOTKEY, TALK_HOTKEY_ID)
+    clock[0] += 0.05
+    hk._dispatch(WM_HOTKEY, TALK_HOTKEY_ID)          # held key / bounce
+    assert presses == [1]
+    clock[0] += 1.0
+    hk._dispatch(WM_HOTKEY, TALK_HOTKEY_ID)
+    assert presses == [1, 1]
+    assert hk._dispatch(WM_HOTKEY, 999) is False     # someone else's id
+
+
+def test_validate_shortcut_accepts_and_rejects_with_a_reason():
+    from core.config import saved_shortcut, shortcut_label, validate_shortcut
+
+    for good, canon in (("alt+m", "alt+m"), ("Ctrl + Shift + F5", "ctrl+shift+f5"),
+                        ("ctrl+alt+k", "ctrl+alt+k"), ("alt+f9", "alt+f9")):
+        assert validate_shortcut(good) == (canon, None), good
+    for bad in ("win+m", "ctrl+alt+del", "alt+f4", "alt+tab", "ctrl+c", "ctrl+v", "ctrl+x",
+                "ctrl+z", "ctrl+a", "ctrl+s", "m", "shift+m", "alt+m+k", "", "ctrl+shift+esc"):
+        canon, why = validate_shortcut(bad)
+        assert canon is None and why and len(why) <= 90, bad
+    assert shortcut_label("alt+m") == "Alt+M" and shortcut_label("off") == "Off"
+    assert saved_shortcut("") == "alt+m" and saved_shortcut("ctrl+c") == "alt+m"
+    assert saved_shortcut("OFF") == "off" and saved_shortcut(None) == "alt+m"
+
+
+class _StubHotkey:
+    def __init__(self, fail=None):
+        self.current, self.sets, self.fail, self.stopped = None, [], fail, False
+
+    def set(self, request):
+        self.sets.append(request)
+        if request is not None and self.fail and request in self.fail:
+            return False, 1409
+        self.current = request
+        return True, 0
+
+    def stop(self):
+        self.stopped = True
+
+
+def _shortcut_api(saved=None, fail=None):
+    api = Api.__new__(Api)
+    api.memory = _WelcomeMemory({} if saved is None else {"talk_shortcut": saved})
+    api._talk_hk = _StubHotkey(fail)
+    api.js = []
+    api._notify_js = api.js.append
+    return api
+
+
+def test_start_registers_the_saved_or_default_shortcut_and_stop_unregisters():
+    from core.config import MOD_ALT
+
+    api = _shortcut_api()
+    assert api.start_talk_shortcut() is True
+    assert api._talk_hk.sets == [(MOD_ALT, ord("M"))]
+    g = api.get_talk_shortcut()
+    assert g["label"] == "Alt+M" and g["active"] and g["error"] == ""
+    assert g["hint"] == "A global shortcut takes that key combination from other apps that use it."
+    api.stop_talk_shortcut()
+    assert api._talk_hk.stopped
+    off = _shortcut_api(saved="off")
+    off.start_talk_shortcut()
+    assert off._talk_hk.sets == [None] and off.get_talk_shortcut()["label"] == "Off"
+
+
+def test_set_talk_shortcut_change_off_reset_and_persist():
+    from core.config import MOD_ALT, MOD_CONTROL
+
+    api = _shortcut_api()
+    api.start_talk_shortcut()
+    r = api.set_talk_shortcut("Ctrl+Alt+K")
+    assert r["success"] and r["label"] == "Ctrl+Alt+K"
+    assert api.memory.rows["talk_shortcut"] == "ctrl+alt+k"
+    assert api._talk_hk.current == (MOD_CONTROL | MOD_ALT, ord("K"))
+    r = api.set_talk_shortcut("off")
+    assert r["success"] and api.memory.rows["talk_shortcut"] == "off" and api._talk_hk.current is None
+    r = api.set_talk_shortcut("reset")
+    assert r["success"] and api.memory.rows["talk_shortcut"] == "alt+m"
+    assert api._talk_hk.current == (MOD_ALT, ord("M"))
+    bad = api.set_talk_shortcut("ctrl+c")
+    assert bad["success"] is False and "Ctrl+C" in bad["error"]
+    assert api.memory.rows["talk_shortcut"] == "alt+m"          # nothing saved
+
+
+def test_a_shortcut_in_use_warns_and_keeps_the_previous_one():
+    from core.config import MOD_ALT, MOD_CONTROL
+
+    api = _shortcut_api(fail={(MOD_CONTROL | MOD_ALT, ord("K"))})
+    api.start_talk_shortcut()
+    r = api.set_talk_shortcut("ctrl+alt+k")
+    assert r["success"] is False
+    assert r["error"] == "Ctrl+Alt+K is in use by another app. Still using Alt+M."
+    assert "talk_shortcut" not in api.memory.rows
+    failing = _shortcut_api(fail={(MOD_ALT, ord("M"))})
+    assert failing.start_talk_shortcut() is False
+    assert failing.get_talk_shortcut()["error"] == "Alt+M is in use by another app."
+
+
+def test_capture_releases_the_shortcut_and_puts_the_saved_one_back():
+    from core.config import MOD_ALT
+
+    api = _shortcut_api()
+    api.start_talk_shortcut()
+    api.capture_talk_shortcut(True)
+    assert api._talk_hk.current is None
+    api.capture_talk_shortcut(False)
+    assert api._talk_hk.current == (MOD_ALT, ord("M"))
+
+
+def test_the_shortcut_runs_the_talk_buttons_handler_and_shows_its_refusal():
+    api = _shortcut_api()
+    calls = []
+    api.push_to_talk = lambda: calls.append(1) or {"success": True}
+    assert api.talk_from_shortcut() == {"success": True} and calls == [1] and api.js == []
+    api.push_to_talk = lambda: {"success": False, "message": "Busy right now"}
+    api.talk_from_shortcut()
+    assert api.js == ['showPttNote("Busy right now")']
+    from ui.html import HTML
+
+    assert "pywebview.api.push_to_talk()" in HTML              # the Talk button: same call
+    assert "Talk (" in HTML and "set_talk_shortcut" in HTML
+
+
+# ============================================================
+# LISTENING STATE TESTS
+# ============================================================
+
+def test_busy_status_reports_the_runtime_listening_flag():
+    api = _locked_api()
+    api.tts = SimpleNamespace(speaking=False)
+    api.wake_word_active = True
+    assert api.is_agent_busy()["listening"] is True
+    api.wake_word_active = False
+    assert api.is_agent_busy()["listening"] is False
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_the_switch_and_chip_follow_the_runtime_flag(tmp_path):
+    js = (_fn("setListening") + "async " + _fn("syncBusy") + r"""
+function cls(){const s=new Set();return {toggle:(c,on)=>on?s.add(c):s.delete(c),has:c=>s.has(c)};}
+let wakeOn=false,speaking=false,busy=false,stopping=false,sendInFlight=false,ready=true;
+const swWake={on:false},orb={classList:cls()},orbWrap={dataset:{}},
+  listenChip={classList:cls(),attrs:{},setAttribute(k,v){this.attrs[k]=v;}},listenChipText={textContent:''},
+  inp={dataset:{},placeholder:''};
+function setSw(sw,on){sw.on=on;}function restoreStatus(){}function setOrb(){}function kickFastSync(){}function setBusy(){}
+let flag=true;globalThis.pywebview={api:{is_agent_busy:async()=>({busy:false,speaking:false,listening:flag})}};
+(async()=>{
+  await syncBusy();
+  const a={sw:swWake.on,chip:listenChipText.textContent,live:listenChip.classList.has('live'),
+           pressed:listenChip.attrs['aria-pressed'],wake:orbWrap.dataset.wake};
+  flag=false;await syncBusy();
+  const b={sw:swWake.on,chip:listenChipText.textContent,pressed:listenChip.attrs['aria-pressed']};
+  console.log(JSON.stringify({a,b}));
+})();
+""")
+    f = tmp_path / "listen.js"
+    f.write_text(js, encoding="utf-8")
+    out = subprocess.run(["node", str(f)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout)
+    assert r["a"] == {"sw": True, "chip": "Listening: on", "live": True, "pressed": "true", "wake": "1"}
+    assert r["b"] == {"sw": False, "chip": "Listening: off", "pressed": "false"}
+
+
+def test_welcome_home_turns_listening_off_and_never_touches_the_setting(monkeypatch, capsys):
+    saved = {"enabled": True, "open_vscode": False, "listen_at_launch": True}
+    api = _welcome_api(monkeypatch, saved=saved)
+    api.speak = lambda *a, **k: None
+    stopped = []
+    api.wake_word_active = True
+    api.stop_wake_word_detection = lambda: (stopped.append(1),
+                                            setattr(api, "wake_word_active", False))
+    before = api.memory.rows["welcome_home"]
+    api.run_welcome_home("typed")
+    assert stopped == [1] and api.wake_word_active is False
+    assert api.memory.rows["welcome_home"] == before
+    assert "[Listen] off after Welcome home" in capsys.readouterr().out
+    assert api._listen_off_after_welcome() is False and stopped == [1]   # already off: nothing
+
+
+def test_old_saved_welcome_rows_with_unknown_keys_do_not_crash():
+    from core import greeting
+
+    s = greeting.settings_from_saved(json.dumps({"wake_words": ["mist"], "enabled": True,
+                                                 "wake": "on", "listen_at_launch": "yes"}))
+    assert s["enabled"] is True and "wake_words" not in s
+    assert greeting.settings_from_saved("not json")["listen_at_launch"] is False

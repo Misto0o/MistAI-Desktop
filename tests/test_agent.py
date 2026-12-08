@@ -56,12 +56,13 @@
 #   49. SKIP VERIFIED READ
 #   50. SKIP VERIFIED READ RUN
 #   51. SKIP VERIFIED READ TESTS
-#   52. DONE-TIME FILE CHECK
-#   53. REPEATED TOOL FAILURES
-#   54. VISION READ GUARD AND NATIVE CONTROL CONTEXT
-#   55. TASK PROGRESS SUMMARY, WRAP-UP NUDGE AND CONTINUE
-#   56. PROVIDER HEALTH
-#   57. REPLY COUNTER AND USER-WAIT TIMING
+#   52. LAUNCH WINDOW CHECK (API)
+#   53. DONE-TIME FILE CHECK
+#   54. REPEATED TOOL FAILURES
+#   55. VISION READ GUARD AND NATIVE CONTROL CONTEXT
+#   56. TASK PROGRESS SUMMARY, WRAP-UP NUDGE AND CONTINUE
+#   57. PROVIDER HEALTH
+#   58. REPLY COUNTER AND USER-WAIT TIMING
 # ============================================================
 
 """The agent loop: safety gates, repeats and the done check, loop cycles, batched steps, network failures, prompt rules, size and action playbook."""
@@ -2933,12 +2934,13 @@ STATES = {
 # then for the editor rule in PATHS AND FILES (hotkey ctrl+a, then type_text over the
 # selection, no delete), paid for by dropping the move/copy parenthetical that only
 # repeated the move_files / copy_files menu lines, then for the never-make-up-a-URL
-# rule saying a search result never shows that something is the user's own.
+# rule saying a search result never shows that something is the user's own, then for
+# done's menu line naming its spoken-line parameter (same length, 47 chars).
 PROMPT_HASHES = {
-    "plain": "2e1f51da8c8bcc0c1a0197bd729af71342feeadd9ed43291e5a297cdae23fa6e",
-    "project": "467777d277a0892efee8a3e4a4d7b4bc055fe1e74c1f3597f68ac8abe62db311",
-    "long-screen": "a5ddea8adae84b6de21ee8e44d8e44dd7058e1cbcb4254c1f1f5440057bf4fe8",
-    "hints-and-conversation": "c5ff8d3169a20927c95c0546bfa63dc60b310727c7048d188075e6b1f38fd082",
+    "plain": "72f36502b6217c121a20a739eb4abde020bfa1fef20a599cc3114fc8898f42a4",
+    "project": "3077e17d9f85d89b66d304e8b419fdc38d9b0a97baff25f5a628da6689dced0b",
+    "long-screen": "1b040c42750f4efde71043b71a955ce8e5b764f69ef37553a84b3952c6498730",
+    "hints-and-conversation": "07ad397f967c5a21cc33f685a091d591a272bd29148dbbc1f305e6a4929ad967",
 }
 PLAIN_LENGTH = 16597            # 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
@@ -3003,7 +3005,7 @@ def test_the_template_has_no_indentation_or_trailing_spaces():
     # Line breaks and list markers are kept.
     assert "\n- run_command <the command>: Run PowerShell" in text
     assert "\n1. run_command (PowerShell)" in text
-    assert "\n- done: End the task" in text
+    assert "\n- done <spoken line>: End" in text
 
 
 def test_interpolated_blocks_keep_their_own_layout():
@@ -3375,8 +3377,11 @@ def test_single_shot_fails_closed_to_planning(monkeypatch, reply):
 # SKIP VERIFIED READ RUN
 # ============================================================
 
-def _skip_verified_read_run(monkeypatch, script, results=None, in_front=True, gating=True):
-    """Scripted phase; returns the list of reads: "vision" or the lazy level."""
+def _skip_verified_read_run(monkeypatch, script, results=None, in_front=True, gating=True,
+                            checker=None, contexts=None):
+    """Scripted phase; returns the list of reads: "vision" or the lazy level.
+    checker: the api's launch_window_check (none by default); contexts: a list
+    that receives each step's screen context."""
     monkeypatch.setenv("MISTAI_VISION_GATING", "1" if gating else "0")
     monkeypatch.setenv("MISTAI_LAZY_VISION", "0")   # these tests pin a vision first read
     results = results or {}
@@ -3403,6 +3408,8 @@ def _skip_verified_read_run(monkeypatch, script, results=None, in_front=True, ga
         _resolve_path_placeholders=lambda p: p, speak=lambda _s: None,
         _foreground_process_matches=lambda app: in_front if not callable(in_front) else in_front(app),
     )
+    if checker is not None:
+        api.launch_window_check = checker
     monkeypatch.setattr("core.agent.requests.post", lambda *a, **k: SimpleNamespace(
         ok=True, status_code=200, json=lambda: {"response": next(replies)}))
     monkeypatch.setattr("core.agent.time.sleep", lambda _s: None)
@@ -3410,7 +3417,9 @@ def _skip_verified_read_run(monkeypatch, script, results=None, in_front=True, ga
     reads = []
     monkeypatch.setattr(loop, "_get_screen_context",
                         lambda lazy=False: reads.append(lazy or "vision") or "screen")
-    monkeypatch.setattr(loop, "_build_system", lambda *a, **k: "sys")
+    monkeypatch.setattr(loop, "_build_system",
+                        lambda g, s, ctx, *a, **k: (contexts.append(ctx)
+                                                    if contexts is not None else None) or "sys")
     assert loop._loop("t", "m", "none", "text", None)["success"]
     return reads
 
@@ -3500,6 +3509,122 @@ class TestSkipVerifiedRead:
         monkeypatch.setenv("MISTAI_SKIP_VERIFIED_READ", "0")
         _skip_verified_read_run(monkeypatch, [("open_app", "notepad")])
         assert "verified-read skip not taken (setting off)" in capsys.readouterr().out
+
+    # -- verified but kept behind: one raise, then the title check ----------------
+
+    @staticmethod
+    def _checker(label, title="Mozilla Firefox", calls=None):
+        """A launch_window_check that records the app it was asked about."""
+        calls = [] if calls is None else calls
+        return lambda app: calls.append(app) or (label, title)
+
+    @pytest.mark.parametrize("label", ["raised", "behind"])
+    def test_a_verified_launch_behind_uses_the_title_check(self, monkeypatch, capsys, label):
+        calls = []
+        reads = _skip_verified_read_run(monkeypatch, [("open_app", "firefox"), ("type_text", "hi")],
+                                        in_front=False, checker=self._checker(label, calls=calls))
+        assert reads == ["vision", 2, "vision"] and calls == ["firefox"]
+        out = capsys.readouterr().out
+        assert f"[Screen] launch check: {label} -> title check, no vision" in out
+        assert "[Screen] after a verified launch: title + Open apps, no vision" in out
+        assert "skip not taken" not in out and "Mozilla" not in out    # no title in the log
+
+    def test_behind_tells_the_model_where_the_window_is(self, monkeypatch):
+        contexts = []
+        _skip_verified_read_run(monkeypatch, [("open_app", "firefox"), ("type_text", "hi")],
+                                in_front=False, checker=self._checker("behind"),
+                                contexts=contexts)
+        noted = [c for c in contexts if "LAUNCH CHECK" in str(c)]
+        assert len(noted) == 1 and noted[0] == (
+            "screen\nLAUNCH CHECK: firefox's window \"Mozilla Firefox\" is open (found by "
+            "its process) but is not the window in front.")
+        assert contexts[-1] == "screen"                     # the next read has no note
+
+    def test_raised_adds_no_note(self, monkeypatch):
+        contexts = []
+        _skip_verified_read_run(monkeypatch, [("open_app", "firefox")], in_front=False,
+                                checker=self._checker("raised"), contexts=contexts)
+        assert not any("LAUNCH CHECK" in str(c) for c in contexts)
+
+    def test_no_window_keeps_vision_and_says_why(self, monkeypatch, capsys):
+        reads = _skip_verified_read_run(monkeypatch, [("open_app", "firefox")], in_front=False,
+                                        checker=self._checker("no window", ""))
+        assert reads == ["vision", "vision"]
+        out = capsys.readouterr().out
+        assert "[Screen] launch check: no window -> vision read" in out
+        assert "[Screen] verified-read skip not taken (not in front, no window)" in out
+
+    @pytest.mark.parametrize("results", [{"open_app": {"verified": None}},
+                                         {"open_app": {"confidence": 0.9}},
+                                         {"open_app": {"success": False}}])
+    def test_an_unverified_launch_is_never_title_checked(self, monkeypatch, results):
+        calls = []
+        assert _skip_verified_read_run(monkeypatch, [("open_app", "firefox")], results,
+                                       in_front=False,
+                                       checker=self._checker("raised", calls=calls)) == [
+            "vision", "vision"]
+        assert calls == []
+
+    def test_in_front_needs_no_check(self, monkeypatch):
+        calls = []
+        _skip_verified_read_run(monkeypatch, [("open_app", "notepad")],
+                                checker=self._checker("raised", calls=calls))
+        assert calls == []
+
+
+# ============================================================
+# LAUNCH WINDOW CHECK (API)
+# ============================================================
+
+# Api.launch_window_check: one switch_to_app, then the app's window by
+# process + title. tests/conftest.py stubs it for every test; the real
+# method is conftest.API_ORIGINALS["launch_window_check"].
+
+def _launch_check_api(states, switched=None):
+    from conftest import API_ORIGINALS
+    from core.api import Api
+
+    api = Api.__new__(Api)
+    api.last_result_text = "Opened firefox."
+    seq = list(states)
+
+    def switch(app):
+        if switched is not None:
+            switched.append(app)
+        api.last_result_text = "Switched to firefox"
+        return True
+
+    api.switch_to_app = switch
+    api.app_window_state = lambda app: seq.pop(0) if len(seq) > 1 else seq[0]
+    api._foreground_process_matches = lambda app: False
+    return api, API_ORIGINALS["launch_window_check"]
+
+
+@pytest.mark.parametrize("state, label", [
+    (("foreground", "Mozilla Firefox"), ("raised", "Mozilla Firefox")),
+    (("visible", "Mozilla Firefox"), ("behind", "Mozilla Firefox")),
+    (("visible", ""), ("no window", "")),            # no title to check
+    (("hidden", ""), ("no window", "")),
+    (("not_running", ""), ("no window", "")),
+])
+def test_launch_window_check_labels(state, label):
+    switched = []
+    api, check = _launch_check_api([state], switched)
+    assert check(api, "firefox") == label
+    assert switched == ["firefox"]                    # one restore through switch_to_app
+    assert api.last_result_text == "Opened firefox."  # the open_app result is kept
+
+
+def test_launch_window_check_never_raises_and_needs_an_app():
+    api, check = _launch_check_api([("visible", "x")])
+
+    def boom(app):
+        raise OSError("gone")
+
+    api.switch_to_app = boom
+    api.app_window_state = boom
+    assert check(api, "firefox") == ("no window", "")
+    assert check(api, "") == ("no window", "")
 
 
 # ============================================================

@@ -1825,8 +1825,8 @@ def test_page_hardcodes_no_mode_id_label_or_help():
     for word in (*ASK_BEFORE_SENDING_LABELS.values(), *ASK_BEFORE_SENDING_HELP.values(),
                  SEND_SWITCH_HELP, SEND_SWITCH_OFF_HELP, SEND_SWITCH_NEVER_NOTE):
         assert word not in HTML, word
-    assert ('<div class="toggle-row set-toggle"><span id="lbl-send">Ask me before sending a '
-            'message for you</span><div class="sw" id="sw-send"></div></div>') in HTML
+    row = HTML.split('data-label="Ask before sending messages"', 1)[1].split('id="sw-send"', 1)[0]
+    assert '<span class="set-name" id="lbl-send">Ask before sending</span>' in row
     js = _ask_before_sending_script()
     assert "pywebview.api.set_send_confirmation(!swSend.classList.contains('on'))" in js
     assert "get_ask_before_sending_options" not in js and "set_ask_before_sending" not in js

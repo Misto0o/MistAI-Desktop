@@ -15,6 +15,8 @@
 #   7. VOICE TURN TIMER
 #   8. WAKE CALIBRATION
 #   9. NOISE RECALIBRATION POLICY
+#   10. SPOKEN ANSWER BUDGET
+#   11. NARRATION BUDGET
 # ============================================================
 
 """
@@ -179,6 +181,14 @@ class NeuralTTS:
         # Bumped by interrupt(); an utterance whose generation is older than
         # the current one is dropped (even if its synthesis already finished).
         self._generation = 0
+        # Narration (say_narration) is the one kind of speech that a more
+        # important line cuts (cut_narration): its queue items carry a third
+        # field, their enqueue number; every narration item numbered up to
+        # _narration_cut_seq is skipped, and _current_narration says the
+        # utterance now being spoken is one. All three under _cv.
+        self._seq = 0
+        self._narration_cut_seq = 0
+        self._current_narration = False
         # sounddevice.stop() is process-global. This flag is deliberately
         # narrower than `speaking`: it is set only while *our* sounddevice
         # playback is active, never while text is queued or being synthesized.
@@ -264,6 +274,51 @@ class NeuralTTS:
             self._outstanding += 1
         self._q.put((gen, text))
 
+    def say_narration(self, text):
+        """Queue ``text`` as narration: spoken like say(), but dropped (or
+        cut off mid-word) by the next cut_narration()."""
+        if not text:
+            return
+        with self._cv:
+            gen = self._generation
+            self._seq += 1
+            seq = self._seq
+            self._outstanding += 1
+        self._q.put((gen, text, seq))
+
+    def cut_narration(self):
+        """Drop queued narration and cut off narration now playing; other
+        queued speech keeps its place. Returns how many lines were cut."""
+        with self._cv:
+            self._narration_cut_seq = self._seq
+            current = self._current_narration
+            with self._q.mutex:
+                items = list(self._q.queue)
+                keep = [it for it in items if len(it) < 3]
+                dropped = len(items) - len(keep)
+                if current:
+                    # The playing one is stopped by its generation: re-stamp
+                    # what stays queued so only that utterance goes stale.
+                    self._generation += 1
+                    keep = [(self._generation,) + tuple(it[1:]) for it in keep]
+                self._q.queue.clear()
+                self._q.queue.extend(keep)
+            self._outstanding = max(0, self._outstanding - dropped)
+            playing = current and self._sounddevice_playing.is_set()
+            self._cv.notify_all()
+        if current:
+            try:
+                if sd is not None and playing:
+                    sd.stop(ignore_errors=True)
+            except Exception:
+                pass
+            try:
+                if self._engine is not None and getattr(self, "_fallback_speaking", False):
+                    self._engine.stop()
+            except Exception:
+                pass
+        return dropped + int(current)
+
     def interrupt(self):
         """Drop queued speech and abort the utterance currently playing."""
         with self._cv:
@@ -294,14 +349,21 @@ class NeuralTTS:
 
     def _worker(self):
         while True:
-            gen, text = self._q.get()
+            item = self._q.get()
+            gen, text = item[0], item[1]
             try:
+                with self._cv:
+                    narration = len(item) > 2
+                    if narration and item[2] <= getattr(self, "_narration_cut_seq", 0):
+                        continue                      # cut while it was queued
+                    self._current_narration = narration
                 self._speak_one(gen, text)
             except Exception as e:
                 self.dropped = getattr(self, "dropped", 0) + 1
                 print(f"[TTS] Utterance dropped ({type(e).__name__})")
             finally:
                 with self._cv:
+                    self._current_narration = False
                     self._outstanding = max(0, self._outstanding - 1)
                     if self._outstanding == 0:
                         self.finished_at = time.monotonic()
@@ -558,6 +620,10 @@ class VoiceTimer:
         with self._lock:
             return self._label if self._t0 is not None else ""
 
+    def now(self):
+        """The timer's clock (a press is stamped with it before its turn starts)."""
+        return self._clock()
+
     def start(self, label, t0=None):
         with self._lock:
             self._label = label
@@ -672,3 +738,274 @@ class WakeCalibration:
             if self._failures >= self.max_failures:
                 self._forced = f"{self.max_failures} untranscribed clips"
                 self._failures = 0
+
+
+# ============================================================
+# SPOKEN ANSWER BUDGET
+# ============================================================
+# Settings > Voice & Listening "How Mist speaks" (user_profile speech_level):
+#   quiet  = answers are shown, not spoken (questions, confirmations, errors
+#            and the Welcome home greeting still speak: they never come here
+#            as answers),
+#   brief  = about 20 words (the default),
+#   normal = about 45 words,
+#   full   = the whole answer, exactly as before.
+# Pure text in, text out: the FULL answer always stays in the chat and the
+# answer panel; only what is said changes. Whole sentences that fit are kept;
+# a first sentence longer than the budget is cut at a clause boundary. URLs,
+# file paths and list items are never spoken: a short pointer is said instead.
+
+import re as _re
+
+SPEECH_LEVELS = ("quiet", "brief", "normal", "full")
+SPEECH_LEVEL_DEFAULT = "brief"
+SPEECH_LEVEL_KEY = "speech_level"                 # the user_profile row
+SPEECH_WORD_BUDGET = {"brief": 20, "normal": 45}
+SPEECH_LEVEL_HINT = "Full answers always appear on screen."
+POINTER_LINKS = "I put the links on screen."
+POINTER_LIST = "I put the list on screen."
+POINTER_DETAILS = "The details are on screen."
+CLAUSE_MIN_WORDS = 4          # a clause cut never leaves fewer words than this
+
+_URL_RX = _re.compile(r"(?i)\b(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|io|dev|"
+                      r"edu|gov|co|ai|app|me|uk|de)(?:/\S*)?\b")
+_PATH_RX = _re.compile(r"(?i)(?:\b[a-z]:[\\/]|\\\\[\w.$-]+\\|~[\\/]|%\w+%[\\/]|(?:^|\s)/[\w.-]+/[\w./-]+"
+                       r"|\{(?:desktop|documents|downloads|home)\}[\\/])")
+_ITEM_RX = _re.compile(r"^\s*(?:[-*\u2022\u25e6]|\d{1,2}[.)])\s+\S")
+_INLINE_ITEMS_RX = _re.compile(r"(?:^|\s)\d{1,2}[.)]\s+\S")
+_MARKUP_RX = _re.compile(r"\*\*|__|`+|^#+\s*", _re.M)
+_SENTENCE_END_RX = _re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[\"'(\[]?[A-Z0-9])")
+_CLAUSE_RX = _re.compile(r"[,;:]\s|\s[-\u2013\u2014]\s|\s(?=(?:and|but|so|which|because|while|"
+                         r"although|though|then)\s)")
+
+
+def speech_level_from_saved(raw):
+    """The saved level, or the default for anything missing or unknown."""
+    value = str(raw or "").strip().lower()
+    return value if value in SPEECH_LEVELS else SPEECH_LEVEL_DEFAULT
+
+
+def _words(text):
+    return len(str(text or "").split())
+
+
+def _sentences(text):
+    """(sentence, kind) pieces of ``text`` in order; kind is "text", "item"
+    (a list line), "link" (holds a URL) or "path" (holds a file path)."""
+    out = []
+    for line in str(text or "").splitlines():
+        line = _MARKUP_RX.sub("", line).strip()
+        if not line:
+            continue
+        if _ITEM_RX.match(line):
+            out.append((line, "link" if _URL_RX.search(line) else "item"))
+            continue
+        for piece in _SENTENCE_END_RX.split(line):
+            piece = piece.strip()
+            if not piece:
+                continue
+            kind = ("link" if _URL_RX.search(piece) else "path" if _PATH_RX.search(piece)
+                    else "item" if len(_INLINE_ITEMS_RX.findall(piece)) >= 2 else "text")
+            out.append((piece, kind))
+    return out
+
+
+def _close(sentence):
+    """A sentence that ends like one (a lead-in's colon becomes a full stop)."""
+    s = sentence.rstrip().rstrip(",;:-\u2013\u2014").rstrip()
+    return s if s[-1:] in ".!?" else s + "."
+
+
+def _clause_cut(sentence, budget):
+    """The longest start of ``sentence`` that ends at a clause boundary and
+    fits ``budget`` words (at least CLAUSE_MIN_WORDS); else its first
+    ``budget`` words (no boundary to cut at)."""
+    best = None
+    for m in _CLAUSE_RX.finditer(sentence):
+        head = sentence[:m.start()].strip()
+        n = _words(head)
+        if n > budget:
+            break
+        if n >= CLAUSE_MIN_WORDS:
+            best = head
+    if best is None:
+        best = " ".join(sentence.split()[:budget])
+    return _close(best)
+
+
+def spoken_answer(text, level, short=None, kind="answer"):
+    """What Mist says for an answer ``text`` at ``level`` ("" = nothing).
+    ``short`` is the model's own spoken line (done's parameter), used instead
+    of ``text`` when it has one; ``kind`` "error" still speaks when quiet
+    (at the brief budget). Full returns ``text`` unchanged."""
+    level = speech_level_from_saved(level)
+    text = str(text or "").strip()
+    if level == "full" or not text:
+        return text
+    if level == "quiet":
+        if kind != "error":
+            return ""
+        level = "brief"
+    budget = SPEECH_WORD_BUDGET[level]
+    source = str(short or "").strip() or text
+    pieces = _sentences(source)
+    kinds = {k for _, k in pieces}
+    if source is not text:
+        kinds |= {k for _, k in _sentences(text)}     # the full answer's links/lists
+    pointer = (POINTER_LINKS if "link" in kinds else POINTER_LIST if "item" in kinds
+               else POINTER_DETAILS if "path" in kinds else "")
+    room = budget - (_words(pointer) if pointer else 0)
+    said = []
+    for sentence, k in pieces:
+        if k != "text":
+            continue                                   # never spoken: the pointer covers it
+        sentence = _close(sentence)
+        n = _words(sentence)
+        used = sum(_words(s) for s in said)
+        if used + n <= room:
+            said.append(sentence)
+            continue
+        if not said:
+            said.append(_clause_cut(sentence, max(CLAUSE_MIN_WORDS, room)))
+        break
+    if pointer:
+        said.append(pointer)
+    return " ".join(said).strip()
+
+
+# ============================================================
+# NARRATION BUDGET
+# ============================================================
+# Everything Mist says that is not an answer, a question, a confirmation, an
+# error or the Welcome home greeting is narration: a status line from an
+# action handler ("Navigating to ...", "Browser closed"), the "On it."
+# acknowledgement, the "Still working." heartbeat, "Resuming ...". The same
+# speech level decides it (NarrationGate):
+#   quiet  = never spoken,
+#   brief  = only one start line ("On it.") of a task expected to be long,
+#   normal = major steps only, at most one line per NARRATION_GAP_S, never
+#            the same line twice in a task, cut to NARRATION_MAX_WORDS,
+#   full   = every line, word for word, as before.
+# Below Full nothing Mist says carries a URL, a file path or a long
+# identifier (speakable): the site name, the file name or a pointer to the
+# screen is said instead. Narration is cut off by any more important line
+# (NeuralTTS.cut_narration). Pure: text and numbers in, text out.
+
+NARRATION_GAP_S = 8.0          # normal: at most one narration line this often
+NARRATION_MAX_WORDS = 12       # normal: a narration line is cut to this
+ID_MAX_CHARS = 20              # a longer unbroken token is an identifier
+POINTER_PAGE = "the page on screen"
+POINTER_FILE = "the file on screen"
+POINTER_ITEM = "the item on screen"
+
+_SPEAK_URL_RX = _re.compile(r"(?i)\b(?:https?://|www\.)[^\s'\"<>]+|(?<![\w@.-])(?:[a-z0-9-]+\.)+(?:com|"
+                            r"org|net|io|dev|edu|gov|co|ai|app|me|uk|de|tv|be)\b(?:/[^\s'\"<>]*)?")
+_PATH_START = (r"(?:\b[a-z]:[\\/]|\\\\|~[\\/]|%\w+%[\\/]|\{(?:desktop|documents|downloads|home)\}[\\/]"
+               r"|(?<![\w.])/(?=[\w.-]+/))")
+_QUOTED_PATH_RX = _re.compile(r"(?i)(?<=[\"'])" + _PATH_START + r"[^\"'\n]*(?=[\"'])")
+# A folder name with a space ("C:\Users\me\Secret Plans\x.txt") continues the
+# path when the next word carries a separator.
+_SPEAK_PATH_RX = _re.compile(r"(?i)" + _PATH_START + r"[^\s'\"<>|]*(?:\s+[^\s'\"<>|\\/]+[\\/][^\s'\"<>|]*)*")
+_ID_RX = _re.compile(r"[^\s'\"()\[\],;:!?]+")
+_MIXED_ID_RX = _re.compile(r"^(?=.*\d)(?=.*[a-z])[\w=+-]{8,}$", _re.I)
+_SUBDOMAINS = {"www", "m", "en", "mobile", "web", "app", "accounts", "mail"}
+_SLD = {"co", "com", "org", "net", "ac", "gov", "edu"}
+
+
+def site_name(url):
+    """The site's name for speech: "https://en.wikipedia.org/wiki/X" ->
+    "Wikipedia"; "" when no host can be read."""
+    host = _re.sub(r"(?i)^[a-z]+://", "", str(url or "")).split("/")[0].split("?")[0]
+    host = host.split("@")[-1].split(":")[0].strip(".").lower()
+    labels = [x for x in host.split(".") if x]
+    if len(labels) < 2:
+        return ""
+    labels = labels[:-1]                                   # the TLD
+    if len(labels) > 1 and labels[-1] in _SLD:
+        labels = labels[:-1]                               # co.uk, com.au
+    name = next((x for x in reversed(labels) if x not in _SUBDOMAINS), labels[-1])
+    return name[:1].upper() + name[1:] if name.isalpha() else ""
+
+
+def _is_identifier(token):
+    t = token.strip(".")
+    return (len(t) > ID_MAX_CHARS or bool(_MIXED_ID_RX.match(t))
+            or bool(_re.fullmatch(r"\d{7,}", t)))
+
+
+def _file_name(path):
+    name = _re.split(r"[\\/]", path.rstrip("\\/.,"))[-1]
+    stem = name.rsplit(".", 1)[0] if "." in name[1:] else name
+    stem = _re.sub(r"[_-]+", " ", stem).strip()
+    if not stem or len(stem) > ID_MAX_CHARS or _is_identifier(stem.replace(" ", "")):
+        return POINTER_FILE
+    return stem
+
+
+def speakable(text):
+    """``text`` with every URL, file path and long identifier replaced by
+    something worth saying (site name, file name or a screen pointer)."""
+    text = str(text or "")
+    if not text.strip():
+        return ""
+    text = _SPEAK_URL_RX.sub(lambda m: site_name(m.group(0)) or POINTER_PAGE, text)
+    text = _QUOTED_PATH_RX.sub(lambda m: _file_name(m.group(0)), text)
+    text = _SPEAK_PATH_RX.sub(lambda m: _file_name(m.group(0)), text)
+    text = _ID_RX.sub(lambda m: POINTER_ITEM if _is_identifier(m.group(0)) else m.group(0), text)
+    return " ".join(text.split())
+
+
+class NarrationGate:
+    """Decides one task's narration (reset() at each task start). decide()
+    returns (what to say, label); "" = nothing. Labels (logged, content-free):
+    full | said | start | quiet | brief | minor | repeat | rate."""
+
+    def __init__(self, gap_s=NARRATION_GAP_S):
+        self.gap_s = gap_s
+        self._lock = threading.Lock()       # the heartbeat timer and the agent both narrate
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self._last_at = None
+            self._said = set()
+            self._started = False
+
+    def decide(self, *args, **kwargs):
+        with self._lock:
+            return self._decide(*args, **kwargs)
+
+    def _decide(self, text, level, now, major=True, start=False, long_task=False, key=None):
+        """``key`` names the step for the repeat rule (default: the line
+        itself); ``start`` marks a task's opening line, which Brief says only
+        when ``long_task``."""
+        level = speech_level_from_saved(level)
+        text = " ".join(str(text or "").split())
+        if not text:
+            return "", "empty"
+        if level == "full":
+            return text, "full"
+        if level == "quiet":
+            return "", "quiet"
+        said = speakable(text)
+        if _words(said) > NARRATION_MAX_WORDS:
+            said = _clause_cut(said, NARRATION_MAX_WORDS)
+        if level == "brief":
+            if not (start and long_task) or self._started:
+                return "", "brief"
+            self._started = True
+            self._last_at = now
+            self._said.add(str(key or said).lower())
+            return said, "start"
+        if not major:
+            return "", "minor"
+        key = str(key or said).lower()
+        if key in self._said:
+            return "", "repeat"
+        if self._last_at is not None and now - self._last_at < self.gap_s:
+            return "", "rate"
+        self._said.add(key)
+        self._last_at = now
+        if start:
+            self._started = True
+        return said, "said"

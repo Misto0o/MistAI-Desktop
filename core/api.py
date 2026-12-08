@@ -53,6 +53,15 @@ import speech_recognition as sr
 
 from .agent import NOT_VISIBLE_ON_SCREEN, AgentLoop, CONTINUE_MARK, CONTINUE_OFFER
 from .config import (
+    TALK_SHORTCUT_DEFAULT,
+    TALK_SHORTCUT_HINT,
+    TALK_SHORTCUT_KEY,
+    TALK_SHORTCUT_OFF,
+    parse_shortcut,
+    saved_shortcut,
+    shortcut_label,
+    shortcut_vk,
+    validate_shortcut,
     WAKE_CLIPS_LOG_EVERY,
     app_note,
     BROWSER_NOTE,
@@ -94,7 +103,6 @@ from .config import (
     search_url,
     STATUS_URL,
     TRACKED_APPS,
-    WAKE_WORDS,
     announce_verbose_logs,
     ask_before_sending_choice,
     blocked_page_reason,
@@ -103,7 +111,6 @@ from .config import (
     confirm_listen_profile,
     confirm_reminimize_enabled,
     esc,
-    fuzzy_wake,
     wake_clip_dir,
     wake_clips_enabled,
     is_secret_file,
@@ -118,7 +125,6 @@ from .config import (
     restore_after_task_enabled,
     secret_output_reason,
     step_param_for_log,
-    strip_wake_prefix,
     task_ack_enabled,
     trace_reads_enabled,
     uia_first_enabled,
@@ -137,7 +143,10 @@ from .floating_orb import signal_scope, waiting_scope
 from .memory import Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS
 from .screen import WindowWatch, CohereVision
 from .tools import ToolRegistry, command_timeout, RUN_COMMAND_MAX_TIMEOUT_S
+from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
 from .tts import NeuralTTS, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
+from .tts import (SPEECH_LEVEL_HINT, SPEECH_LEVEL_KEY, SPEECH_LEVELS, SPEECH_WORD_BUDGET,
+                  NarrationGate, speakable, speech_level_from_saved, spoken_answer)
 from .workspace import Workspace
 
 # ============================================================
@@ -208,6 +217,19 @@ HEARTBEAT_POLL_SECONDS = 1  # recheck interval while Mist is speaking or listeni
 # What _listen_once(ptt=True) returns when a second press stopped the listen
 # before any speech: the turn ends quietly, with no recognition call.
 _PTT_CANCELLED = object()
+
+# Page updates (Api._notify_js) run on their own thread. Captured at import:
+# tests replace threading.Thread to run turns inline, never this sender.
+_REAL_THREAD = threading.Thread
+_JS_SENDER_LOCK = threading.Lock()
+_JS_LABEL_RX = re.compile(r"\s*([A-Za-z_$][\w$.]*)\s*\(")
+
+
+def js_label(js):
+    """The page function a script calls ("handleListenState"), else "script".
+    Never its arguments (heard words, replies)."""
+    m = _JS_LABEL_RX.match(str(js or ""))
+    return m.group(1)[:40] if m else "script"
 
 
 # ============================================================
@@ -736,7 +758,7 @@ class BrowserActionsMixin:
                     f"{excerpt}"
                 )
             self.last_result_text = self._browser_note(self.last_result_text) + self._elements_block()
-            self.speak(f"Navigating to {url}")
+            self.speak_narration(f"Navigating to {url}", major=True)
             return True
         except Exception as e:
             self._browser_failed("browser_navigate", self._browser_failure_kind(e))
@@ -771,7 +793,7 @@ class BrowserActionsMixin:
                     )
                 self.last_result_text = (self._browser_note(self.last_result_text)
                                          + self._elements_block())
-                self.speak(f"Searching for {param}")
+                self.speak_narration(f"Searching for {param}", major=True)
                 return True
         except Exception as e:
             self._browser_failed("browser_search", self._browser_failure_kind(e))
@@ -789,7 +811,7 @@ class BrowserActionsMixin:
         try:
             self.browser.close()
             self.last_result_text = "Browser closed"
-            self.speak("Browser closed")
+            self.speak_narration("Browser closed")
             return True
         except Exception as e:
             self._browser_failed("browser_close", self._browser_failure_kind(e))
@@ -1063,7 +1085,7 @@ class SystemActionsMixin:
 
     def _act_brightness_get(self):
         if not self.enhanced_available:
-            self.speak("Brightness control isn't available.")
+            self.speak_narration("Brightness control isn't available.")
             return False
         level = self.screen_control.get_brightness()
         self.last_result_text = (
@@ -1071,12 +1093,12 @@ class SystemActionsMixin:
             if level is not None
             else "Could not read brightness"
         )
-        self.speak(self.last_result_text)
+        self.speak_narration(self.last_result_text)
         return level is not None
 
     def _act_brightness_set(self, param):
         if not self.enhanced_available:
-            self.speak("Brightness control isn't available.")
+            self.speak_narration("Brightness control isn't available.")
             return False
         try:
             level = int(param)
@@ -1084,7 +1106,7 @@ class SystemActionsMixin:
             self.last_result_text = (
                 f"Brightness set to {level}%" if ok else "Could not set brightness"
             )
-            self.speak(self.last_result_text)
+            self.speak_narration(self.last_result_text)
             return ok
         except Exception:
             return False
@@ -1094,12 +1116,12 @@ class SystemActionsMixin:
             return self.screenshot_to_file(param or "screenshot.png")
         path = self.screen_control.take_screenshot(param if param else "screenshot.png")
         self.last_result_text = f"Screenshot saved to {path}" if path else "Screenshot failed"
-        self.speak("Screenshot saved" if path else "Screenshot failed")
+        self.speak_narration("Screenshot saved" if path else "Screenshot failed")
         return bool(path)
 
     def _act_schedule_reminder(self, param):
         if not self.enhanced_available or not self.task_scheduler:
-            self.speak("Scheduling module isn't available.")
+            self.speak_narration("Scheduling module isn't available.")
             return False
         try:
             parts = param.split("|", 1)
@@ -1112,7 +1134,7 @@ class SystemActionsMixin:
 
             self.task_scheduler.schedule_once(seconds, _fire)
             self.last_result_text = f"Scheduled reminder '{text}' in {seconds}s"
-            self.speak(f"I'll remind you about '{text}' in {seconds} seconds")
+            self.speak_narration(f"I'll remind you about '{text}' in {seconds} seconds")
             return True
         except Exception as e:
             print(f"[Schedule] Error: {e}")
@@ -1167,7 +1189,7 @@ class WindowActionsMixin:
     def _act_window_op(self, method_name, param):
         if not self.enhanced_available:
             self.last_result_text = "Window management module isn't available."
-            self.speak(self.last_result_text)
+            self.speak_narration(self.last_result_text)
             return False
         fn = getattr(self.window_mgr, method_name)
         ok = fn(param)
@@ -1176,7 +1198,7 @@ class WindowActionsMixin:
             if ok
             else f"Could not find window: {param}"
         )
-        self.speak(self.last_result_text)
+        self.speak_narration(self.last_result_text)
         return ok
 
     def _act_window_activate(self, param):
@@ -1185,7 +1207,7 @@ class WindowActionsMixin:
         One retry compares normalized titles (dashes, trailing separators)."""
         if not self.enhanced_available:
             self.last_result_text = "Window management module isn't available."
-            self.speak(self.last_result_text)
+            self.speak_narration(self.last_result_text)
             return False
         win = None
         try:
@@ -1196,7 +1218,7 @@ class WindowActionsMixin:
         hwnd = getattr(win, "_hWnd", None)
         if not hwnd:
             self.last_result_text = f"Could not find window: {param}"
-            self.speak(self.last_result_text)
+            self.speak_narration(self.last_result_text)
             return False
         title = (getattr(win, "title", "") or "")[:40]
         ok, reason = self._focus_hwnd(hwnd)
@@ -1204,7 +1226,7 @@ class WindowActionsMixin:
             f"Activate Window: {title}" if ok
             else f"Found window '{title}' but could not bring it to the front: {reason}"
         )
-        self.speak(self.last_result_text)
+        self.speak_narration(self.last_result_text)
         return ok
 
 # ============================================================
@@ -1574,6 +1596,9 @@ class WindowActionsMixin:
 WELCOME_BUSY_SPEECH = "I'm working on a task right now. Say it again when I'm done."
 WELCOME_WAIT_CLAP_SPEECH = ("Require clap and phrase is on: clap twice within a few "
                             "seconds to start Welcome home.")
+# "Require clap AND phrase": a clap whose window ended without the phrase
+# (shown once per session in the chat, not spoken).
+WELCOME_CLAP_ONLY_NOTE = "Heard the clap but not the phrase"
 WELCOME_CACHE_S = 2.0              # the wake loop re-reads the settings at most this often
 WORK_NOTES_POLL_S = 20.0           # how often the recorder looks for VS Code in front
 WORK_NOTES_SAVE_S = 300.0          # ...and saves at most this often (sooner on a new project)
@@ -1711,9 +1736,34 @@ class WelcomeHomeActionsMixin:
             other = "phrase" if half == "clap" else "clap"
             print(f"[WelcomeHome] waiting for the {other} ({half} via {source}, "
                   f"{gate.combo_s:.0f}s)")
+            if half == "clap":
+                delay = max(0.0, at + gate.combo_s - now) + greeting.COMBO_EXPIRE_GRACE_S
+                self._welcome_after(delay, lambda: self._welcome_combo_expired(gate, at))
         elif combo:
             print(f"[WelcomeHome] clap and phrase {secs:.1f}s apart: running via {source}")
         return decision, token
+
+    def _welcome_after(self, delay, fn):
+        """Run ``fn`` once after ``delay`` seconds (a daemon timer)."""
+        t = threading.Timer(delay, fn)
+        t.daemon = True
+        t.start()
+
+    def _welcome_combo_expired(self, gate, at):
+        """A clap's window ended with no phrase: one log line every time, and
+        the first time this session a short chat line (never spoken)."""
+        try:
+            if not gate.expire("clap", at):
+                return False                    # a run, or a newer clap, took it
+            print(f"[WelcomeHome] phrase not heard within {gate.combo_s:.0f}s "
+                  "(clap only), no run")
+            if not self.__dict__.get("_clap_only_noted"):
+                self.__dict__["_clap_only_noted"] = True
+                self._notify_js(f'handleSystemNote("{esc(WELCOME_CLAP_ONLY_NOTE)}")')
+            return True
+        except Exception as e:
+            print(f"[WelcomeHome] clap window check failed ({type(e).__name__})")
+            return False
 
     def _welcome_gate_cancel(self, token):
         gate = self.__dict__.get("_welcome_gate_state")
@@ -1750,6 +1800,7 @@ class WelcomeHomeActionsMixin:
             return {"success": True, "steps": 0, "error": "",
                     "command": {"action": "done", "parameter": "", "speech": ""}}
         try:
+            self._listen_off_after_welcome()
             settings = self._welcome_settings(fresh=True) or greeting.settings_from_saved(None)
             notes = self._welcome_recap_notes()
             recap = greeting.recap_text(notes)
@@ -1770,6 +1821,24 @@ class WelcomeHomeActionsMixin:
                     "command": {"action": "done", "parameter": "", "speech": chat}}
         finally:
             running.release()
+
+    # ------------------------------------------------------------
+    # LISTENING OFF AFTER THE GREETING
+    # ------------------------------------------------------------
+
+    def _listen_off_after_welcome(self):
+        """The routine ran (any source): runtime listening goes off if it was
+        on. The saved "Start listening when MistAI starts" is never touched,
+        so the next launch follows it again. Off already = nothing."""
+        if not getattr(self, "wake_word_active", False):
+            return False
+        try:
+            self.stop_wake_word_detection()
+        except Exception as e:
+            print(f"[Listen] could not turn off ({type(e).__name__})")
+            return False
+        print("[Listen] off after Welcome home")
+        return True
 
     def _welcome_trigger(self, source, kind="preset", heard_at=None):
         """A spoken (wake loop) or clap trigger: through _welcome_gate (a
@@ -1894,10 +1963,55 @@ class WelcomeHomeActionsMixin:
             self._on_clap(hit)
         return hit
 
+    # ------------------------------------------------------------
+    # INPUT CLIPPING
+    # ------------------------------------------------------------
+    # greeting.ClipWatch over the peaks of detected claps and listen clips
+    # (dBFS numbers only). Repeated full-scale peaks log one line when it
+    # starts and when it stops (counts only) and show greeting.CLIP_HINT
+    # under Settings > Voice & Listening (get_input_clipping).
+
+    def _clip_watch(self):
+        w = self.__dict__.get("_clip_watch_state")
+        if w is None:
+            w = self.__dict__["_clip_watch_state"] = greeting.ClipWatch()
+        return w
+
+    def _note_input_peak(self, peak_db, source):
+        """One measured peak (``source`` "clap" or "clip"). Never raises."""
+        try:
+            watch = self._clip_watch()
+            change = watch.note(peak_db, source)
+            if change:
+                hits, seen, per = watch.counts()
+                by = ", ".join(f"{k} {v}" for k, v in sorted(per.items())) or "none"
+                print(f"[Mic] input clipping {'detected' if change == 'on' else 'stopped'}: "
+                      f"{hits} of the last {seen} peaks at full scale (session: {by})")
+        except Exception:
+            pass
+
+    def _note_audio_peak(self, audio, source="clip"):
+        """The peak of a recognizer AudioData clip, noted (never raises)."""
+        try:
+            import audioop
+
+            width = audio.sample_width
+            self._note_input_peak(greeting.peak_dbfs(audioop.max(audio.frame_data, width),
+                                                     width), source)
+        except Exception:
+            pass
+
+    def get_input_clipping(self):
+        """Settings > Voice & Listening: the clipping hint, or "" when the
+        input is fine."""
+        clipping = bool(self._clip_watch().clipping)
+        return {"clipping": clipping, "hint": greeting.CLIP_HINT if clipping else ""}
+
     def _on_clap(self, hit):
         """A double clap was heard: the same routine as the phrase, unless a
         task runs. Numbers only in the log."""
         print(f"[Clap] detected peak={hit.get('peak_db', 0):.1f}dBFS gap={hit.get('gap', 0):.2f}s")
+        self._note_input_peak(hit.get("peak_db"), "clap")
         lock = getattr(self, "_agent_lock", None)
         if lock is not None and lock.locked():
             print("[Clap] ignored (task running)")
@@ -2333,6 +2447,8 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             "stop_requested": self._stop_requested.is_set(),
             # Mist's voice is playing (the page's orb shows "speaking").
             "speaking": bool(getattr(getattr(self, "tts", None), "speaking", False)),
+            # Runtime listening (the one flag the switch, chip and orb show).
+            "listening": bool(getattr(self, "wake_word_active", False)),
         }
 
     def stop_current_task(self):
@@ -2370,21 +2486,133 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         self._notify_js(f'handleTtsError("{esc(self.last_tts_error)}")')
 
     def speak(self, text, interrupt=False):
+        """Say a line that must be heard: a question, a confirmation, an
+        error, the Welcome home greeting, or an answer already cut by
+        speak_answer. Narration still playing or queued is cut first, so it
+        never delays or overlaps this line; below Full, URLs, paths and long
+        identifiers are replaced by something worth saying (speakable)."""
         if not text:
             return
         self._last_spoke_at = time.monotonic()  # the heartbeat counts from here
         if self.captions_enabled and self.caption_window:
             self.caption_window.show_speech(text, 8)
-        self.tts.say(text, interrupt=interrupt)
+        if not interrupt:
+            self._cut_narration()
+        said = text if self.speech_level() == "full" else (speakable(text) or text)
+        self.tts.say(said, interrupt=interrupt)
 
     speak_now = speak
+
+    def _cut_narration(self):
+        cut = getattr(getattr(self, "tts", None), "cut_narration", None)
+        if not callable(cut):
+            return
+        try:
+            n = cut()
+        except Exception as e:
+            print(f"[Narration] cut failed ({type(e).__name__})")
+            return
+        if isinstance(n, int) and n > 0:
+            print(f"[Narration] cut {n} line(s) for a more important one")
+
+    def speak_narration(self, text, major=False, start=False, long_task=False, key=None):
+        """Say a narration/status line at the speech level (tts NARRATION
+        BUDGET): Quiet never, Brief only a long task's start line, Normal
+        major lines rate-limited and never repeated, Full as before. It goes
+        on the TTS narration channel, which any speak() cuts off. Returns
+        what was said ("" = nothing). Logs labels only."""
+        gate = self.__dict__.get("_narration_gate")
+        if gate is None:
+            gate = self.__dict__.setdefault("_narration_gate", NarrationGate())
+        level = self.speech_level()
+        now = time.monotonic()
+        said, label = gate.decide(text, level, now, major=major, start=start,
+                                  long_task=long_task, key=key)
+        if level != "full":
+            print(f"[Narration] {level}: {'said' if said else 'not said'} ({label})")
+        if not said:
+            return ""
+        say = getattr(getattr(self, "tts", None), "say_narration", None)
+        if not callable(say):
+            self.speak(said)             # a stand-in engine with no narration channel
+            return said
+        self._last_spoke_at = now
+        if getattr(self, "captions_enabled", False) and getattr(self, "caption_window", None):
+            self.caption_window.show_speech(said, 8)
+        say(said)
+        return said
+
+    def _reset_narration(self):
+        """A new task: its own rate limit, repeat memory and start line."""
+        gate = self.__dict__.get("_narration_gate")
+        if gate is not None:
+            gate.reset()
+
+    # ------------------------------------------------------------
+    # HOW MUCH MIST SPEAKS
+    # ------------------------------------------------------------
+    # Settings "How Mist speaks" (user_profile speech_level, default brief).
+    # Only answers come through speak_answer (a done speech, a chat reply,
+    # an unfinished task's summary); questions, confirmations, errors and the
+    # Welcome home greeting call speak() and are always said. The full text
+    # stays on screen whatever is said. Logs word counts only.
+
+    def speech_level(self):
+        """The saved level ("quiet" | "brief" | "normal" | "full"); the
+        default when there is no database or the row is unreadable."""
+        memory = getattr(self, "memory", None)
+        try:
+            raw = memory.get_profile(SPEECH_LEVEL_KEY, "") if memory is not None else ""
+        except Exception:
+            raw = ""
+        return speech_level_from_saved(raw)
+
+    def get_speech_level(self):
+        level = self.speech_level()
+        return {"level": level, "levels": list(SPEECH_LEVELS), "hint": SPEECH_LEVEL_HINT,
+                "budgets": dict(SPEECH_WORD_BUDGET)}
+
+    def set_speech_level(self, level):
+        value = str(level or "").strip().lower()
+        if value not in SPEECH_LEVELS:
+            return dict(self.get_speech_level(), success=False,
+                        error="Choose Quiet, Brief, Normal or Full.")
+        try:
+            self.memory.set_profile(SPEECH_LEVEL_KEY, value)
+        except Exception as e:
+            print(f"[Speech] level not saved ({type(e).__name__})")
+            return dict(self.get_speech_level(), success=False, error="Could not save this setting")
+        print(f"[Speech] level set: {value}")
+        return dict(self.get_speech_level(), success=True)
+
+    def speech_budget_note(self):
+        """The one-line note for the task's first message (Brief/Normal
+        only; Quiet and Full need no spoken line): "" when none."""
+        level = self.speech_level()
+        if level not in SPEECH_WORD_BUDGET:
+            return ""
+        return (f"[Spoken reply: at most {SPEECH_WORD_BUDGET[level]} words, no links or paths; "
+                "put it in done's parameter. \"speech\" stays the full answer.]")
+
+    def speak_answer(self, text, short=None, kind="answer"):
+        """Say ``text`` (an answer) cut to the speech level; ``short`` is the
+        model's own spoken line. Returns what was said ("" = nothing)."""
+        level = self.speech_level()
+        said = spoken_answer(text, level, short=short, kind=kind)
+        if level != "full":
+            print(f"[Speech] {level}: said {len(said.split())} of "
+                  f"{len(str(text or '').split())} words"
+                  + (" (model line)" if str(short or "").strip() else ""))
+        if said:
+            self.speak(said)
+        return said
 
     # -- Heartbeat ("Still working.") ------------------------------------------
 
     def _start_heartbeat(self, gen):
         """Start this task's heartbeat (narration "milestones" only). A chain
         of daemon one-shot timers; no thread outlives _cancel_heartbeat."""
-        if narration_mode() != "milestones":
+        if narration_mode() != "milestones" or self.speech_level() in ("quiet", "brief"):
             return None
         hb = {"gen": gen, "count": 0, "since": time.monotonic(),
               "timer": None, "cancelled": False}
@@ -2434,7 +2662,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         hb["count"] += 1
         hb["since"] = now
         print(f"[Heartbeat] {hb['count']}/{HEARTBEAT_MAX}")
-        self.speak(HEARTBEAT_SPEECH)
+        self.speak_narration(HEARTBEAT_SPEECH, major=True, key=f"heartbeat {hb['count']}")
         if hb["count"] < HEARTBEAT_MAX:
             self._schedule_heartbeat(hb, HEARTBEAT_SECONDS)
 
@@ -2664,7 +2892,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         # trims anything past non_speaking_duration) and a matching pre-roll.
         rec.non_speaking_duration = rec.pause_threshold
         cal = WakeCalibration()
-        print(f"[Wake] Google listening for: {WAKE_WORDS}")
+        print("[Listen] waiting for the Welcome home phrase (and claps)")
         save_clips = wake_clips_enabled()
         if save_clips:
             print(f"[Wake] MISTAI_WAKE_SAVE_CLIPS=1: saving raw mic clips to "
@@ -2676,6 +2904,10 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             # While off, own no microphone resource. A later enable wakes this
             # same worker rather than racing a replacement worker into life.
             if not self._wake_enabled.wait(timeout=0.2):
+                continue
+            # Welcome home never runs during a task: the mic is left alone.
+            if self._agent_lock.locked():
+                time.sleep(0.2)
                 continue
 
             # Welcome home on: claps are listened for on this loop's own
@@ -2754,6 +2986,11 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                 continue
             if audio is None or self.tts.speaking or not self._wake_enabled.is_set():
                 continue
+            # Welcome home never runs during a task, so a clip heard then is
+            # dropped before the speech service (nothing is sent).
+            if self._agent_lock.locked():
+                print("[Listen] clip not sent (task running)")
+                continue
             clip_end = time.monotonic()
             compete = self._mic_compete_state()
 
@@ -2761,6 +2998,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             # cut off.
             threshold = rec.energy_threshold
             clip_s = self._clip_seconds(audio)
+            self._note_audio_peak(audio, "clip")
             stats = f"(threshold {threshold:.0f}, {clip_s:.1f}s)"
             text = error = None
             self._count_wake_clip()
@@ -2784,28 +3022,8 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                 self._log_mic_compete(compete, text, "untranscribed")
                 continue
 
-            # -- A task is running: the ONLY thing we listen for is "stop".
-            # (The user said "stop" mid-task in a real session and nothing
-            # happened, because the wake loop only knew about wake words.)
-            if self._agent_lock.locked():
-                t = self._normalize_utterance(text)
-                if t in self._VOICE_STOP_WORDS:
-                    self._log_mic_compete(compete, text, "voice stop")
-                    # A standalone stop always interrupts the active task,
-                    # including while it is waiting at a confirmation or
-                    # ask_user prompt. stop_current_task() wakes that prompt
-                    # with a sentinel, so it cannot be mistaken for merely a
-                    # declined confirmation.
-                    print("[Wake] Voice stop -- halting current task")
-                    self.stop_current_task()
-                    self.speak("Stopping.", interrupt=True)
-                else:
-                    self._log_mic_compete(compete, text, "ignored (task running)")
-                continue
-
-            # -- Welcome home: the selected trigger phrase works without the
-            # wake word (and with it, without the "Yes?"); everything else
-            # below is unchanged. Feature off = no match = nothing changes.
+            # -- Welcome home: the selected trigger phrase is the only thing
+            # this loop acts on (voice commands go through Talk).
             welcome = self._welcome_match(text)
             if welcome:
                 self._log_mic_compete(compete, text, "welcome home")
@@ -2813,35 +3031,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                 # transcription came back (a clap during it is the same run).
                 self._welcome_trigger("wake", welcome, heard_at=clip_end)
                 continue
-
-            ww, cmd = fuzzy_wake(text)
-            if not ww:
-                self._log_mic_compete(compete, text, "dropped (no wake word)")
-                continue
-            print(f"[Wake] Matched wake word '{ww}', command: {log_text(cmd, unit='words')}")
-            if cmd and len(cmd.split()) < 2:
-                cmd = None
-            # Run the conversation OFF this thread so the wake loop keeps
-            # listening for a voice "stop" while the agent works.
-            if not self._conversation_lock.acquire(blocking=False):
-                self._log_mic_compete(compete, text, "dropped (conversation active)")
-                print("[Wake] Conversation already active; ignoring duplicate wake")
-                continue
-            self._voice_start("wake", t0=clip_end)
-            self._voice_mark("wake_heard")
-
-            def _conversation_worker(command=cmd):
-                try:
-                    self._on_wake(command)
-                finally:
-                    self._conversation_lock.release()
-
-            threading.Thread(
-                target=_conversation_worker, daemon=True, name="Conversation"
-            ).start()
-            # Give the conversation a moment to take the mic lock (its own
-            # listen) so we don't grab the same utterance twice.
-            time.sleep(0.3)
+            self._log_mic_compete(compete, text, "dropped (not the phrase)")
 
     def _voice_start(self, label, t0=None):
         timer = getattr(self, "voice_timer", None)
@@ -2852,6 +3042,15 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         timer = getattr(self, "voice_timer", None)
         if timer is not None:
             timer.mark(name, end=end)
+
+    def _voice_now(self):
+        """The voice timer's clock now (None without a timer)."""
+        timer = getattr(self, "voice_timer", None)
+        now = getattr(timer, "now", None)
+        try:
+            return now() if callable(now) else None
+        except Exception:
+            return None
 
     def _ptt_wants_mic(self):
         ptt = getattr(self, "_ptt_waiting", None)
@@ -2951,42 +3150,6 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         print(f"[Gender] Detected '{g}' address in speech -- switching voice")
         return g
 
-    def _on_wake(self, inline_command=None):
-        import random
-
-        gender = self.memory.get_profile("user_gender", "none")
-
-        if inline_command and len(inline_command.split()) < 2:
-            inline_command = None
-
-        resps = {
-            "male": ["Yes, sir?", "Ready.", "Go ahead.", "Listening."],
-            "female": ["Yes, ma'am?", "Ready.", "Go ahead.", "Listening."],
-            "none": ["Yes?", "Ready.", "Listening.", "Go ahead."],
-        }
-        self.speak(random.choice(resps.get(gender, resps["none"])), interrupt=True)
-        self._wait_for_tts()
-        self._voice_mark("ack_done")
-
-        if inline_command:
-            cmd = inline_command
-        else:
-            cmd = self._listen_once(timeout=6)
-            if not cmd:
-                return
-            # Users who repeat "hey mist ..." because the first wake was
-            # slow end up with the wake phrase INSIDE the command. Strip it
-            # (leading only) so it never reaches the planner as task text.
-            cmd = strip_wake_prefix(cmd)
-            if not cmd:
-                return
-
-        detected = self._detect_gender_address(cmd)
-        if detected:
-            gender = detected
-
-        self._conversation_loop(cmd, gender)
-
     # Whole-utterance acknowledgements. These are things people say TO an
     # assistant that are not requests: "thanks" reached the planner and was
     # decomposed into a 4-phase open_application/fill_form/submit_form plan.
@@ -3030,57 +3193,6 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         ):
             return True
         return False
-
-    def _is_end_of_conversation(self, text):
-        t = self._normalize_utterance(text)
-        return t in ("stop", "cancel", "bye", "goodbye", "that's all", "thats all",
-                     "that's it", "thats it", "nevermind", "never mind",
-                     "no thanks", "nothing", "im good", "i'm good", "all good",
-                     "see you", "later") or any(p in t for p in self._STOP_SUBSTRINGS)
-
-    def _conversation_loop(self, first_command, gender, max_turns=6):
-        cmd = first_command
-        turns = 0
-
-        while cmd and turns < max_turns:
-            turns += 1
-            if self._is_end_of_conversation(cmd):
-                self.speak("Okay.")
-                break
-            if self._is_non_actionable(cmd):
-                # "thanks" / "cool" / "ok" -- acknowledge, keep listening, and
-                # never hand it to the planner as if it were a goal.
-                t = self._normalize_utterance(cmd)
-                self.speak("You're welcome." if "thank" in t or t in ("ty", "thx")
-                           else "Sure.")
-                self._wait_for_tts()
-                self._voice_start("followup")
-                cmd = self._listen_once(timeout=5)
-                if cmd:
-                    cmd = strip_wake_prefix(cmd)
-                continue
-
-            detected = self._detect_gender_address(cmd)
-            if detected:
-                gender = detected
-
-            try:
-                res = self._voice_ask(cmd, gender)
-                if res.get("error") == "busy":
-                    # Another loop owns the machine; ask_mistai already said so.
-                    break
-            except Exception as e:
-                print(f"[ConversationLoop] Task error: {e}")
-                break
-
-            self._wait_for_tts()
-
-            self._voice_start("followup")
-            cmd = self._listen_once(timeout=5)
-            if cmd:
-                cmd = strip_wake_prefix(cmd)
-
-        print("[ConversationLoop] Ended, returning to wake-word-only mode")
 
     def _listen_once(self, timeout=6, on_listening=None, ptt=False, stop_event=None,
                      profile=None):
@@ -3157,6 +3269,8 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                             src, timeout=timeout, phrase_time_limit=phrase_limit
                         )
                         self._voice_mark("speech_end")
+                        if isinstance(audio, sr.AudioData):
+                            self._note_audio_peak(audio, "clip")
                         if diag is not None:
                             diag["audio"] = audio
                         if (stream is not None and self._ptt_stop_event().is_set()
@@ -3312,6 +3426,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         words before, the result after. Words and reply go only to the page,
         escaped; they are never logged."""
         self._notify_js(f'handleVoiceTurn("{esc(cmd)}")')
+        self._voice_mark("turn_shown")
         res = None
         try:
             res = self.ask_mistai(cmd, gender=gender, input_mode="voice")
@@ -3341,7 +3456,14 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         conversation is active. Returns at once; the turn runs on a thread and
         the page follows it through handleListenState. A press DURING a
         push-to-talk listen ends that listen early (what was said so far is
-        used; nothing said: the turn ends quietly)."""
+        used; nothing said: the turn ends quietly). Every press cuts Mist's
+        speech off at once, even one that is then refused."""
+        try:
+            tts = getattr(self, "tts", None)
+            if tts is not None:
+                tts.interrupt()                   # stop Mist mid-sentence, always
+        except Exception as e:
+            print(f"[PushToTalk] could not stop the voice ({type(e).__name__})")
         if self._ptt_wants_mic():
             self._ptt_stop_event().set()
             return {"success": True, "stopped": True}
@@ -3349,6 +3471,10 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             return {"success": False, "error": "busy", "message": self._PTT_BUSY}
         if not self._conversation_lock.acquire(blocking=False):
             return {"success": False, "error": "listening", "message": self._PTT_ACTIVE}
+        # The turn's timer starts at the press, so turn_thread shows the
+        # handoff from the caller (the Talk button, the orb, the shortcut's
+        # hotkey thread) to the turn's own thread.
+        self.__dict__["_ptt_press_t"] = self._voice_now()
         try:
             threading.Thread(target=self._ptt_turn, daemon=True, name="PushToTalk").start()
         except Exception:
@@ -3369,36 +3495,30 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         stop = self._ptt_stop_event()
         try:
             stop.clear()                          # a press never leaks into this turn
-            self._voice_start("ptt")
-            self.tts.interrupt()                  # stop Mist mid-sentence
+            self._voice_start("ptt", t0=self.__dict__.pop("_ptt_press_t", None))
+            self._voice_mark("turn_thread")
             self._ptt_waiting.set()               # the wake loop leaves the mic alone
             self._notify_js('handleListenState("waiting","")')
+            self._voice_mark("page_waiting")
             def listening():
                 self._notify_js('handleListenState("listening","")')
 
             heard = self._listen_once(timeout=6, on_listening=listening, ptt=True)
             if heard is _PTT_CANCELLED:
                 return self._ptt_cancelled(idle)
-            cmd = strip_wake_prefix(heard) if heard else ""
-            if heard and not cmd and not stop.is_set():
-                # Only the wake phrase ("hey mist"): one silent follow-up
-                # listen for the command itself, then give up. Not after a
-                # second press: the user said they were done.
-                heard = self._listen_once(timeout=5, on_listening=listening, ptt=True)
-                if heard is _PTT_CANCELLED:
-                    return self._ptt_cancelled(idle)
-                cmd = strip_wake_prefix(heard) if heard else ""
-            # Free the mic for the wake loop now (after the LAST listen), so
-            # it can hear "stop" mid-task.
+            cmd = (heard or "").strip()
+            # Free the mic for the listening loop now (after the listen).
             self._ptt_waiting.clear()
             if not cmd:
                 idle(self._PTT_NOTHING)           # a status line, not spoken
                 return
             idle()
+            self._voice_mark("page_idle")
             gender = self.memory.get_profile("user_gender", "none")
             detected = self._detect_gender_address(cmd)
             if detected:
                 gender = detected
+            self._voice_mark("profile_read")
             self._voice_ask(cmd, gender)
         except Exception as e:
             print(f"[PushToTalk] Turn failed ({type(e).__name__})")
@@ -3418,6 +3538,125 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         print("[PushToTalk] Stopped before any speech (cancelled)")
         idle()
 
+    # ------------------------------------------------------------
+    # TALK SHORTCUT
+    # ------------------------------------------------------------
+    # A global key combination (default Alt+M) that does exactly what the
+    # Talk button and the orb do: the same push_to_talk call, and a refusal
+    # shows the same status note. live_state.TalkHotkey owns the Windows
+    # registration (no keyboard hook). Saved in user_profile talk_shortcut
+    # ("alt+m" | "off"); a failed registration keeps the previous one and
+    # leaves the Talk button and the orb working. Logs labels only.
+
+    def _talk_hotkey(self):
+        hk = self.__dict__.get("_talk_hk")
+        if hk is None:
+            hk = self.__dict__["_talk_hk"] = clip.TalkHotkey(self.talk_from_shortcut)
+        return hk
+
+    def _saved_talk_shortcut(self):
+        memory = getattr(self, "memory", None)
+        try:
+            raw = memory.get_profile(TALK_SHORTCUT_KEY, "") if memory is not None else ""
+        except Exception:
+            raw = ""
+        return saved_shortcut(raw)
+
+    def _register_talk_shortcut(self, text):
+        """Register ``text`` ("off" = none). (ok, the in-use reason or "")."""
+        hk = self._talk_hotkey()
+        if text == TALK_SHORTCUT_OFF:
+            hk.set(None)
+            print("[TalkShortcut] off")
+            return True, ""
+        mods, key = parse_shortcut(text)
+        ok, code = hk.set((mods, shortcut_vk(key)))
+        label = shortcut_label(text)
+        if ok:
+            print(f"[TalkShortcut] registered {label}")
+            return True, ""
+        reason = (f"{label} is in use by another app." if code == ERROR_HOTKEY_ALREADY_REGISTERED
+                  else f"Windows did not accept {label}.")
+        print(f"[TalkShortcut] {label} not registered (error {code})")
+        return False, reason
+
+    def start_talk_shortcut(self):
+        """main(): register the saved shortcut. A failure is logged and shown
+        in Settings; Talk and the orb keep working."""
+        text = self._saved_talk_shortcut()
+        ok, reason = self._register_talk_shortcut(text)
+        self.__dict__["_talk_shortcut_error"] = reason
+        return ok
+
+    def stop_talk_shortcut(self):
+        hk = self.__dict__.get("_talk_hk")
+        if hk is not None:
+            hk.stop()
+
+    def get_talk_shortcut(self):
+        text = self._saved_talk_shortcut()
+        hk = self.__dict__.get("_talk_hk")
+        return {"shortcut": text, "label": shortcut_label(text),
+                "active": bool(hk is not None and hk.current is not None),
+                "default": TALK_SHORTCUT_DEFAULT, "default_label": shortcut_label(TALK_SHORTCUT_DEFAULT),
+                "hint": TALK_SHORTCUT_HINT,
+                "error": self.__dict__.get("_talk_shortcut_error", "")}
+
+    def set_talk_shortcut(self, value):
+        """Settings: a combination ("ctrl+alt+m"), "off" or "reset" (Alt+M).
+        Validated first (config.validate_shortcut); registered live; saved
+        only when registration worked (or for "off")."""
+        raw = str(value or "").strip().lower()
+        if raw == "reset":
+            raw = TALK_SHORTCUT_DEFAULT
+        if raw == TALK_SHORTCUT_OFF:
+            text = TALK_SHORTCUT_OFF
+        else:
+            text, why = validate_shortcut(raw)
+            if not text:
+                return dict(self.get_talk_shortcut(), success=False, error=why)
+        previous = self._saved_talk_shortcut()
+        ok, reason = self._register_talk_shortcut(text)
+        if not ok:
+            # The previous one is registered again by TalkHotkey; say so.
+            self.__dict__["_talk_shortcut_error"] = ""
+            return dict(self.get_talk_shortcut(), success=False,
+                        error=reason + (f" Still using {shortcut_label(previous)}."
+                                        if previous != TALK_SHORTCUT_OFF else ""))
+        self.__dict__["_talk_shortcut_error"] = ""
+        try:
+            self.memory.set_profile(TALK_SHORTCUT_KEY, text)
+        except Exception as e:
+            print(f"[TalkShortcut] not saved ({type(e).__name__})")
+            return dict(self.get_talk_shortcut(), success=False, error="Could not save this setting")
+        return dict(self.get_talk_shortcut(), success=True)
+
+    def capture_talk_shortcut(self, on):
+        """While Settings waits for the new combination the current one is
+        released (so pressing it reaches the page); afterwards the saved one
+        is registered again."""
+        if on:
+            hk = self.__dict__.get("_talk_hk")
+            if hk is not None:
+                hk.set(None)
+            return {"success": True}
+        ok, reason = self._register_talk_shortcut(self._saved_talk_shortcut())
+        self.__dict__["_talk_shortcut_error"] = reason
+        return {"success": ok}
+
+    def talk_from_shortcut(self):
+        """The shortcut was pressed: exactly the Talk button's call; a refusal
+        shows the same note on the page (handleListenState covers the rest)."""
+        try:
+            r = self.push_to_talk() or {}
+        except Exception as e:
+            print(f"[TalkShortcut] push-to-talk failed ({type(e).__name__})")
+            r = {"success": False, "message": "Push-to-talk failed"}
+        if not r.get("success"):
+            message = r.get("message") or "Push-to-talk is not available right now"
+            self._notify_js(f'showPttNote("{esc(message)}")')
+        return r
+
     def toggle_proactive_mode(self, enabled):
         return {"success": True}
 
@@ -3430,7 +3669,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
 
     def get_wake_word_status(self):
         claps = self._welcome_claps_only()
-        return {"active": self.wake_word_active, "wake_words": WAKE_WORDS,
+        return {"active": self.wake_word_active,
                 "claps_only": claps,
                 "disclosure": self.CLAP_ONLY_DISCLOSURE if claps else self.WAKE_DISCLOSURE}
 
@@ -4346,8 +4585,8 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             if self._normalize_utterance(message) in self._VOICE_STOP_WORDS:
                 stopped = self.stop_current_task()
                 if stopped["was_running"]:
-                    msg = "Stopping."
-                    self.speak(msg, interrupt=True)
+                    msg = "Stopping."                   # stop_current_task cut all speech
+                    self.speak_answer(msg)
                     return {
                         "success": True,
                         "command": {"action": "done", "parameter": "", "speech": msg},
@@ -4396,7 +4635,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                          else "Okay.")
                 if input_mode == "voice":
                     self._voice_mark("filler_reply", end=True)
-                    self.speak(reply)
+                    self.speak_answer(reply)
                 return {
                     "success": True,
                     "command": {"action": "done", "parameter": "", "speech": reply},
@@ -4408,6 +4647,8 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             # no gate, screen, planning or tools. Any doubt or failure falls
             # through to the agent unchanged. Skipped while an agent is busy.
             if not resume_rec and not continued and not self._agent_lock.locked():
+                if input_mode == "voice":
+                    self._voice_mark("router_start")
                 reply = conversation.try_chat(self, message, gender, model=model)
                 if input_mode == "voice":
                     self._voice_mark("router_done", end=bool(reply))
@@ -4415,7 +4656,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                     self.memory.add_conversation("user", message)
                     self.memory.add_conversation("assistant", reply)
                     if input_mode == "voice":
-                        self.speak(reply)
+                        self.speak_answer(reply)
                     return {
                         "success": True,
                         "command": {"action": "done", "parameter": "", "speech": reply},
@@ -4437,6 +4678,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                     my_gen = self._agent_generation
                     self._agent_task = message
                     self._agent_started_at = time.time()
+                    self._reset_narration()
                     # "continue" keeps the original goal; any other task
                     # replaces the unfinished one it could have continued.
                     self._task_goal = original_goal
@@ -4473,7 +4715,8 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                 }
 
             if input_mode == "voice" and not resume_rec and task_ack_enabled():
-                self.speak(TASK_ACK_SPEECH)
+                self.speak_narration(TASK_ACK_SPEECH, major=True, start=True,
+                                     long_task=conversation.expects_long_task(original_goal))
             self.minimize_window()
             minimized = True
             result_holder = {}
@@ -4623,7 +4866,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
 
     def execute_action(self, action_type, parameter, speech=""):
         if speech:
-            self.speak(speech)
+            self.speak_narration(speech)
         return {"success": True}
 
     # -- Action execution (the action menu the agent picks from) ------------
@@ -4657,7 +4900,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                 return self._act_scroll(param)
             elif action == "check_email":
                 self.last_result_text = self.check_email()
-                self.speak(self.last_result_text)
+                self.speak_narration(self.last_result_text)
                 return True
             elif action == "open_url":
                 return self.open_url(param)
@@ -4668,14 +4911,14 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                     "must select a region -- nothing has been saved to disk yet."
                     if ok else "Could not open the snipping overlay"
                 )
-                self.speak("Screenshot saved" if ok else "Screenshot failed")
+                self.speak_narration("Screenshot saved" if ok else "Screenshot failed")
                 return ok
             elif action == "find_file":
                 return self._act_find_file(param)
             elif action == "get_clipboard":
                 clip = self.get_clipboard()
                 self.last_result_text = f"Clipboard: {clip}"
-                self.speak(clip if len(clip) <= 200 else clip[:200] + "...")
+                self.speak_narration(clip if len(clip) <= 200 else clip[:200] + "...")
                 return True
             elif action == "set_clipboard":
                 return self.set_clipboard(param)
@@ -4695,12 +4938,12 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                 return True
             elif action == "list_apps":
                 self.last_result_text = f"Open apps: {self.list_open_apps()}"
-                self.speak(self.last_result_text)
+                self.speak_narration(self.last_result_text)
                 return True
             elif action == "remember":
                 self.remember_fact(param)
                 self.last_result_text = f"Remembered: {param}"
-                self.speak(self.last_result_text)
+                self.speak_narration(self.last_result_text)
                 return True
             elif action == "recall":
                 facts = self.recall_facts(query=param)
@@ -4709,7 +4952,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                     if facts
                     else f"No stored facts match '{param}'"
                 )
-                self.speak(
+                self.speak_narration(
                     f"I remember: {facts[0]}"
                     if facts
                     else "I don't have any memories about that"
@@ -4721,7 +4964,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                 self.last_result_text = f"Reminder set: {parts[0]}" + (
                     f" (due {parts[1]})" if len(parts) > 1 else ""
                 )
-                self.speak(f"Reminder set: {parts[0]}")
+                self.speak_narration(f"Reminder set: {parts[0]}")
                 return True
             elif action == "get_reminders":
                 reminders = self.get_reminders()
@@ -4735,22 +4978,22 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
                     else "No pending reminders"
                 )
                 if reminders:
-                    self.speak(
+                    self.speak_narration(
                         "Reminders: " + "; ".join(r["text"] for r in reminders[:3])
                     )
                 else:
-                    self.speak("No reminders")
+                    self.speak_narration("No reminders")
                 return True
             elif action == "battery_status":
                 self.last_result_text = self.get_battery_status()
-                self.speak(self.last_result_text)
+                self.speak_narration(self.last_result_text)
                 return True
             elif action == "active_app":
                 self.last_result_text = f"Current app: {self.get_active_window()}"
-                self.speak(self.last_result_text)
+                self.speak_narration(self.last_result_text)
                 return True
             elif action == "lock_screen":
-                self.speak("Locking screen")
+                self.speak_narration("Locking screen", major=True)
                 return self.lock_screen()
             elif action == "minimize_all":
                 return self.minimize_all_windows()
@@ -5142,6 +5385,33 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             else:
                 time.sleep(0.4)
         return False
+
+    def launch_window_check(self, app_name):
+        """After a verified open_app/switch_app whose app is not in front:
+        one switch through switch_to_app (the same focus/restore logic), then
+        the app's window by process identity. (label, title): "raised" (now in
+        front), "behind" (its window exists, not in front), "no window"
+        (nothing to check by title: the caller reads the screen). The earlier
+        action's result text is kept."""
+        app = str(app_name or "").strip()
+        if not app:
+            return "no window", ""
+        kept = getattr(self, "last_result_text", "")
+        try:
+            self.switch_to_app(app)
+        except Exception:
+            pass
+        finally:
+            self.last_result_text = kept
+        try:
+            state, title = self.app_window_state(app.lower())
+        except Exception:
+            state, title = "unknown", ""
+        if state == "foreground" or self._foreground_process_matches(app):
+            return "raised", title or ""
+        if state == "visible" and title:
+            return "behind", title
+        return "no window", ""
 
     def switch_to_app(self, app_name):
         """Switch to an app by matching its actual PROCESS identity, not
@@ -6914,7 +7184,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         desktop = self._get_desktop_path()
         if not os.path.isdir(desktop):
             self.last_result_text = f"Could not find Desktop folder at {desktop}"
-            self.speak("Could not find your Desktop folder.")
+            self.speak_narration("Could not find your Desktop folder.")
             return False
 
         categories = {
@@ -6957,7 +7227,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             or "nothing to organize"
         )
         self.last_result_text = f"{summary}. {len(skipped)} items left as-is."
-        self.speak(f"Desktop organized: {summary}. {len(skipped)} items left as-is.")
+        self.speak_narration(f"Desktop organized: {summary}. {len(skipped)} items left as-is.")
         return True
 
     def _get_desktop_path(self):
@@ -7205,12 +7475,69 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
         threading.Thread(target=_t, daemon=True).start()
         return {"success": True}
 
+    # ------------------------------------------------------------
+    # PAGE UPDATES (ORDERED, NEVER BLOCKING THE CALLER)
+    # ------------------------------------------------------------
+    # pywebview's evaluate_js waits until the shared WinForms UI thread has run
+    # the script and returned its value. While that thread is busy (the
+    # Settings modal, the orb and panel windows it also drives, a page script)
+    # the caller waited with it: a push-to-talk turn waited ~9 s between its
+    # transcription and the router. Every update now goes through one sender
+    # thread, in order; the caller waits at most NOTIFY_WAIT_S (normally the
+    # script is done long before) and then goes on. Logs name only the page
+    # function (handleListenState, ...), never arguments.
+
+    NOTIFY_WAIT_S = 0.25        # the caller's wait for one page update
+    NOTIFY_SLOW_S = 0.5         # a page update that took this long is logged
+    NOTIFY_LOG_GAP_S = 10.0     # "page busy" lines at most this often
+
     def _notify_js(self, js):
+        if not getattr(self, "_window", None):
+            return
+        done = threading.Event()
         try:
-            if self._window:
-                self._window.evaluate_js(js)
+            self._js_sender().put((js, done))
         except Exception:
-            pass
+            return
+        if not done.wait(self.NOTIFY_WAIT_S):
+            now = time.monotonic()
+            last = self.__dict__.get("_notify_busy_logged", 0.0)
+            if now - last >= self.NOTIFY_LOG_GAP_S:
+                self.__dict__["_notify_busy_logged"] = now
+                print(f"[UI] page busy: not waiting for {js_label(js)} "
+                      f"(over {self.NOTIFY_WAIT_S:.2f}s)")
+
+    def _js_sender(self):
+        """The page-update queue, its sender thread started on first use."""
+        q = self.__dict__.get("_js_queue")
+        if q is not None:
+            return q
+        with _JS_SENDER_LOCK:
+            q = self.__dict__.get("_js_queue")
+            if q is None:
+                import queue as _queue
+
+                q = _queue.Queue()
+                _REAL_THREAD(target=self._js_send_loop, args=(q,), daemon=True,
+                             name="PageUpdates").start()
+                self.__dict__["_js_queue"] = q
+        return q
+
+    def _js_send_loop(self, q):
+        while True:
+            js, done = q.get()
+            t0 = time.monotonic()
+            try:
+                window = getattr(self, "_window", None)
+                if window:
+                    window.evaluate_js(js)
+            except Exception:
+                pass
+            finally:
+                done.set()
+            took = time.monotonic() - t0
+            if took >= self.NOTIFY_SLOW_S:
+                print(f"[UI] page update took {took:.2f}s ({js_label(js)})")
 
     # -- JARVIS utility functions --------------------------------------------
 
@@ -7797,7 +8124,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
     def _act_window_list(self):
         if not self.enhanced_available:
             self.last_result_text = "Window management module isn't available."
-            self.speak(self.last_result_text)
+            self.speak_narration(self.last_result_text)
             return False
         windows = self.window_mgr.list_all_windows()
         titles = [w["title"] for w in windows[:40]]
@@ -7806,7 +8133,7 @@ class Api(WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin, Brows
             if titles
             else "No windows found"
         )[:_RESULT_MEMORY_CHARS]
-        self.speak(
+        self.speak_narration(
             (f"Found {len(windows)} windows: " + ", ".join(titles[:10]))
             if titles
             else "No windows found"

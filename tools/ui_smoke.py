@@ -21,7 +21,7 @@ runtime (what the app itself needs). No microphone, no Node, no network:
 Each mode also checks the under-orb push-to-talk button: Api.push_to_talk
 is stubbed on the class (no mic) to send the real notifications of a press
 that heard nothing, and the page must show "Listening...", then the note,
-then its normal status; the wake word switch must be off at startup. A
+then its normal status; the listening switch and chip must be off at startup. A
 voice turn then goes through the real Api._voice_ask (ask_mistai stubbed on
 the instance) and must show the heard words with the mic, the reply and the
 step count, as text. "Add facts about me" (Settings popup, the throwaway
@@ -82,7 +82,8 @@ _PTT_STATE = """JSON.stringify({
   text: document.getElementById('mist-status-text').textContent,
   active: document.getElementById('btn-ptt').classList.contains('active'),
   label: document.getElementById('btn-ptt').nextElementSibling.textContent,
-  wakeLabel: document.getElementById('sw-wake').previousElementSibling.textContent,
+  wakeLabel: document.getElementById('sw-wake').previousElementSibling.querySelector('.set-name').textContent,
+  chip: document.getElementById('listen-chip-text').textContent,
   wakeOn: document.getElementById('sw-wake').classList.contains('on'),
   oldWakeButton: !!document.getElementById('ctrl-wake')})"""
 
@@ -228,8 +229,9 @@ def main_mode(mode):
                 ("under-orb button is push-to-talk ('Talk'), old wake button gone",
                  before.get("label") == "Talk" and before.get("oldWakeButton") is False,
                  before),
-                ("'Wake word (beta)' switch is off at startup",
-                 before.get("wakeLabel") == "Wake word (beta)"
+                ("'Listen for Welcome home' switch and chip are off at startup",
+                 before.get("wakeLabel") == "Listen for Welcome home"
+                 and before.get("chip") == "Listening: off"
                  and before.get("wakeOn") is False and api.wake_word_active is False,
                  {**before, "python wake_word_active": api.wake_word_active}),
                 ("push-to-talk click reaches Python", ptt_calls == [1], ptt_calls),
