@@ -100,6 +100,8 @@ header{
 @keyframes fadeUp{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
 .msg.user{background:linear-gradient(135deg,#0e3a52,#0a2540);border:1px solid rgba(0,217,255,0.25);align-self:flex-end;border-radius:10px 10px 2px 10px}
 .msg.assistant{background:var(--surface2);border:1px solid var(--border);align-self:flex-start;border-radius:2px 10px 10px 10px}
+.msg.notice{position:relative;white-space:pre-line;background:rgba(0,217,255,.06);border:1px solid rgba(0,217,255,.18);align-self:center;font-size:.78em;padding-right:28px}
+.notice-x{position:absolute;top:4px;right:6px;background:none;border:none;color:var(--muted);cursor:pointer;font-size:1.1em;line-height:1}
 .msg.system{background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.18);align-self:center;color:var(--amber);font-size:.75em;font-family:'DM Mono',monospace}
 .msg.step{background:rgba(0,217,255,.06);border:1px solid var(--border);align-self:flex-start;color:var(--accent2);font-size:.73em;font-family:'DM Mono',monospace;max-width:96%}
 .msg.user.voice::before{content:'🎤';margin-right:5px;opacity:.8}
@@ -195,6 +197,7 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .set-row.inactive .set-text,.set-row.inactive .sw,.set-row.inactive select,.set-row.inactive input,.set-row.inactive button{opacity:.45}
 .sw.disabled{opacity:.35;cursor:not-allowed}
 .set-empty{font-size:.8em;color:var(--muted2);padding:24px 0}
+.set-list{list-style:none;margin:0 0 6px;padding:0}.set-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;font-size:.78em;border-bottom:1px solid rgba(0,217,255,0.04)}.set-list li span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .set-sub{display:flex;align-items:center;gap:8px;font-size:.66em;color:var(--muted);font-family:'DM Mono',monospace;margin:6px 0}
 .link-btn{background:none;border:none;padding:0;color:var(--muted2);font:inherit;text-decoration:underline;cursor:pointer}
 .link-btn:hover{color:var(--red)}
@@ -324,6 +327,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         <input class="modal-input set-search" id="set-search" type="search" placeholder="Search settings" autocomplete="off" aria-label="Search settings"/>
         <div class="set-cats" role="tablist" aria-orientation="vertical">
           <button class="set-cat" role="tab" id="cat-general" data-cat="general" aria-controls="pane-general">General</button>
+          <button class="set-cat" role="tab" id="cat-assistant" data-cat="assistant" aria-controls="pane-assistant">Assistant</button>
           <button class="set-cat" role="tab" id="cat-voice" data-cat="voice" aria-controls="pane-voice">Voice &amp; Listening</button>
           <button class="set-cat" role="tab" id="cat-welcome" data-cat="welcome" aria-controls="pane-welcome">Welcome Home</button>
           <button class="set-cat" role="tab" id="cat-browser" data-cat="browser" aria-controls="pane-browser">Browser</button>
@@ -362,6 +366,25 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
           <div class="set-row" data-label="Facts about me">
             <div class="set-text"><span class="set-name">Facts about me</span><span class="set-hint">Things Mist remembers and uses when they help.</span><span class="card-note" id="facts-note" role="status"></span></div>
             <button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts</button>
+          </div>
+        </section>
+
+        <section class="set-section" id="pane-assistant" data-cat="assistant" role="tabpanel" aria-labelledby="cat-assistant">
+          <h3 class="set-group">Routines</h3>
+          <div class="set-row" data-label="Routines saved routine trigger delete">
+            <div class="set-text"><span class="set-name">Routines</span><span class="set-hint">Say 'remember this as a routine' after doing something.</span><span class="card-note" id="routines-note" role="status"></span></div>
+            <button class="btn-cancel set-btn" id="btn-routines-clear" hidden>Delete all</button>
+          </div>
+          <ul class="set-list" id="routines-list" aria-label="Saved routines"></ul>
+          <h3 class="set-group">Daily briefing</h3>
+          <div class="set-row" data-label="Daily briefing at first launch summary">
+            <div class="set-text"><span class="set-name">Briefing at first launch</span><span class="set-hint">A short summary the first time you open Mist each day.</span><span class="card-note" id="briefing-note" role="status"></span></div>
+            <div class="sw" id="sw-briefing"></div>
+          </div>
+          <h3 class="set-group">Continue</h3>
+          <div class="set-row" data-label="Unfinished task continue forget">
+            <div class="set-text"><span class="set-name">Unfinished task</span><span class="set-hint" id="unfinished-hint">Kept for a day so "continue" can pick it up.</span></div>
+            <button class="btn-cancel set-btn" id="btn-unfinished-forget" disabled>Forget</button>
           </div>
         </section>
 
@@ -553,7 +576,7 @@ const SETTING_SWITCHES=[['sw-wake','Listen for Welcome home'],['sw-cap','Caption
   ['sw-runlog','Save run logs'],['sw-wh','Welcome home'],
   ['sw-wh-vscode','Open VS Code and recap'],['sw-wh-details','Speak recap details'],
   ['sw-wh-launch','Listen at launch'],['sw-wh-clap','Clap-only mode'],
-  ['sw-wh-combo','Require clap AND phrase']];
+  ['sw-wh-combo','Require clap AND phrase'],['sw-briefing','Briefing at first launch']];
 for(const [id,label] of SETTING_SWITCHES){
   const sw=document.getElementById(id);if(sw)makeSwitch(sw,label);
 }
@@ -877,7 +900,7 @@ async function answerConfirm(answer,label){
 // dim backdrop does nothing (nothing is discarded: every control saved already).
 const setSearch=document.getElementById('set-search'),setNoMatch=document.getElementById('set-no-match');
 let settingsOpener=null,settingsCat='general';
-const SET_CATS=['general','voice','welcome','browser','privacy','about'];
+const SET_CATS=['general','assistant','voice','welcome','browser','privacy','about'];
 function catTab(cat){return document.getElementById('cat-'+cat);}
 function catPane(cat){return document.getElementById('pane-'+cat);}
 function showCategory(cat,focusTab){
@@ -941,7 +964,7 @@ function openAPIModal(){
   apiModal.classList.add('open');
   showCategory(settingsCat);
   setSearch.focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('briefing',loadBriefing);runStep('unfinished',loadUnfinished);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
@@ -1121,6 +1144,65 @@ document.getElementById('btn-wh-clear').onclick=async()=>{
     showWhNote((r&&r.success)?'Work notes cleared.':((r&&r.error)||'Could not clear the notes'),!(r&&r.success));
   }catch(e){console.error('[welcome] clear failed:',e);}
   await loadWelcome();
+};
+
+// ASSISTANT > ROUTINES: the saved routines (Api.get_routines), each with its
+// first trigger and a Delete; "Delete all" asks again in the page first.
+const routinesList=document.getElementById('routines-list'),routinesNote=document.getElementById('routines-note');
+const btnRoutinesClear=document.getElementById('btn-routines-clear');
+let routinesArmed=null;
+function showRoutines(r){
+  const items=(r&&Array.isArray(r.routines))?r.routines:[];
+  routinesList.textContent='';
+  for(const it of items){
+    const li=document.createElement('li');
+    const label=document.createElement('span');
+    label.textContent=String(it.name)+' — say "'+String(it.trigger)+'" ('+Number(it.steps)+(Number(it.steps)===1?' step)':' steps)');
+    const del=document.createElement('button');
+    del.className='link-btn';del.textContent='Delete';del.title='Delete this routine';
+    del.onclick=async()=>{if(!ready)return;try{showRoutines(await pywebview.api.delete_routine(it.name));}catch(e){console.error('[routines] delete failed:',e);}};
+    li.appendChild(label);li.appendChild(del);routinesList.appendChild(li);
+  }
+  btnRoutinesClear.hidden=!items.length;
+  routinesNote.textContent=items.length?'':'No routines yet.';
+}
+async function loadRoutines(){
+  try{showRoutines(await pywebview.api.get_routines());}
+  catch(e){console.error('[routines] could not load:',e);showRoutines(null);}
+}
+function disarmRoutines(){if(routinesArmed)clearTimeout(routinesArmed);routinesArmed=null;btnRoutinesClear.textContent='Delete all';}
+btnRoutinesClear.onclick=async()=>{
+  if(!ready)return;
+  if(!routinesArmed){btnRoutinesClear.textContent='Click again to delete all';routinesArmed=setTimeout(disarmRoutines,5000);return;}
+  disarmRoutines();
+  try{showRoutines(await pywebview.api.delete_all_routines());}catch(e){console.error('[routines] delete all failed:',e);}
+};
+// ASSISTANT > DAILY BRIEFING (Api.get_briefing_setting / set_briefing_setting).
+const swBriefing=document.getElementById('sw-briefing'),briefingNote=document.getElementById('briefing-note');
+async function loadBriefing(){
+  try{const r=await pywebview.api.get_briefing_setting();setSw(swBriefing,!!(r&&r.on));briefingNote.textContent='';}
+  catch(e){console.error('[briefing] could not load:',e);briefingNote.textContent='Could not load this setting';}
+}
+swBriefing.onclick=async()=>{
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_briefing_setting(!swBriefing.classList.contains('on'));
+    setSw(swBriefing,!!(r&&r.on));briefingNote.textContent=(r&&!r.success)?(r.error||'Could not save this setting'):'';
+  }catch(e){console.error('[briefing] save failed:',e);await loadBriefing();}
+};
+// ASSISTANT > CONTINUE: the unfinished task kept for "continue" (age only).
+const btnUnfinished=document.getElementById('btn-unfinished-forget'),unfinishedHint=document.getElementById('unfinished-hint');
+async function loadUnfinished(){
+  try{
+    const u=await pywebview.api.get_unfinished_task();
+    btnUnfinished.disabled=!(u&&u.kept);
+    unfinishedHint.textContent=(u&&u.kept)?('One unfinished task is kept ('+(u.hours<1?'under an hour':u.hours+' h')+' old).'):'Kept for a day so "continue" can pick it up.';
+  }catch(e){console.error('[unfinished] could not load:',e);}
+}
+btnUnfinished.onclick=async()=>{
+  if(!ready)return;
+  try{await pywebview.api.forget_unfinished_task();}catch(e){console.error('[unfinished] forget failed:',e);}
+  await loadUnfinished();
 };
 
 // RUN LOGS: "Save run logs" (Api.get_run_log_setting / set_run_log; the note
@@ -1631,6 +1713,17 @@ function handleVoiceError(message){addMsg('Voice: '+String(message||'Could not l
 function handleVoiceEnd(){}
 function handleTtsError(message){addMsg('Speech: '+String(message||'Voice output unavailable'),'error');}
 function handleSystemNote(text){if(text)addMsg(String(text),'system');}
+// A notice Mist shows on its own (Api.notify_user: the daily briefing): a
+// chat card with its lines as text and a close button.
+function handleNotice(kind,text){
+  if(!text)return;
+  const d=addMsg(String(text),'notice');
+  d.dataset.kind=String(kind||'');
+  const x=document.createElement('button');
+  x.className='notice-x';x.textContent='×';x.title='Close';x.setAttribute('aria-label','Close this notice');
+  x.onclick=()=>d.remove();
+  d.appendChild(x);
+}
 
 async function checkStatus(){
   if(!ready)return;

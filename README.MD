@@ -28,7 +28,20 @@ Read [Limits](#limits) before trusting it with anything important.
   (configurable).
 - **Longer tasks.** A goal with several deliverables is split into phases;
   progress is saved, so "Mist, resume <name>" continues after a stop or a
-  crash.
+  crash. A task that stopped part-way is kept for a day: "continue" or "pick
+  up where we left off" carries on, even after a restart.
+- **Follow-ups.** Mist keeps its last answer and the items it listed for 15
+  minutes (in memory only), so "make it shorter" or "open the second one"
+  work.
+- **Routines.** "Remember this as a routine called focus mode" saves your
+  recent requests as plain-language steps with trigger phrases; saying a
+  trigger runs them as a normal task. Mist re-plans each run and still asks
+  before sending, deleting or pressing Enter in risky places. Routines are
+  kept on this PC (Settings > Assistant lists and deletes them).
+- **Daily briefing (optional, off by default).** The first launch of the
+  day shows a short summary built on this PC from your reminders, an
+  unfinished task, paused tasks and Welcome home's work notes; nothing is
+  sent.
 - **Floating orb and task panels (optional).** A small always-on-top orb
   shows whether Mist is listening, thinking or speaking, and can be held to
   talk. It flies next to the window Mist is working in and points at what it
@@ -74,6 +87,11 @@ Read [Limits](#limits) before trusting it with anything important.
 - **Untrusted text.** Text read from web pages, files, the screen and
   command output is marked as data; instruction-like wording in it gets an
   explicit note so the model does not follow it.
+- **Routines are not pre-approved.** A routine's steps go to the model
+  like any request when it runs, and every confirmation, the Enter rules
+  and the destructive guard apply on every run. Saving refuses trigger
+  phrases that clash with Welcome home, "continue", stop words or another
+  routine, and steps with instruction-like wording from outside.
 - **Logs are content-free** unless `MISTAI_VERBOSE_LOGS=1` (ignored in
   built apps): no typed text, window titles, paths or answers.
 
@@ -91,8 +109,9 @@ Create a `.env` file next to `assistant.py` with `MISTAI_API_KEY=...` and
 python assistant.py
 ```
 
-Settings (the gear) is one window with six categories (General, Voice &
-Listening, Welcome Home, Browser, Privacy & Data, About & Advanced) and a
+Settings (the gear) is one window with seven categories (General,
+Assistant, Voice & Listening, Welcome Home, Browser, Privacy & Data, About &
+Advanced) and a
 search box. It holds every setting: captions, the floating orb and task
 panels, "Ask before sending" (on by default), facts about you, listening,
 claps, how much Mist speaks (Quiet / Brief / Normal / Full; full answers

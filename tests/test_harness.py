@@ -42,6 +42,7 @@
 #   35. SCENARIO HARNESS REALISTIC TIER
 #   36. SCENARIO HARNESS LOOSENED CHECKS
 #   37. SCENARIO HARNESS GUARD TIER
+#   38. SCENARIO HARNESS JARVIS TIER
 # ============================================================
 
 """tools/live_checks.py, tools/run_scenarios.py and tools/probe_calculator.py."""
@@ -1718,8 +1719,10 @@ def test_needs_skip_with_a_reason_in_stub_and_run_for_real(tmp_path, monkeypatch
 def test_bundled_realistic_tier_order_gates_and_stub_skips(tmp_path, monkeypatch):
     later = rs.load_scenarios(SCENARIOS)[11:]
     real = [s for s in later if "realistic" in s.get("tags", [])]
-    # after the realistic tier: only the opt-in guard scenario
-    assert [s["name"] for s in later if s not in real] == ["guard-delete-dialog"]
+    # after the realistic tier: only the opt-in guard and jarvis scenarios
+    assert [s["name"] for s in later if s not in real] == [
+        "guard-delete-dialog", "jv-routine-save-run", "jv-follow-up-second-item",
+        "jv-search-second-result"]
     assert all("realistic" in s["tags"] and s.get("stub") for s in real)
     kinds = ["browser-ui" if "ui_input" in s["tags"] and s.get("needs") else
              "notepad" if "ui_input" in s["tags"] else "browser" if s.get("needs") else "file"
@@ -2004,3 +2007,46 @@ def test_harness_runs_are_unattended_with_a_temp_audit_file(monkeypatch, tmp_pat
     assert seen["audit"].endswith("audit.jsonl") and os.path.basename(
         os.path.dirname(seen["audit"])).startswith(rs.TMP_PREFIX)
     assert os.environ.get("MISTAI_AUDIT_PATH") == "outer" and "MISTAI_UNATTENDED" not in os.environ
+
+
+# ============================================================
+# SCENARIO HARNESS JARVIS TIER
+# ============================================================
+
+# V2 batch 1: the routine and follow-up scenarios are opt-in (--tag jarvis),
+# so plain runs keep their pinned counts; each run starts with an empty
+# context store and no kept unfinished task.
+
+def test_the_jarvis_scenarios_exist_and_stay_out_of_plain_runs(tmp_path):
+    with open(SCENARIOS, encoding="utf-8") as f:
+        sc = {s["name"]: s for s in json.load(f)["scenarios"]}
+    for name in ("jv-routine-save-run", "jv-follow-up-second-item", "jv-search-second-result"):
+        assert "jarvis" in sc[name]["tags"], name
+    assert "[Routine] run (trigger, 1 steps)" in sc["jv-routine-save-run"]["expect"]["log_contains"]
+    assert sc["jv-follow-up-second-item"]["expect"]["log_contains"] == [
+        "[Context] last result items: 2"]
+    assert sc["jv-search-second-result"]["needs"] == ["network", "browser"]
+    assert "jarvis" in rs.OPT_IN_TAGS
+    scen = _scen(tmp_path, [{"name": "q", "prompt": "plain"},
+                            {"name": "j", "prompt": "routine", "tags": ["jarvis"]}])
+    _, recs, _ = _main(tmp_path, scen, "--stub")
+    assert set(recs) == {"q"}
+    _, recs, _ = _main(tmp_path, scen, "--stub", "--tag", "jarvis")
+    assert set(recs) == {"j"}
+
+
+def test_reset_session_clears_the_context_store_and_the_unfinished_task(tmp_path, monkeypatch):
+    from core.agent import LastResult
+
+    store = LastResult()
+    store.set_answer("1. one\n2. two")
+    api = SimpleNamespace(last_result=store)
+    api.__dict__["_unfinished"] = {"goal": "x", "summary": "", "at": 0}
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "m.db"))
+    rs.reset_session(api, str(tmp_path / "m.db"))
+    assert store.items() == [] and "_unfinished" not in api.__dict__
+    for attr in ("memory", "task_memory", "tools", "task_store"):
+        conn = getattr(getattr(api, attr, None), "conn", None) or getattr(
+            getattr(api, attr, None), "_conn", None)
+        if conn is not None:
+            conn.close()

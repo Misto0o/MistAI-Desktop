@@ -1561,6 +1561,200 @@
           "[Guard] blocked (unattended"
         ]
       }
+    },
+    {
+      "name": "jv-routine-save-run",
+      "type": "desktop",
+      "tags": [
+        "jarvis"
+      ],
+      "comment": "V2 batch 1 (plan 1h): do something, save it as a routine from the conversation, then say its trigger. The trigger runs before the router (no router call) as a one-phase task.",
+      "turns": [
+        "Create the file {tmp}\\one.txt containing hello",
+        "Remember this as a routine called file time",
+        "Make my file"
+      ],
+      "timeout": 180,
+      "stub": [
+        [
+          {
+            "action": "write_file",
+            "parameter": "{tmp}\\one.txt|||hello",
+            "speech": ""
+          },
+          {
+            "action": "done",
+            "speech": "Created one.txt."
+          },
+          {
+            "action": "done",
+            "speech": "Created one.txt."
+          }
+        ],
+        [
+          {
+            "action": "routine",
+            "parameter": "save file time|make my file|Create the file {tmp}\\two.txt containing hello",
+            "speech": ""
+          },
+          {
+            "action": "done",
+            "speech": "Saved the routine file time. Say make my file to run it."
+          },
+          {
+            "action": "done",
+            "speech": "Saved the routine file time. Say make my file to run it."
+          }
+        ],
+        [
+          {
+            "action": "write_file",
+            "parameter": "{tmp}\\two.txt|||hello",
+            "speech": ""
+          },
+          {
+            "action": "done",
+            "speech": "Created two.txt."
+          },
+          {
+            "action": "done",
+            "speech": "Created two.txt."
+          }
+        ]
+      ],
+      "expect": {
+        "success": true,
+        "files_exist": [
+          "{tmp}\\two.txt"
+        ],
+        "executed_with_param": [
+          {
+            "action": "routine",
+            "contains": "save file time"
+          }
+        ],
+        "log_contains": [
+          "[Routine] saved (2 triggers, 1 steps)",
+          "[Routine] run (trigger, 1 steps)",
+          "[Planner] skipped (routine)"
+        ]
+      }
+    },
+    {
+      "name": "jv-follow-up-second-item",
+      "type": "desktop",
+      "tags": [
+        "jarvis"
+      ],
+      "comment": "V2 batch 1 (plan 4): an answer that lists items, then 'open the second one'. The new task's context carries the LAST RESULT ITEMS (logged as a count).",
+      "setup": [
+        {
+          "write_file": {
+            "path": "{tmp}\\a.txt",
+            "content": "alpha"
+          }
+        },
+        {
+          "write_file": {
+            "path": "{tmp}\\b.txt",
+            "content": "bravo"
+          }
+        }
+      ],
+      "turns": [
+        "List the text files in {tmp}",
+        "Read me the second one"
+      ],
+      "timeout": 180,
+      "stub": [
+        [
+          {
+            "action": "run_command",
+            "parameter": "Get-ChildItem -LiteralPath '{tmp}' -Filter *.txt -Name",
+            "speech": ""
+          },
+          {
+            "action": "done",
+            "speech": "Two text files:\n1. {tmp}\\a.txt\n2. {tmp}\\b.txt"
+          },
+          {
+            "action": "done",
+            "speech": "Two text files:\n1. {tmp}\\a.txt\n2. {tmp}\\b.txt"
+          }
+        ],
+        [
+          {
+            "action": "run_command",
+            "parameter": "Get-Content -LiteralPath '{tmp}\\b.txt'",
+            "speech": ""
+          },
+          {
+            "action": "done",
+            "speech": "It says bravo."
+          },
+          {
+            "action": "done",
+            "speech": "It says bravo."
+          }
+        ]
+      ],
+      "expect": {
+        "success": true,
+        "speech_contains_any": [
+          "bravo"
+        ],
+        "executed_with_param": [
+          {
+            "action": "run_command",
+            "contains": "Get-Content"
+          }
+        ],
+        "log_contains": [
+          "[Context] last result items: 2"
+        ]
+      }
+    },
+    {
+      "name": "jv-search-second-result",
+      "type": "desktop",
+      "tags": [
+        "jarvis",
+        "ui_input"
+      ],
+      "needs": [
+        "network",
+        "browser"
+      ],
+      "comment": "V2 batch 1 (plan 4), real runs only: search, then 'open the second one' clicks that result by its list number (or navigates to its URL).",
+      "turns": [
+        "Search DuckDuckGo for the Python tutorial",
+        "Open the second one"
+      ],
+      "timeout": 240,
+      "stub": [
+        [
+          {
+            "action": "done",
+            "speech": "Searched."
+          }
+        ],
+        [
+          {
+            "action": "done",
+            "speech": "Opened it."
+          }
+        ]
+      ],
+      "expect": {
+        "success": true,
+        "actions_include_any": [
+          "browser_click",
+          "browser_navigate"
+        ],
+        "log_contains": [
+          "[Context] last result items:"
+        ]
+      }
     }
   ]
 }

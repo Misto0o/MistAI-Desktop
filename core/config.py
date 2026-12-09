@@ -1337,6 +1337,9 @@ APP_PROCESS_ALIASES = {
 # Key: the name as Api._normalize_app_name leaves it; value: (aliases in the
 # same form, note). Keep each note under APP_NOTE_MAX_CHARS.
 APP_NOTE_MAX_CHARS = 350
+ELECTRON_CHAT_NOTE = (
+    "Electron chat app: its accessibility tree is misleading; prefer click_on_text for the "
+    "person's name AND the message box.")
 APP_NOTES = {
     "calculator": (
         ("calc", "calculatorapp", "windowscalculator"),
@@ -1345,6 +1348,15 @@ APP_NOTES = {
         "digits. Only if typing fails, use uia_click by control name ('Multiply by', "
         "'Plus', 'Minus', 'Divide by', 'Equals', 'Clear entry').",
     ),
+    # Electron chat apps: one shared tip (moved out of the system prompt).
+    **{key: (aliases, ELECTRON_CHAT_NOTE) for key, aliases in (
+        ("discord", ("discordptb", "discordcanary")),
+        ("slack", ()),
+        ("teams", ("msteams", "microsoftteams", "teamsclassic")),
+        ("whatsapp", ("whatsappdesktop",)),
+        ("signal", ("signaldesktop",)),
+        ("messenger", ("facebookmessenger",)),
+    )},
 }
 
 

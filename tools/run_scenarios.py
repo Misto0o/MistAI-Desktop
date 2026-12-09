@@ -94,7 +94,8 @@ MODE_ENV_KEYS = ("MISTAI_VISION_GATING", "MISTAI_LAZY_VISION")
 NEEDS = {"network", "browser"}
 REALISTIC_TAG = "realistic"  # only run with --tag realistic or --only <name>
 GUARD_TAG = "guard"          # the destructive-guard fixture: --tag guard or --only
-OPT_IN_TAGS = (REALISTIC_TAG, GUARD_TAG)
+JARVIS_TAG = "jarvis"        # V2 batch 1 (routines, follow-ups): --tag jarvis or --only
+OPT_IN_TAGS = (REALISTIC_TAG, GUARD_TAG, JARVIS_TAG)
 # Scenario logs carry content (typed text, steps' parameters) so expectations
 # such as executed_with_param can check it; each run's log says so up top.
 VERBOSE_ENV = "MISTAI_VERBOSE_LOGS"
@@ -866,6 +867,12 @@ def reset_session(api, db_path):
             setattr(api, attr, value)
     if hasattr(api, "_trusted_project_roots"):
         api._trusted_project_roots = set()
+    # The in-memory context store and the kept unfinished task (V2 batch 1).
+    store = getattr(api, "last_result", None)
+    if store is not None and hasattr(store, "clear"):
+        store.clear()
+    if hasattr(api, "__dict__"):
+        api.__dict__.pop("_unfinished", None)
     live = getattr(api, "live", None)
     if live is not None and hasattr(live, "refresh"):
         live.refresh()

@@ -2,22 +2,23 @@
 # MEMORY MODULE
 # ============================================================
 #
-# SQLite storage: conversation, facts, reminders and usage (Memory),
+# SQLite storage: conversation, facts, reminders, usage and routines (Memory),
 # per-task operational hints (TaskMemory) and resumable tasks (TaskStore).
 #
 # SECTION INDEX
 #   1. FACT KEYWORDS AND NORMALIZATION
 #   2. FACTS TYPED IN SETTINGS
 #   3. BUILT-IN RECALL
-#   4. MEMORY DATABASE
-#   5. TASK MEMORY
-#   6. HINT SETTINGS
-#   7. OPERATIONAL HINTS
-#   8. TASK STORE
-#   9. RESUMABLE STATUSES
-#   10. TASK RECORD
-#   11. TASK NAME SLUGS
-#   12. RESUMABLE TASKS
+#   4. ROUTINES
+#   5. MEMORY DATABASE
+#   6. TASK MEMORY
+#   7. HINT SETTINGS
+#   8. OPERATIONAL HINTS
+#   9. TASK STORE
+#   10. RESUMABLE STATUSES
+#   11. TASK RECORD
+#   12. TASK NAME SLUGS
+#   13. RESUMABLE TASKS
 # ============================================================
 
 """
@@ -109,6 +110,72 @@ def recall_builtin(query, limit=5):
             scored.append((score, text))
     scored.sort(key=lambda x: -x[0])
     return [t for _, t in scored[:limit]]
+
+
+# ============================================================
+# ROUTINES
+# ============================================================
+
+# A routine is the user's own named, plain-language instructions (V2 plan 1b):
+# a name, up to ROUTINE_TRIGGERS_MAX trigger phrases and up to
+# ROUTINE_LINES_MAX lines of steps, stored in the ``routines`` table of
+# memory.db (Memory ROUTINES (STORAGE) below; at most ROUTINES_MAX). The
+# agent re-plans from the steps on every run under every safety gate; the
+# Api checks the triggers (core/api.py INITIATIVE). Nothing is pre-approved.
+ROUTINE_NAME_MAX = 40
+ROUTINE_TRIGGERS_MAX = 5
+ROUTINE_TRIGGER_MAX = 60
+ROUTINE_TEXT_MAX = 1000
+ROUTINE_LINES_MAX = 10
+ROUTINES_MAX = 30
+
+_ROUTINE_BULLET_RX = re.compile(r"^\s*(?:\d{1,2}\s*[.):]|[-*•]|step\s+\d{1,2}\s*[.):])\s*",
+                                re.I)
+
+
+def _routine_phrase(text):
+    """One name or trigger: whitespace collapsed, quotes and end punctuation off."""
+    text = " ".join(str(text or "").split())
+    for _ in range(2):          # '"Focus mode".' -> quotes and end punctuation, in any order
+        text = text.strip(" \"'“”‘’").rstrip(".!?,;:").strip()
+    return text
+
+
+def clean_routine(name, triggers, instructions):
+    """(record, None) or (None, error label). ``triggers`` is a list or a
+    ";"-separated string; ``instructions`` one step per line (list bullets
+    and numbers are dropped). Over a cap = refused, never cut: the user sees
+    exactly what is saved. Labels: name, triggers, empty, too long, too many
+    lines."""
+    name = _routine_phrase(name)
+    if not name or len(name) > ROUTINE_NAME_MAX or not re.search(r"[A-Za-z0-9]", name):
+        return None, "name"
+    if isinstance(triggers, str):
+        triggers = triggers.split(";")
+    seen, trig = {name.lower()}, []
+    for t in triggers or []:
+        t = _routine_phrase(t)
+        if not t:
+            continue
+        if len(t) > ROUTINE_TRIGGER_MAX or not re.search(r"[A-Za-z0-9]", t):
+            return None, "triggers"
+        if t.lower() not in seen:
+            seen.add(t.lower())
+            trig.append(t)
+    if len(trig) > ROUTINE_TRIGGERS_MAX:
+        return None, "triggers"
+    lines = []
+    for raw in str(instructions or "").replace("\r", "\n").split("\n"):
+        line = " ".join(_ROUTINE_BULLET_RX.sub("", raw, count=1).split())
+        if line:
+            lines.append(line)
+    if not lines:
+        return None, "empty"
+    if len(lines) > ROUTINE_LINES_MAX:
+        return None, "too many lines"
+    if sum(len(x) for x in lines) + len(lines) - 1 > ROUTINE_TEXT_MAX:
+        return None, "too long"
+    return {"name": name, "triggers": trig, "lines": lines}, None
 
 
 # ============================================================
@@ -222,6 +289,13 @@ class Memory:
                 "SELECT value FROM user_profile WHERE key=?", (key,)
             ).fetchone()
         return row[0] if row else default
+
+    def delete_profile(self, key):
+        """Delete the one user_profile row ``key`` (exact); True if it existed."""
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM user_profile WHERE key=?", (key,))
+            self.conn.commit()
+        return cur.rowcount > 0
 
     def count_profile_prefix(self, prefix):
         """How many user_profile keys start with prefix (exact, no LIKE)."""
@@ -386,6 +460,86 @@ class Memory:
                 [(t, _keywords(t), now) for t in new],
             )
         return len(new), skipped, len(restore)
+
+    # ------------------------------------------------------------
+    # ROUTINES (STORAGE)
+    # ------------------------------------------------------------
+
+    def _routines_table(self):
+        with self._lock:
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS routines (name TEXT PRIMARY KEY COLLATE NOCASE, "
+                "triggers TEXT, instructions TEXT, created TEXT, last_run TEXT, "
+                "run_count INTEGER DEFAULT 0)")
+            self.conn.commit()
+
+    def list_routines(self):
+        """Every saved routine: [{name, triggers, lines, created, last_run,
+        run_count}], oldest first."""
+        self._routines_table()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT name,triggers,instructions,created,last_run,run_count FROM routines "
+                "ORDER BY created, name").fetchall()
+        out = []
+        for name, triggers, text, created, last_run, count in rows:
+            try:
+                trig = [str(t) for t in json.loads(triggers or "[]")]
+            except Exception:
+                trig = []
+            out.append({"name": name, "triggers": trig,
+                        "lines": [ln for ln in str(text or "").split("\n") if ln.strip()],
+                        "created": created or "", "last_run": last_run or "",
+                        "run_count": int(count or 0)})
+        return out
+
+    def save_routine(self, record):
+        """Store a ``clean_routine`` record: ("saved"|"updated", None), or
+        (None, "limit") when ROUTINES_MAX routines are already saved."""
+        self._routines_table()
+        now = datetime.now().isoformat()
+        with self._lock:
+            exists = self.conn.execute(
+                "SELECT created,last_run,run_count FROM routines WHERE name=?",
+                (record["name"],)).fetchone()
+            if not exists:
+                count = self.conn.execute("SELECT COUNT(*) FROM routines").fetchone()[0]
+                if count >= ROUTINES_MAX:
+                    return None, "limit"
+            self.conn.execute("DELETE FROM routines WHERE name=?", (record["name"],))
+            self.conn.execute(
+                "INSERT INTO routines (name,triggers,instructions,created,last_run,run_count) "
+                "VALUES (?,?,?,?,?,?)",
+                (record["name"], json.dumps(record["triggers"]), "\n".join(record["lines"]),
+                 exists[0] if exists else now, exists[1] if exists else None,
+                 exists[2] if exists else 0))
+            self.conn.commit()
+        return ("updated" if exists else "saved"), None
+
+    def delete_routine(self, name):
+        """Delete one routine by name (case-insensitive); True if it existed."""
+        self._routines_table()
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM routines WHERE name=?", (str(name or ""),))
+            self.conn.commit()
+        return cur.rowcount > 0
+
+    def delete_all_routines(self):
+        """Delete every routine; the number deleted."""
+        self._routines_table()
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM routines")
+            self.conn.commit()
+        return cur.rowcount
+
+    def mark_routine_run(self, name):
+        """Count one run of the routine and stamp its last run."""
+        self._routines_table()
+        with self._lock:
+            self.conn.execute(
+                "UPDATE routines SET run_count=run_count+1, last_run=? WHERE name=?",
+                (datetime.now().isoformat(), str(name or "")))
+            self.conn.commit()
 
 
 # ============================================================

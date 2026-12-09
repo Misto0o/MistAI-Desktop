@@ -1163,6 +1163,154 @@ class ProgressLog:
         return " ".join(parts)
 
 
+# ============================================================
+# CONTEXT STORE (LAST RESULT)
+# ============================================================
+
+# One in-memory store of what Mist last answered (never written to disk,
+# never logged), so follow-ups ("make it shorter", "open the second one")
+# see it. Filled when a task or chat reply ends (Api._note_last_result); the
+# agent notes the last browser element list / find_file result of the run
+# (LastResult.note_listing). Items: the answer's own numbered/bulleted lines
+# and URLs, else the last element list's Main content entries, else the last
+# find_file paths. Kept LAST_RESULT_KEEP_S. The router and the agent read it
+# through the same AgentLoop._recent_conversation_block.
+
+LAST_RESULT_KEEP_S = 900
+LAST_ANSWER_MAX_CHARS = 2000
+LAST_ITEMS_MAX = 8
+LAST_ITEM_CHARS = 80
+LAST_URL_MAX_CHARS = 200        # a cut URL would mislead: longer ones are left out
+LAST_ITEMS_BLOCK_MAX = 600
+
+# The RECENT CONVERSATION block: at most CONVO_TURNS turns; the newest Mist
+# turn keeps CONVO_LAST_MIST_CHARS, older turns CONVO_OLDER_CHARS; the whole
+# block (items included) stays within the old cap of 6 turns x 200 chars.
+CONVO_HEADER = ("\n    RECENT CONVERSATION (context only -- your task is the current user "
+                "message):\n")
+CONVO_TURNS = 5
+CONVO_LAST_MIST_CHARS = 600
+CONVO_OLDER_CHARS = 160
+CONVO_BLOCK_MAX = len(CONVO_HEADER) + 6 * (len("    Mist: ") + 200 + len("...") + 1)
+LAST_ITEMS_HEADER = "    LAST RESULT ITEMS (from Mist's last answer; \"the second one\" = item 2):"
+
+_ANSWER_ITEM_RX = re.compile(r"^\s*(?:\d{1,2}[.)]|[-*•])\s+(\S.*?)\s*$", re.M)
+_ANSWER_URL_RX = re.compile(r"https?://[^\s<>\"'\])]+")
+_LIST_LINE_RX = re.compile(r'^\s*\[(\d+)\]\s+[a-z]+(?:\s+"[^"\n]*")?[^\n]*$', re.M)
+_PATH_ITEM_RX = re.compile(r"[A-Za-z]:\\[^\r\n\"<>|*?]+")
+
+
+def _item_cut(text):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= LAST_ITEM_CHARS else text[:LAST_ITEM_CHARS - 3] + "..."
+
+
+def answer_items(answer):
+    """Items from an answer's own numbered or bulleted lines, then its URLs
+    not already inside one (up to LAST_ITEMS_MAX)."""
+    text = str(answer or "")
+    items = []
+    for m in _ANSWER_ITEM_RX.finditer(text):
+        line = m.group(1)
+        urls = [u.rstrip(".,;:") for u in _ANSWER_URL_RX.findall(line)]
+        # A line carrying a URL keeps the URL whole (cut, it would mislead).
+        keep = urls[0] if urls and len(line) > LAST_ITEM_CHARS else line
+        if len(keep) <= LAST_URL_MAX_CHARS:
+            items.append(keep if keep in urls else _item_cut(keep))
+    seen = " ".join(items)
+    for url in _ANSWER_URL_RX.findall(text):
+        url = url.rstrip(".,;:")
+        if url not in seen and len(url) <= LAST_URL_MAX_CHARS:
+            items.append(url)
+            seen += " " + url
+    return items[:LAST_ITEMS_MAX]
+
+
+def listing_items(text):
+    """Items from our own browser element list (``[12] link "Name"``): the
+    Main content entries when the list has that part, else every entry."""
+    text = str(text or "")
+    main = "Main content:"
+    if main in text:
+        part = text.split(main, 1)[1]
+        for stop in ("Elsewhere on screen", "A dialog is open"):
+            part = part.split(stop, 1)[0]
+        text = part
+    return [_item_cut(m.group(0)) for m in _LIST_LINE_RX.finditer(text)][:LAST_ITEMS_MAX]
+
+
+def path_items(text):
+    """Items from a find_file result: the paths it printed."""
+    out = []
+    for m in _PATH_ITEM_RX.finditer(str(text or "")):
+        path = m.group(0).strip().rstrip(".,;")
+        if path not in out and len(path) <= LAST_URL_MAX_CHARS:
+            out.append(path)
+    return out[:LAST_ITEMS_MAX]
+
+
+class LastResult:
+    """The last answer and its items, kept LAST_RESULT_KEEP_S (in memory)."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._answer, self._items, self._at = "", [], None
+        self._listing = None           # (kind, text) noted during the current run
+
+    def note_listing(self, action, success, text):
+        """A browser element list or a find_file result seen during the run."""
+        if not success or not text:
+            return
+        text = str(text)
+        with self._lock:
+            if str(action).startswith("browser_") and _LIST_LINE_RX.search(text):
+                self._listing = ("list", text)
+            elif action == "find_file" and _PATH_ITEM_RX.search(text):
+                self._listing = ("find", text)
+
+    def set_answer(self, answer):
+        """A task or chat reply ended with ``answer``: keep it and its items;
+        the run's noted listing is used (only) when the answer lists nothing."""
+        answer = str(answer or "")
+        with self._lock:
+            listing, self._listing = self._listing, None
+            items = answer_items(answer)
+            if not items and listing:
+                items = (listing_items if listing[0] == "list" else path_items)(listing[1])
+            self._answer = answer[:LAST_ANSWER_MAX_CHARS]
+            self._items = items
+            self._at = self._clock()
+
+    def _fresh(self):
+        return self._at is not None and self._clock() - self._at <= LAST_RESULT_KEEP_S
+
+    def items(self):
+        with self._lock:
+            return list(self._items) if self._fresh() else []
+
+    def answer(self):
+        with self._lock:
+            return self._answer if self._fresh() else ""
+
+    def clear(self):
+        with self._lock:
+            self._answer, self._items, self._at, self._listing = "", [], None, None
+
+
+def last_items_block(items):
+    """The LAST RESULT ITEMS lines, within LAST_ITEMS_BLOCK_MAX ("" for none)."""
+    if not items:
+        return ""
+    lines = [LAST_ITEMS_HEADER]
+    for i, item in enumerate(items, 1):
+        line = f"    {i}. {item}"
+        if sum(len(x) + 1 for x in lines) + len(line) + 1 > LAST_ITEMS_BLOCK_MAX:
+            break
+        lines.append(line)
+    return "\n".join(lines) + "\n" if len(lines) > 1 else ""
+
+
 class AgentLoop:
     PLANNING_MODEL_TIMEOUT = 30
     MAX_PHASES = 8
@@ -2264,6 +2412,9 @@ class AgentLoop:
             hint_text if hint_text is not None else task
         )
         convo_block = self._recent_conversation_block(task)
+        if LAST_ITEMS_HEADER in convo_block:          # the context store's items (count only)
+            items_part = convo_block.split(LAST_ITEMS_HEADER, 1)[1]
+            print(f"[Context] last result items: {len(re.findall(r'(?m)^    \d+\. ', items_part))}")
         declined_once = False
         steps_taken = 0
         last_action = "none"
@@ -3322,6 +3473,9 @@ class AgentLoop:
                 typed_state, executed_action, success,
                 getattr(self.api, "last_type_check", None))
             progress = getattr(self, "_progress", None)
+            store = getattr(self.api, "last_result", None)
+            if isinstance(store, LastResult):          # the context store's listing
+                store.note_listing(executed_action, success, result_text)
 
             # The breathing room after every step (0.2 s): with window events
             # it may end after STEP_SETTLE_FLOOR once the desktop is quiet.
@@ -3927,16 +4081,20 @@ class AgentLoop:
             print(f"[UIA] Error: {e if verbose_logs() else type(e).__name__}")
         return ""
 
-    def _recent_conversation_block(self, task, limit=6, max_chars=200, max_age_min=30):
-        """Last few user/assistant turns (recent ones only) so follow-ups like
-        'do that again' have context. Empty string if memory is unavailable."""
+    def _recent_conversation_block(self, task, limit=CONVO_TURNS, max_chars=CONVO_OLDER_CHARS,
+                                   max_age_min=30):
+        """The shared context store as one block (router and agent): the last
+        few user/assistant turns (recent ones only; the newest Mist turn up
+        to CONVO_LAST_MIST_CHARS, older ones ``max_chars``) and the LAST
+        RESULT ITEMS while fresh, within CONVO_BLOCK_MAX (oldest turns drop
+        first). "" when there is nothing (or memory is unavailable)."""
         from datetime import datetime, timedelta
 
         since = (datetime.now() - timedelta(minutes=max_age_min)).isoformat()
         try:
             rows = self.api.memory.get_recent_conversations(limit + 4, since=since)
         except Exception:
-            return ""
+            rows = []
         turns = [(r, str(m or "")) for r, m in rows if r in ("user", "assistant")]
         # ask_mistai stores the message before the agent runs; drop it only if
         # it really is this task (phase tasks embed the goal in a larger frame).
@@ -3945,18 +4103,21 @@ class AgentLoop:
             if newest and (newest == task.strip() or newest in task):
                 turns.pop()
         turns = turns[-limit:]
-        if not turns:
+        store = getattr(self.api, "last_result", None)
+        items = last_items_block(store.items()) if isinstance(store, LastResult) else ""
+        if not turns and not items:
             return ""
-        lines = [
-            f"    {'User' if r == 'user' else 'Mist'}: "
-            + (m if len(m) <= max_chars else m[:max_chars] + "...")
-            for r, m in turns
-        ]
-        return (
-            "\n    RECENT CONVERSATION (context only -- your task is the current user message):\n"
-            + "\n".join(lines)
-            + "\n"
-        )
+        newest_mist = max((i for i, (r, _m) in enumerate(turns) if r == "assistant"),
+                          default=-1)
+        lines = []
+        for i, (r, m) in enumerate(turns):
+            cap = CONVO_LAST_MIST_CHARS if i == newest_mist else max_chars
+            lines.append(f"    {'User' if r == 'user' else 'Mist'}: "
+                         + (m if len(m) <= cap else m[:cap] + "..."))
+        while lines and (len(CONVO_HEADER) + sum(len(x) + 1 for x in lines) + len(items)
+                         > CONVO_BLOCK_MAX):
+            lines.pop(0)
+        return CONVO_HEADER + "".join(x + "\n" for x in lines) + items
 
     def _build_system(
         self, gender, snap, screen_context, last_action, task_hints, convo_block="",
@@ -4029,7 +4190,7 @@ TOOL PRIORITY -- try tools in this order (cheapest and most reliable first):
 1. run_command (PowerShell) -- your DEFAULT for ANY operation or fact on this computer (dates, disk space, processes, files); if a one-liner can do it, do NOT click UI. Live or changing information from the internet comes from browser_search / browser_navigate + browser_get_text, not from web APIs called with run_command.
 2. Check "Open apps" before open_app: if the app is listed, use switch_app (its real process identity), never a guessed window title.
 3. INSIDE A BROWSER PAGE use the browser_* actions: they use the page's real structure (DOM) and either find the element or say they couldn't. NEVER use click_on_text, uia_click or read_screen_text inside a browser page (except the user's own Firefox, see BROWSER).
-4. In a focused NATIVE Windows app: enter text and keys with type_text / press_key / hotkey before any clicking. open_app, switch_app and ui_elements give a numbered control list: act by number (uia_click 8), prefer a shortcut key it shows, and read the result text (it says what changed) instead of re-reading the screen; click_on_text or vision only when the list is empty, says LOW INFORMATION or the control is unnamed. Unlabeled input boxes (control type "Edit"): focus them with uia_find_input, not a guessed name. Electron chat apps (Discord, Slack...) have misleading accessibility trees: there prefer click_on_text for the person's name AND the message box.
+4. In a focused NATIVE Windows app: enter text and keys with type_text / press_key / hotkey before any clicking. open_app, switch_app and ui_elements give a numbered control list: act by number (uia_click 8), prefer a shortcut key it shows, and read the result text (it says what changed) instead of re-reading the screen; click_on_text or vision only when the list is empty, says LOW INFORMATION or the control is unnamed. Unlabeled input boxes (control type "Edit"): focus them with uia_find_input, not a guessed name.
 5. click_on_text / click_nth (OCR+Vision) -- the last resort (see 4), or a canvas-only page with no DOM.
 6. click_coords -- LAST RESORT ONLY, with coordinates verified via read_screen_text.
 

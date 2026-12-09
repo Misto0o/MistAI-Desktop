@@ -98,6 +98,9 @@ def main():
     # Welcome home's work notes (only while it is on): VS Code's project and
     # its git state, read while VS Code is in front; no screenshots.
     api.start_work_notes()
+    # Settings > Assistant "Briefing at first launch" (off by default): the
+    # day's first launch shows a short local summary 3 s after the page loads.
+    api.start_briefing_when_ready(window)
     def _cleanup():
         # Signal all background loops to stop before interpreter teardown
         try:

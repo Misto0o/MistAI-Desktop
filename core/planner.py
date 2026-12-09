@@ -16,20 +16,22 @@
 #   7. QUESTION GOALS
 #   8. TRIVIALLY SIMPLE GOALS
 #   9. EXPECTED LONG TASKS
-#   10. MAKING A PLAN
-#   11. MICRO-STEP PATTERNS
-#   12. MICRO-STEP PLAN DETECTION
-#   13. DEPENDENCY CYCLE CHECK
-#   14. PLAN RUNNER
-#   15. CONVERSATION ROUTER
-#   16. ROUTER PROMPT
-#   17. BUILDING THE ROUTER PROMPT
-#   18. SINGLE-DELIVERABLE ANSWER
-#   19. ROUTE REASON LABELS
-#   20. PARSING THE ROUTE
-#   21. ROUTER MODEL CHOICE
-#   22. CHAT OR TASK DECISION
-#   23. TASK END MESSAGE
+#   10. ROUTINE PLANS
+#   11. MAKING A PLAN
+#   12. MICRO-STEP PATTERNS
+#   13. MICRO-STEP PLAN DETECTION
+#   14. DEPENDENCY CYCLE CHECK
+#   15. PLAN RUNNER
+#   16. CONVERSATION ROUTER
+#   17. ROUTER PROMPT
+#   18. BUILDING THE ROUTER PROMPT
+#   19. SINGLE-DELIVERABLE ANSWER
+#   20. THE CONTINUE ROUTE
+#   21. ROUTE REASON LABELS
+#   22. PARSING THE ROUTE
+#   23. ROUTER MODEL CHOICE
+#   24. CHAT OR TASK DECISION
+#   25. TASK END MESSAGE
 # ============================================================
 
 """
@@ -482,6 +484,44 @@ def expects_long_task(goal):
 
 
 # ============================================================
+# ROUTINE PLANS
+# ============================================================
+
+# A routine's run (core/api.py INITIATIVE) is the goal
+# "Run the routine 'X'." + ROUTINE_MARK + its numbered lines. make_plan never
+# calls the planning model for it: ROUTINE_ONE_PHASE_LINES lines or fewer run
+# as one phase; a longer routine becomes one chained phase per line. Every
+# phase is an ordinary agent phase, so every safety gate applies.
+ROUTINE_MARK = "\n\n[ROUTINE STEPS"
+ROUTINE_ONE_PHASE_LINES = 6
+_ROUTINE_NAME_RX = re.compile(r"^Run the routine '(.*?)'\.", re.S)
+_ROUTINE_LINE_RX = re.compile(r"^\d{1,2}\. (.+)$", re.M)
+
+
+def routine_goal(name, lines):
+    """The agent goal for running a saved routine (the user's own steps)."""
+    steps = "\n".join(f"{i}. {line}" for i, line in enumerate(lines, 1))
+    return (f"Run the routine '{name}'.{ROUTINE_MARK}: the user's own saved steps; do them "
+            f"in order and ask as usual before anything risky]\n{steps}")
+
+
+def plan_from_lines(goal):
+    """(Plan, task name) for a routine goal, with no planning call: one
+    phase for up to ROUTINE_ONE_PHASE_LINES lines, else one chained phase
+    per line (named after the routine, so it can be resumed by name)."""
+    m = _ROUTINE_NAME_RX.match(goal)
+    name = m.group(1) if m else "routine"
+    lines = _ROUTINE_LINE_RX.findall(goal.split(ROUTINE_MARK, 1)[-1])
+    if len(lines) <= ROUTINE_ONE_PHASE_LINES:
+        return Plan([PlanNode("main", goal)]), ""
+    nodes = []
+    for i, line in enumerate(lines, 1):
+        nodes.append(PlanNode(f"step_{i}", f"Routine '{name}', step {i} of {len(lines)}: {line}",
+                              depends_on=[f"step_{i - 1}"] if i > 1 else []))
+    return Plan(nodes), name[:48]
+
+
+# ============================================================
 # MAKING A PLAN
 # ============================================================
 
@@ -502,6 +542,10 @@ def make_plan(api, goal, model):
         # "continue": the unfinished task's goal + its progress (one phase).
         print("[Planner] skipped (continue)")
         return Plan([PlanNode("main", goal)]), ""
+    if ROUTINE_MARK in goal:
+        # A saved routine: its own lines, no planning call (ROUTINE PLANS).
+        print("[Planner] skipped (routine)")
+        return plan_from_lines(goal)
     if (
         len(goal.split()) < 2
         or _is_browser_task_goal(goal)
@@ -1049,6 +1093,13 @@ Use "task" for everything else: anything about this computer, its screen, files,
 In a chat reply, never claim you did, opened, checked, saw or changed anything on the computer."""
 
 
+# The "continue" route (only while an unfinished task is kept, Api._unfinished_task):
+# one line naming its goal, the third route value and its rule.
+UNFINISHED_GOAL_CHARS = 120
+_ROUTE_FIELD = '"route": "chat" or "task"'
+_ROUTE_FIELD_CONTINUE = '"route": "chat", "task" or "continue"'
+_CONTINUE_RULE = '\nUse "continue" only to carry on that unfinished task; never when unsure.'
+
 # MISTAI_SINGLE_SHOT (default on; 0 = off): the extra field and its rule.
 _REPLY_FIELD = '"reply": "your spoken answer, empty for task"}'
 _SINGLE_RULE = ('\nFor "task", "single" is true only when the message asks for ONE deliverable '
@@ -1060,17 +1111,26 @@ _SINGLE_RULE = ('\nFor "task", "single" is true only when the message asks for O
 # BUILDING THE ROUTER PROMPT
 # ============================================================
 
-def build_prompt(message, now, history="", title="", single=False):
+def build_prompt(message, now, history="", title="", single=False, unfinished=""):
     """The routing prompt. ``now`` is the system clock string, ``history`` the
     agent's recent-conversation block, ``title`` "sir"/"ma'am" or "".
-    ``single`` adds the one-deliverable field (MISTAI_SINGLE_SHOT)."""
-    text = _PROMPT.format(
+    ``single`` adds the one-deliverable field (MISTAI_SINGLE_SHOT).
+    ``unfinished`` (the kept unfinished task's goal) adds its line and the
+    "continue" route; without it the prompt is unchanged."""
+    template = _PROMPT
+    if unfinished:
+        goal = " ".join(str(unfinished).split())[:UNFINISHED_GOAL_CHARS]
+        template = template.replace(_ROUTE_FIELD, _ROUTE_FIELD_CONTINUE, 1)
+        history = f"{history}UNFINISHED TASK: {json.dumps(goal)}\n"
+    text = template.format(
         address=f" Occasionally address the user as {title}, not in every reply."
         if title else "",
         now=now,
         history=history,
         message=json.dumps(str(message)),
     )
+    if unfinished:
+        text += _CONTINUE_RULE
     if single:
         text = text.replace(_REPLY_FIELD, _REPLY_FIELD[:-1] + ', "single": true or false}', 1)
         text += _SINGLE_RULE
@@ -1092,6 +1152,55 @@ def parse_single(raw):
     except Exception:
         return False
     return isinstance(data, dict) and data.get("route") == "task" and data.get("single") is True
+
+
+# ============================================================
+# THE CONTINUE ROUTE
+# ============================================================
+
+def _route_value(raw):
+    """The reply's "route" string, or None when it is not a JSON object."""
+    try:
+        cleaned = (raw or "").strip()
+        for fence in ("```json", "```"):
+            if fence in cleaned:
+                cleaned = cleaned.split(fence)[1].split("```")[0]
+        data = json.loads(cleaned.strip())
+    except Exception:
+        return None
+    return data.get("route") if isinstance(data, dict) else None
+
+
+def parse_continue(raw):
+    """True only for an explicit {"route": "continue"} (doubt = task)."""
+    return _route_value(raw) == "continue"
+
+
+# The local fallback, used ONLY when the router gave no usable decision and an
+# unfinished task is kept: the whole message (after a Mist/please lead-in) is
+# a bare request to carry on.
+_LOCAL_CONTINUE_RX = re.compile(
+    r"^(?:continue|resume|proceed|keep going|carry on|go on|finish(?: it| that)?"
+    r"|pick up where (?:you|we) left off|continue where (?:you|we) left off)"
+    r"(?: (?:the|that|my) task| it| please| now)*$")
+
+
+def looks_like_continue(message):
+    """Cheap local guess (router failed only): a bare "carry on" request."""
+    text = re.sub(r"[^a-z' ]", " ", str(message or "").lower())
+    text = " ".join(_LEAD_IN_RX.sub("", " ".join(text.split()), count=1).split())
+    text = re.sub(r"^please ", "", text)
+    return bool(_LOCAL_CONTINUE_RX.match(text))
+
+
+def _unfinished_goal(api):
+    """The kept unfinished task's goal ("" for none or a bare test object)."""
+    fn = getattr(type(api), "_unfinished_task", None)
+    try:
+        kept = fn(api) if callable(fn) else None
+    except Exception:
+        kept = None
+    return str(kept.get("goal") or "") if isinstance(kept, dict) else ""
 
 
 # ============================================================
@@ -1194,7 +1303,7 @@ def looks_like_action(message):
     return bool(first) and first.group(0) in _ACTION_VERBS
 
 
-def _route_call(api, message, gender, model, timeout, single):
+def _route_call(api, message, gender, model, timeout, single, unfinished=""):
     """One routing call: the raw reply ("" on any failure or timeout)."""
     try:
         history = api.agent._recent_conversation_block(message)
@@ -1205,7 +1314,7 @@ def _route_call(api, message, gender, model, timeout, single):
     t_call = time.perf_counter()
     raw = planner._llm(
         api,
-        build_prompt(message, now, history, title, single=single),
+        build_prompt(message, now, history, title, single=single, unfinished=unfinished),
         _model_for(api, model),
         timeout=timeout,
         label="Conversation",
@@ -1221,25 +1330,32 @@ def try_chat(api, message, gender="none", model=None):
     """Answer ``message`` as conversation, or return None to hand it to the
     agent. Never raises. ``model`` is the request's model (ask_mistai). A
     timed-out routing call is retried once with CHAT_RETRY_TIMEOUT; if that
-    fails too, ``looks_like_action`` decides (agent, or CHAT_SLOW_REPLY)."""
+    fails too, ``looks_like_action`` decides (agent, or CHAT_SLOW_REPLY).
+    While an unfinished task is kept the router may also answer "continue":
+    then ``api._router_continue`` is True and None is returned; when the
+    router gave no usable decision, ``looks_like_continue`` decides it."""
     t0 = time.monotonic()
     timeout = chat_timeout()
     reason = ""
     path = ""
     single = single_shot_enabled()
+    unfinished = _unfinished_goal(api)
+    cont = False
+    raw = ""
     try:
         api._single_shot_goal = None    # a hint is only ever for this message
+        api._router_continue = False
     except Exception:
         pass
     try:
         t_try = time.monotonic()
-        raw = _route_call(api, message, gender, model, timeout, single)
+        raw = _route_call(api, message, gender, model, timeout, single, unfinished)
         if not (raw or "").strip() and time.monotonic() - t_try >= timeout * 0.95:
             retry = max(float(CHAT_RETRY_TIMEOUT), timeout)
             print(f"[Conversation] router timed out after {timeout:.1f}s -- retrying with "
                   f"{retry:.1f}s")
             t_try = time.monotonic()
-            raw = _route_call(api, message, gender, model, retry, single)
+            raw = _route_call(api, message, gender, model, retry, single, unfinished)
             path = "retry"
             if not (raw or "").strip():
                 path = ("local: action-like" if looks_like_action(message)
@@ -1249,12 +1365,21 @@ def try_chat(api, message, gender="none", model=None):
                       f" -- deciding locally: {path.split(': ')[1]}")
         reply = parse_route(raw)
         reason = route_reason(raw)
-        if single and reply is None:
+        if unfinished:
+            if parse_continue(raw):
+                cont = True
+            elif _route_value(raw) not in ("chat", "task") and looks_like_continue(message):
+                cont, path = True, "local: continue"
+            if cont:
+                reply, reason = None, ""
+        if single and reply is None and not cont:
             one = parse_single(raw)
             print(f"[Conversation] single deliverable: {'yes' if one else 'no'}")
             if one:
                 api._single_shot_goal = str(message)
-        if path == "local: conversation":
+        if cont:
+            pass
+        elif path == "local: conversation":
             reply, reason = CHAT_SLOW_REPLY, ""
         elif path == "local: action-like":
             reason = ""
@@ -1262,6 +1387,12 @@ def try_chat(api, message, gender="none", model=None):
         print(f"[Conversation] Router failed ({e if verbose_logs() else type(e).__name__}) "
               "-- routing to agent")
         reply, reason = None, "error"
+        if unfinished and looks_like_continue(message):
+            cont, path, reason = True, "local: continue", ""
+    try:
+        api._router_continue = cont
+    except Exception:
+        pass
     elapsed = time.monotonic() - t0
     if reason == "no reply" and elapsed >= timeout * 0.95:
         reason = "timeout"
@@ -1274,7 +1405,7 @@ def try_chat(api, message, gender="none", model=None):
     elif path == "retry":
         label = f"retry, {label}"
     print(
-        f"[Conversation] route={'chat' if reply else 'task'} "
+        f"[Conversation] route={'continue' if cont else 'chat' if reply else 'task'} "
         f"in {elapsed:.2f}s" + (f" ({label})" if label else "")
     )
     return reply

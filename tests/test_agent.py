@@ -63,6 +63,8 @@
 #   56. TASK PROGRESS SUMMARY, WRAP-UP NUDGE AND CONTINUE
 #   57. PROVIDER HEALTH
 #   58. REPLY COUNTER AND USER-WAIT TIMING
+#   59. CONTEXT STORE (LAST RESULT)
+#   59. CONTEXT STORE (LAST RESULT)
 # ============================================================
 
 """The agent loop: safety gates, repeats and the done check, loop cycles, batched steps, network failures, prompt rules, size and action playbook."""
@@ -1666,12 +1668,13 @@ def test_recent_conversation_reaches_system_prompt_without_repeating_task(monkey
     loop._loop("perform a test task", "test-model", "none", "text", None)
 
     system = requests_sent[0]["system"]
-    assert seen["limit"] == 10 and seen["since"]
+    assert seen["limit"] == 9 and seen["since"]           # CONVO_TURNS + 4
     assert "RECENT CONVERSATION" in system
     assert "User: open the latest report" in system
     assert "Mist: turn 5" in system
     assert "turn 0" not in system and "old session summary" not in system
-    assert "Mist: " + "x" * 200 + "..." in system and "x" * 201 not in system
+    # An older Mist turn keeps CONVO_OLDER_CHARS (the newest one keeps more).
+    assert "Mist: " + "x" * 160 + "..." in system and "x" * 161 not in system
     assert "User: perform a test task" not in system
 
 
@@ -2935,14 +2938,16 @@ STATES = {
 # selection, no delete), paid for by dropping the move/copy parenthetical that only
 # repeated the move_files / copy_files menu lines, then for the never-make-up-a-URL
 # rule saying a search result never shows that something is the user's own, then for
-# done's menu line naming its spoken-line parameter (same length, 47 chars).
+# done's menu line naming its spoken-line parameter (same length, 47 chars), then for
+# the Electron chat-apps sentence moved into config.APP_NOTES (V2 batch 1), then for
+# the routine menu line (V2 batch 1; paid for by the Electron sentence).
 PROMPT_HASHES = {
-    "plain": "72f36502b6217c121a20a739eb4abde020bfa1fef20a599cc3114fc8898f42a4",
-    "project": "3077e17d9f85d89b66d304e8b419fdc38d9b0a97baff25f5a628da6689dced0b",
-    "long-screen": "1b040c42750f4efde71043b71a955ce8e5b764f69ef37553a84b3952c6498730",
-    "hints-and-conversation": "07ad397f967c5a21cc33f685a091d591a272bd29148dbbc1f305e6a4929ad967",
+    "plain": "2678e95d144d5fd212d83341b665e5ec1a842f562d8a176b074d5d16f18f5507",
+    "project": "1032db122d1fad5c28d3ddfbb8fffda8188d332307e1a8a85f4fb72c72481402",
+    "long-screen": "90449826b80a4033d6a1201b16dc5b42ef0c16c4a19b242e43da14ff6c05b97d",
+    "hints-and-conversation": "b9b0eb8a967d476c0be7a3e5aa1af98bf5c6607017120772bec39e6146e92a73",
 }
-PLAIN_LENGTH = 16597            # 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16538            # 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================
@@ -3018,6 +3023,35 @@ def test_the_plain_prompt_length_is_pinned_with_headroom():
     n = len(build("plain"))
     assert n == PLAIN_LENGTH
     assert n < BACKEND_SYSTEM_LIMIT * 0.8
+
+
+# ============================================================
+# SYSTEM PROMPT SIZE GUARD
+# ============================================================
+
+# The V2 plan's budget (jarvis-plan 7.4): the system prompt with empty screen,
+# workspace and history must never grow past this. Later features pay for
+# their own lines (APP_NOTES, playbook entries, result text) instead.
+PROMPT_BUDGET = 16_569
+
+
+def test_the_empty_system_prompt_stays_within_its_budget():
+    api = SimpleNamespace(workspace=SimpleNamespace(context_block=lambda: ""),
+                          _resolve_path_placeholders=lambda p: p)
+    text = AgentLoop(api, None)._build_system("none", {"open_apps": []}, "", "", [])
+    # The clock line is the only moving part: measure it at its longest.
+    text = re.sub(r"CURRENT DATE/TIME: [^\n]*",
+                  "CURRENT DATE/TIME: Wednesday, September 30, 2026 at 12:00 PM", text)
+    assert len(text) <= PROMPT_BUDGET, len(text)
+
+
+def test_the_electron_chat_tip_is_an_app_note_not_a_prompt_rule():
+    from core.config import ELECTRON_CHAT_NOTE, app_note
+
+    assert "Electron" not in build("plain")
+    for name in ("discord", "slack", "msteams", "whatsapp", "signal"):
+        assert app_note(name)[1] == ELECTRON_CHAT_NOTE
+    assert app_note("notepad") == ("", "")
 
 
 @pytest.mark.parametrize("batching", ["1", "0"])
@@ -4198,32 +4232,66 @@ def test_answer_panel_shows_the_summary_instead_of_the_error():
     assert m.visible("answer", busy=False) and not m.visible("error", busy=False)
 
 
+class _TpMemory:
+    """user_profile rows in a dict (the unfinished_task row)."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def get_profile(self, key, default=None):
+        return self.rows.get(key, default)
+
+    def set_profile(self, key, value):
+        self.rows[key] = value
+
+    def delete_profile(self, key):
+        return self.rows.pop(key, None) is not None
+
+
 def _tp_api():
-    api = SimpleNamespace()
+    api = _TpApi.__new__(_TpApi)
+    api.memory = _TpMemory()
     api.__dict__["_task_goal"] = "find a white dresser"
-    api._normalize_utterance = _TpApi._normalize_utterance
-    api.CONTINUE_UTTERANCES = _TpApi.CONTINUE_UTTERANCES
-    api.UNFINISHED_KEEP_S = _TpApi.UNFINISHED_KEEP_S
     return api
 
 
 def test_continue_resumes_the_unfinished_goal_with_its_summary():
     api = _tp_api()
-    assert _TpApi._continue_goal(api, "continue") is None          # nothing kept yet
-    _TpApi._remember_unfinished(api, "I did 3 steps: 3 clicks. " + _tp_agent.CONTINUE_OFFER)
-    goal = _TpApi._continue_goal(api, "Continue.")
+    assert api._unfinished_task() is None and api._continue_goal(None) is None
+    api._remember_unfinished("I did 3 steps: 3 clicks. " + _tp_agent.CONTINUE_OFFER)
+    goal = api._continue_goal(api._unfinished_task())
     assert goal.startswith("find a white dresser" + _tp_agent.CONTINUE_MARK)
     assert "I did 3 steps: 3 clicks." in goal and _tp_agent.CONTINUE_OFFER not in goal
-    assert _TpApi._continue_goal(api, "continue the dishes") is None
     plan, _name = _tp_planner.make_plan(SimpleNamespace(), goal, "gemini")
     assert len(plan.nodes) == 1
+    # No phrase list any more: the router decides (planner CONTINUE ROUTE).
+    assert not hasattr(_TpApi, "CONTINUE_UTTERANCES")
 
 
-def test_continue_is_not_kept_forever(monkeypatch):
+def test_the_unfinished_task_survives_a_restart_for_a_day_then_expires():
     api = _tp_api()
-    _TpApi._remember_unfinished(api, "I did 1 step.")
-    api.__dict__["_unfinished"]["at"] -= _TpApi.UNFINISHED_KEEP_S + 1
-    assert _TpApi._continue_goal(api, "keep going") is None
+    api._remember_unfinished("I did 1 step. " + "x" * 3000)
+    saved = json.loads(api.memory.rows["unfinished_task"])
+    assert saved["goal"] == "find a white dresser" and len(saved["summary"]) == 1000
+    # A new process: nothing in memory, the row is read back.
+    fresh = _TpApi.__new__(_TpApi)
+    fresh.memory = api.memory
+    assert fresh._unfinished_task()["goal"] == "find a white dresser"
+    assert fresh.get_unfinished_task() == {"kept": True, "hours": 0}
+    fresh.__dict__["_unfinished"]["at"] -= _TpApi.UNFINISHED_KEEP_S + 1
+    assert fresh._unfinished_task() is None and "unfinished_task" not in api.memory.rows
+    assert _TpApi.UNFINISHED_KEEP_S == 24 * 3600
+
+
+def test_forgetting_clears_memory_and_disk_and_bad_rows_are_ignored():
+    api = _tp_api()
+    api._remember_unfinished("I did 1 step.")
+    assert api.forget_unfinished_task() == {"success": True}
+    assert api._unfinished_task() is None and api.memory.rows == {}
+    for raw in ("not json", "[1]", '{"goal": "", "at": 1}', '{"goal": "x"}'):
+        api.memory.rows["unfinished_task"] = raw
+        assert api._unfinished_task() is None
+    assert api.get_unfinished_task() == {"kept": False, "hours": 0}
 
 
 # ============================================================
@@ -4450,3 +4518,116 @@ def test_the_loop_takes_guard_waits_out_of_exec_and_times_both_questions():
     assert src.count("self.note_user_wait(") >= 1                         # ask_user
     assert "self.note_user_wait(" in inspect.getsource(AgentLoop._ask_confirmation)
 
+
+
+# ============================================================
+# CONTEXT STORE (LAST RESULT)
+# ============================================================
+
+# agent.py CONTEXT STORE: the last answer's items reach the router and the
+# agent through one block, within the old size cap, for 15 minutes.
+
+def _ctx_api(rows, store=None):
+    return SimpleNamespace(
+        memory=SimpleNamespace(get_recent_conversations=lambda limit, since=None: rows),
+        last_result=store)
+
+
+def test_answer_items_take_numbered_bulleted_lines_then_urls():
+    from core.agent import answer_items
+
+    text = ("Here are three:\n1. Alpha Lake trail\n2) Beta Ridge\n- Gamma loop "
+            "https://example.org/g\nAlso see https://example.com/x.")
+    items = answer_items(text)
+    assert items[:3] == ["Alpha Lake trail", "Beta Ridge", "Gamma loop https://example.org/g"]
+    assert items[3] == "https://example.com/x"
+    many = "x\n" + "\n".join(f"{i}. item {i}" for i in range(1, 12))
+    assert answer_items(many) == [f"item {i}" for i in range(1, 9)]
+    assert len(answer_items("- " + "word " * 40)[0]) == 80
+    # A long line carrying a URL keeps the URL whole, never a cut one.
+    assert answer_items("- " + "see " * 30 + "https://example.org/a/b") == [
+        "https://example.org/a/b"]
+    assert answer_items("Plain prose with no list.") == []
+
+
+def test_listing_items_take_main_content_entries_and_path_items_take_paths():
+    from core.agent import listing_items, path_items
+
+    listing = ("PAGE ELEMENTS (page content...):\nA dialog is open and may block the page:\n"
+               '[1] button "Accept"\nMain content:\n[12] link "First video"\n'
+               '[14] link "Second video"\nElsewhere on screen (menus, header, footer):\n'
+               '[3] link "Home"')
+    assert listing_items(listing) == ['[12] link "First video"', '[14] link "Second video"']
+    assert listing_items('[5] button "Go"\n[6] link "Next"') == ['[5] button "Go"',
+                                                                 '[6] link "Next"']
+    found = "Found 2:\nC:\\Users\\u\\Documents\\a.txt\nC:\\Users\\u\\Desktop\\a.txt"
+    assert path_items(found) == ["C:\\Users\\u\\Documents\\a.txt", "C:\\Users\\u\\Desktop\\a.txt"]
+
+
+def test_last_result_prefers_the_answers_items_then_the_runs_listing_and_expires():
+    from core.agent import LAST_RESULT_KEEP_S, LastResult
+
+    clock = [100.0]
+    store = LastResult(clock=lambda: clock[0])
+    store.note_listing("browser_search", True, 'Main content:\n[12] link "A"\n[14] link "B"')
+    store.note_listing("browser_click", False, '[99] link "failed run"')     # failures ignored
+    store.set_answer("I searched and listed the results.")
+    assert store.items() == ['[12] link "A"', '[14] link "B"']
+    # The listing belongs to that run only; an answer with its own list wins.
+    store.set_answer("1. one\n2. two")
+    assert store.items() == ["one", "two"]
+    store.set_answer("Nothing listed.")
+    assert store.items() == []
+    store.note_listing("find_file", True, "C:\\x\\report.docx")
+    store.set_answer("Found it.")
+    assert store.items() == ["C:\\x\\report.docx"] and store.answer() == "Found it."
+    clock[0] += LAST_RESULT_KEEP_S + 1
+    assert store.items() == [] and store.answer() == ""
+    store.set_answer("x" * 5000)
+    assert len(store.answer()) == 2000
+
+
+def test_the_block_shows_items_and_gives_the_newest_mist_turn_more_room():
+    from core.agent import LastResult
+
+    store = LastResult()
+    store.set_answer("1. Alpha\n2. Beta")
+    rows = [("user", "list two"), ("assistant", "a" * 900), ("user", "next"),
+            ("assistant", "b" * 900)]
+    block = AgentLoop(_ctx_api(rows, store), None)._recent_conversation_block("open the 2nd one")
+    assert "Mist: " + "b" * 600 + "..." in block and "b" * 601 not in block
+    assert "Mist: " + "a" * 160 + "..." in block and "a" * 161 not in block
+    assert "LAST RESULT ITEMS" in block and "    2. Beta" in block
+    # Items alone (no turns in the window) still give a block.
+    alone = AgentLoop(_ctx_api([], store), None)._recent_conversation_block("open the 2nd one")
+    assert "    1. Alpha" in alone
+    assert AgentLoop(_ctx_api([], LastResult()), None)._recent_conversation_block("x") == ""
+
+
+def test_the_block_never_exceeds_the_old_cap_and_drops_oldest_turns_first():
+    from core.agent import CONVO_BLOCK_MAX, LastResult
+
+    # The old block: 6 turns of 200 chars + "..." with its header.
+    assert CONVO_BLOCK_MAX == 1366
+    store = LastResult()
+    store.set_answer("\n".join(f"- item {i} " + "z" * 90 for i in range(8)))
+    rows = [("user" if i % 2 else "assistant", f"t{i} " + "q" * 900) for i in range(10)]
+    block = AgentLoop(_ctx_api(rows, store), None)._recent_conversation_block("new")
+    assert len(block) <= CONVO_BLOCK_MAX
+    assert "LAST RESULT ITEMS" in block and "t9 " in block and "t0 " not in block
+
+
+def test_router_and_agent_read_the_same_block():
+    from core import planner
+
+    assert "api.agent._recent_conversation_block(message)" in inspect.getsource(
+        planner._route_call)
+
+
+def test_the_loop_notes_listings_and_ask_mistai_keeps_the_answer():
+    from core.api import Api
+
+    loop_src = inspect.getsource(AgentLoop._loop_steps)
+    assert "store.note_listing(executed_action, success, result_text)" in loop_src
+    src = inspect.getsource(Api.ask_mistai)
+    assert src.count("self._note_last_result(") == 2           # chat reply + task speech

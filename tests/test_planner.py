@@ -34,6 +34,8 @@
 #   27. ORB SIGNALS FROM THE PLAN RUNNER HELPERS
 #   28. ORB SIGNALS FROM THE PLAN RUNNER TESTS
 #   29. TASK END MESSAGE
+#   30. CONTINUE ROUTE
+#   31. ROUTINE PLANS
 # ============================================================
 
 """The planner, the tool registry and the conversation router."""
@@ -1737,3 +1739,187 @@ def test_a_crash_in_the_task_thread_is_announced(monkeypatch):
     agent_mod.AgentLoop(api, None).run_project("t", "m", "none", input_mode="voice",
                                                on_error=errors.append)
     assert spoken == ["Something broke inside MistAI."] and errors
+
+
+# ============================================================
+# CONTINUE ROUTE
+# ============================================================
+
+# planner CONTINUE ROUTE: while an unfinished task is kept (Api._unfinished_task)
+# the router gets one line naming it and may answer "continue"; doubt = task;
+# with no usable router decision a bare "carry on" decides locally.
+
+class _ContinueApi:
+    """A router api with a kept unfinished task (or none)."""
+
+    def __init__(self, goal=""):
+        self.goal = goal
+        self.agent = SimpleNamespace(_recent_conversation_block=lambda _m: "")
+
+    def _unfinished_task(self):
+        return {"goal": self.goal, "summary": "", "at": 0} if self.goal else None
+
+
+def test_the_unfinished_line_and_route_appear_only_when_a_task_is_kept():
+    plain = conversation.build_prompt("go on", NOW)
+    assert "UNFINISHED TASK" not in plain and '"continue"' not in plain
+    p = conversation.build_prompt("go on", NOW, unfinished="find a white dresser " + "x" * 300)
+    assert 'UNFINISHED TASK: "find a white dresser ' in p
+    assert '"route": "chat", "task" or "continue"' in p
+    assert p.endswith(conversation._CONTINUE_RULE) and "never when unsure" in p
+    line = next(l for l in p.splitlines() if l.startswith("UNFINISHED TASK"))
+    assert len(line) <= len("UNFINISHED TASK: ") + 2 + 120
+    # The router prompt grows by about the plan's 90 chars plus the goal.
+    assert len(p) - len(plain) - 120 <= 110
+
+
+def test_router_prompt_without_unfinished_is_byte_identical_to_before():
+    # The old template, untouched: the line and rule are added, never edited in.
+    assert '"route": "chat" or "task"' in conversation._PROMPT
+    assert "UNFINISHED" not in conversation._PROMPT
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ('{"route": "continue", "reply": ""}', True),
+    ('```json\n{"route": "continue"}\n```', True),
+    ('{"route": "task", "reply": ""}', False),
+    ('{"route": "Continue"}', False),
+    ("continue", False),
+    ("", False),
+    (None, False),
+    ('[{"route": "continue"}]', False),
+])
+def test_parse_continue_needs_an_explicit_continue_route(raw, expected):
+    assert conversation.parse_continue(raw) is expected
+
+
+def test_the_router_continue_sets_the_flag_and_logs_the_route(monkeypatch, capsys):
+    prompts = []
+    monkeypatch.setattr("core.planner._llm",
+                        lambda api, prompt, *a, **k: prompts.append(prompt)
+                        or '{"route": "continue", "reply": ""}')
+    api = _ContinueApi("find a white dresser")
+    assert conversation.try_chat(api, "pick up where we left off") is None
+    assert api._router_continue is True
+    assert "UNFINISHED TASK" in prompts[0]
+    out = capsys.readouterr().out
+    assert "[Conversation] route=continue in " in out and "dresser" not in out
+
+
+def test_a_continue_reply_with_nothing_kept_is_a_task(monkeypatch):
+    prompts = []
+    monkeypatch.setattr("core.planner._llm",
+                        lambda api, prompt, *a, **k: prompts.append(prompt)
+                        or '{"route": "continue", "reply": ""}')
+    api = _ContinueApi("")
+    assert conversation.try_chat(api, "continue") is None
+    assert api._router_continue is False and "UNFINISHED" not in prompts[0]
+
+
+@pytest.mark.parametrize("raw", ["", "garbled", '{"x": 1}'])
+def test_the_local_fallback_decides_only_when_the_router_gave_no_decision(monkeypatch, raw,
+                                                                          capsys):
+    monkeypatch.setattr("core.planner._llm", lambda *a, **k: raw)
+    api = _ContinueApi("find a white dresser")
+    assert conversation.try_chat(api, "Mist, keep going please") is None
+    assert api._router_continue is True
+    assert "(local: continue)" in capsys.readouterr().out
+    assert conversation.try_chat(api, "keep going with the dishes") is None
+    assert api._router_continue is False
+
+
+def test_an_explicit_task_or_chat_route_is_never_overridden(monkeypatch):
+    api = _ContinueApi("find a white dresser")
+    monkeypatch.setattr("core.planner._llm", lambda *a, **k: '{"route": "task", "reply": ""}')
+    assert conversation.try_chat(api, "continue") is None and api._router_continue is False
+    monkeypatch.setattr("core.planner._llm", lambda *a, **k: '{"route": "chat", "reply": "Ok."}')
+    assert conversation.try_chat(api, "continue") == "Ok." and api._router_continue is False
+
+
+def test_a_router_error_still_allows_the_local_continue(monkeypatch):
+    def boom(*_a, **_k):
+        raise AttributeError("api_manager")
+
+    monkeypatch.setattr("core.planner._llm", boom)
+    api = _ContinueApi("find a white dresser")
+    assert conversation.try_chat(api, "continue") is None and api._router_continue is True
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("continue", True), ("Continue.", True), ("please continue", True),
+    ("Mist, carry on", True), ("go on", True), ("resume", True), ("finish it", True),
+    ("pick up where we left off", True), ("keep going please", True),
+    ("continue the task", True), ("continue the dishes", False),
+    ("go on youtube", False), ("resume my playlist", False), ("open notepad", False), ("", False),
+])
+def test_looks_like_continue(message, expected):
+    assert conversation.looks_like_continue(message) is expected
+
+
+def _continue_routing_api(monkeypatch, router_reply):
+    api = _routing_api(monkeypatch, router_reply)
+    rows = {}
+    api.memory = SimpleNamespace(
+        get_profile=lambda key, default=None: rows.get(key, default),
+        set_profile=lambda key, value: rows.__setitem__(key, value),
+        delete_profile=lambda key: rows.pop(key, None) is not None,
+        add_conversation=lambda *a: api.rec["convo"].append(a),
+    )
+    api.rows = rows
+    api._task_goal = "find a white dresser"
+    api._remember_unfinished("I did 2 steps: 2 clicks.")
+    return api
+
+
+def test_ask_mistai_runs_the_kept_goal_when_the_router_says_continue(monkeypatch):
+    api = _continue_routing_api(monkeypatch, '{"route": "continue", "reply": ""}')
+    Api.ask_mistai(api, "pick up where we left off")
+    (kind, args), = api.agent.runs
+    assert kind == "run" and args[0].startswith("find a white dresser" + planner.CONTINUE_MARK)
+    assert "I did 2 steps: 2 clicks." in args[0]
+    assert api._task_goal == "find a white dresser"
+    assert api.rec["convo"][0] == ("user", "pick up where we left off")
+    assert "unfinished_task" in api.rows                 # kept until it succeeds
+    _finish(api)
+
+
+def test_ask_mistai_drops_the_unfinished_task_when_another_task_starts(monkeypatch):
+    api = _continue_routing_api(monkeypatch, '{"route": "task", "reply": ""}')
+    Api.ask_mistai(api, "open notepad")
+    (kind, args), = api.agent.runs
+    assert args[0] == "open notepad" and "unfinished_task" not in api.rows
+    _finish(api)
+
+
+# ============================================================
+# ROUTINE PLANS
+# ============================================================
+
+# planner ROUTINE PLANS: a routine's goal never calls the planning model;
+# up to six lines run as one phase, longer ones as one chained phase per line.
+
+def test_a_short_routine_is_one_phase_without_a_planning_call(monkeypatch):
+    calls = []
+    monkeypatch.setattr("core.planner._llm", lambda *a, **k: calls.append(1) or "")
+    goal = planner.routine_goal("focus mode", ["open Spotify", "set volume to 30%"])
+    assert goal.startswith("Run the routine 'focus mode'." + planner.ROUTINE_MARK)
+    plan, name = planner.make_plan(SimpleNamespace(), goal, "gemini")
+    assert plan.order == ["main"] and plan.nodes["main"].desc == goal and name == ""
+    assert calls == []
+
+
+def test_a_long_routine_becomes_one_chained_phase_per_line(monkeypatch):
+    monkeypatch.setattr("core.planner._llm", lambda *a, **k: pytest.fail("planner called"))
+    lines = [f"step text {i}" for i in range(1, 9)]
+    plan, name = planner.make_plan(SimpleNamespace(), planner.routine_goal("Mom's day", lines),
+                                   "gemini")
+    assert name == "Mom's day" and plan.order == [f"step_{i}" for i in range(1, 9)]
+    assert plan.nodes["step_1"].depends_on == []
+    assert plan.nodes["step_3"].depends_on == ["step_2"]
+    assert plan.nodes["step_3"].desc == "Routine 'Mom's day', step 3 of 8: step text 3"
+
+
+def test_continuing_a_routine_stays_one_phase():
+    goal = planner.routine_goal("big", [f"l{i}" for i in range(9)]) + planner.CONTINUE_MARK + ": x]"
+    plan, _name = planner.make_plan(SimpleNamespace(), goal, "gemini")
+    assert plan.order == ["main"]

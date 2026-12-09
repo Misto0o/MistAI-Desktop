@@ -33,6 +33,7 @@
 #   15. CLAP COST METER
 #   16. INPUT CLIPPING WATCH
 #   17. TRIGGER GATE
+#   18. BRIEFING TEXT
 # ============================================================
 
 import json
@@ -890,3 +891,107 @@ class TriggerGate:
         with self._lock:
             if token is not None and self.run_at == token:
                 self.run_at = None
+
+
+# ============================================================
+# BRIEFING TEXT
+# ============================================================
+
+# Settings > Assistant "Briefing at first launch" (row BRIEFING_KEY, default
+# off; Api.maybe_brief): up to four short lines built on this PC from what is
+# already stored (pending reminders, the unfinished task kept for "continue",
+# paused tasks, the Welcome home work notes). Pure: no model call, no network.
+# Shown once a day (row BRIEFING_DATE_KEY); spoken per speech level
+# (briefing_spoken). Separate from Welcome home, which wins when both would
+# show within MERGE_S.
+BRIEFING_KEY = "briefing"
+BRIEFING_DATE_KEY = "last_briefing_date"
+BRIEFING_ITEM_CHARS = 60
+BRIEFING_REMINDERS_SHOWN = 3
+BRIEFING_PAUSED_SHOWN = 3
+BRIEFING_GOAL_CHARS = 80
+_COUNT_WORDS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+                "ten")
+
+
+def _brief_cut(text, n=BRIEFING_ITEM_CHARS):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[:n - 3].rstrip() + "..."
+
+
+def _count(n, one, many):
+    word = _COUNT_WORDS[n] if 0 <= n < len(_COUNT_WORDS) else str(n)
+    return f"{word} {one if n == 1 else many}"
+
+
+def _age_label(at, now):
+    """'from earlier today' / 'from yesterday' / 'from N hours ago'."""
+    try:
+        then = datetime.fromtimestamp(float(at))
+    except Exception:
+        return "from earlier"
+    days = (now.date() - then.date()).days
+    if days <= 0:
+        return "from earlier today"
+    if days == 1:
+        return "from yesterday"
+    return f"from {max(1, int((now - then).total_seconds() // 3600))} hours ago"
+
+
+def briefing_lines(notes, reminders, unfinished, paused_tasks, now):
+    """The briefing's lines (at most four; [] = nothing to show).
+    ``reminders``: texts; ``unfinished``: {goal, at (epoch seconds)} or None;
+    ``paused_tasks``: names; ``now``: a datetime."""
+    lines = []
+    texts = [_brief_cut(t) for t in (reminders or []) if str(t or "").strip()]
+    if texts:
+        shown = "; ".join(texts[:BRIEFING_REMINDERS_SHOWN])
+        more = len(texts) - BRIEFING_REMINDERS_SHOWN
+        lines.append(f"Reminders ({len(texts)}): {shown}" + (f"; and {more} more." if more > 0
+                                                              else "."))
+    if isinstance(unfinished, dict) and str(unfinished.get("goal") or "").strip():
+        goal = str(unfinished["goal"]).split("\n\n[", 1)[0]      # never the progress mark
+        lines.append(f"Unfinished task {_age_label(unfinished.get('at'), now)}: "
+                     f"{_brief_cut(goal, BRIEFING_GOAL_CHARS)}. Say \"continue\".")
+    names = [_brief_cut(n, 40) for n in (paused_tasks or []) if str(n or "").strip()]
+    if names:
+        lines.append("Paused: " + ", ".join(f"say \"resume {n}\""
+                                            for n in names[:BRIEFING_PAUSED_SHOWN]) + ".")
+    recap = recap_text(notes)
+    if recap:
+        lines.append(recap)
+    return lines[:4]
+
+
+def briefing_text(notes, reminders, unfinished, paused_tasks, now):
+    """The on-screen briefing ("" = nothing to show)."""
+    return "\n".join(briefing_lines(notes, reminders, unfinished, paused_tasks, now))
+
+
+def briefing_count_sentence(reminders, unfinished, paused_tasks):
+    """Brief speech: one count sentence ("Two reminders and one unfinished
+    task."), "" when there is nothing to count."""
+    parts = []
+    n = len([t for t in (reminders or []) if str(t or "").strip()])
+    if n:
+        parts.append(_count(n, "reminder", "reminders"))
+    if isinstance(unfinished, dict) and unfinished.get("goal"):
+        parts.append("one unfinished task")
+    p = len([t for t in (paused_tasks or []) if str(t or "").strip()])
+    if p:
+        parts.append(_count(p, "paused task", "paused tasks"))
+    if not parts:
+        return ""
+    text = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return text[0].upper() + text[1:] + "."
+
+
+def briefing_spoken(lines, count_sentence, level):
+    """What the briefing says at a speech level: quiet nothing, brief the
+    count sentence (else the first line), normal/full the lines (the speech
+    budget then applies)."""
+    if level == "quiet" or not lines:
+        return ""
+    if level == "brief":
+        return count_sentence or lines[0]
+    return " ".join(lines)

@@ -23,14 +23,21 @@ answered "I'm still working on ..." instead of queued.
 
 ## A request, end to end
 
-1. **`Api.ask_mistai(message)`** (core/api.py). Handles a typed "stop",
-   "resume <name>" and fixed filler replies ("thanks") without any model
-   call.
+1. **`Api.ask_mistai(message)`** (core/api.py). In this order, without any
+   model call: a typed "stop", the Welcome home phrase, "resume <name>", a
+   saved routine's exact name or trigger (it runs as a task: run gate,
+   planner `plan_from_lines`, every safety gate), fixed filler replies
+   ("thanks").
 2. **Router** (`core/planner.py` `try_chat`): one small model call
    returns `{"route": "chat"|"task", "reply"}`. Chat replies are answered
-   at once. Anything doubtful, failed or slow (`MISTAI_CHAT_TIMEOUT`,
-   default 5 s) goes to the agent; the log line says why
-   (`route=task in 5.01s (timeout)`).
+   at once. While an unfinished task is kept (24 h, `user_profile`
+   `unfinished_task`) the prompt names it and may answer `"continue"`,
+   which runs that goal with its progress summary. Anything doubtful,
+   failed or slow (`MISTAI_CHAT_TIMEOUT`, default 5 s) goes to the agent;
+   the log line says why (`route=task in 5.01s (timeout)`). The router and
+   the agent get the same context block (`AgentLoop._recent_conversation_block`:
+   recent turns plus the last answer's items from the in-memory
+   `LastResult`, within the old size cap).
 3. **Run gate, minimize, plan.** `PlanRunner` (`core/planner.py`) runs
    simple goals (short commands, questions, "go to X and read Y") as one
    phase with no planning call; other goals get one planning call that
@@ -68,14 +75,14 @@ answered "I'm still working on ..." instead of queued.
 | area | files |
 |---|---|
 | UI pages (main, floating orb, panels) | `ui/html.py` |
-| glue, handlers, voice, settings | `core/api.py` (`Api` plus its browser, system and window mixin classes) |
+| glue, handlers, voice, settings | `core/api.py` (`Api` plus its browser, system, window, Welcome home and initiative (routines, briefing, `notify_user`) mixin classes) |
 | router / planner | `core/planner.py` (conversation router, planner, `PlanRunner`) |
 | loop / execution / verification | `core/agent.py`, `core/executor.py` (`Executor` and the verifiers) |
 | tool metadata and the confirmation rule | `core/tools.py` (`SPECS`, `requires_confirmation`) |
 | screen | `core/screen.py` (frame buffer, Cohere vision, accessibility text), `core/click_handler.py` (OCR/UIA/vision clicks, UIA navigator) |
 | browser | `core/browser_session.py` (Playwright Firefox, own profile) |
 | live state and events | `core/live_state.py` (event bus, clipboard owner, live state, watchers) |
-| storage | `core/memory.py` (Memory, TaskMemory, TaskStore), `core/tools.py` stats (SQLite in `~/MistAI/memory.db`, or `MISTAI_DB_PATH`) |
+| storage | `core/memory.py` (Memory incl. routines, TaskMemory, TaskStore), `core/tools.py` stats (SQLite in `~/MistAI/memory.db`, or `MISTAI_DB_PATH`) |
 | settings and pure helpers | `core/config.py` (also the backend URL/key choice) |
 | voice | `core/tts.py` (speech, voice-turn timing, wake recalibration) |
 | files and projects | `core/workspace.py` (workspace state, `find_file` search) |

@@ -43,6 +43,7 @@
 #   36. WORK NOTES VS CODE TESTS
 #   37. WORK NOTES RECORD TESTS
 #   38. RUN_COMMAND TIMEOUT AND STOP
+#   39. ROUTINES STORAGE
 # ============================================================
 
 """Memory, stored content and project/workspace safety."""
@@ -2171,3 +2172,52 @@ def test_executor_skips_settle_and_fallback_after_stop(monkeypatch, tmp_path):
     assert not res.success and not settled
     assert not res.escalate_to_user
 
+
+# ============================================================
+# ROUTINES STORAGE
+# ============================================================
+
+# memory.py ROUTINES: caps refuse (never cut), the table holds at most
+# ROUTINES_MAX, re-saving a name updates it, and Settings can delete.
+
+def test_clean_routine_applies_every_cap_and_drops_list_markers():
+    from core.memory import clean_routine
+
+    rec, err = clean_routine(' "Focus mode". ', "focus time; FOCUS MODE ;; start focus",
+                             "1. open Spotify\n- set volume to 30%\n\nStep 3: mute Discord")
+    assert err is None
+    assert rec == {"name": "Focus mode", "triggers": ["focus time", "start focus"],
+                   "lines": ["open Spotify", "set volume to 30%", "mute Discord"]}
+    assert clean_routine("", "", "x") == (None, "name")
+    assert clean_routine("x" * 41, "", "x") == (None, "name")
+    assert clean_routine("ok", ";".join(f"t{i}" for i in range(6)), "x") == (None, "triggers")
+    assert clean_routine("ok", "y" * 61, "x") == (None, "triggers")
+    assert clean_routine("ok", "", " \n- \n") == (None, "empty")
+    assert clean_routine("ok", "", "\n".join(f"step {i}" for i in range(11))) == (
+        None, "too many lines")
+    assert clean_routine("ok", "", "z" * 1001) == (None, "too long")
+    assert clean_routine("ok", ["a", "b"], "z" * 1000)[1] is None
+
+
+def test_routines_are_saved_listed_updated_counted_and_deleted(memory_db):
+    from core.memory import ROUTINES_MAX, clean_routine
+
+    m = Memory()
+    try:
+        rec, _ = clean_routine("notes time", "notes", "open Notepad")
+        assert m.save_routine(rec) == ("saved", None)
+        rec2, _ = clean_routine("Notes Time", "write notes", "open Notepad\ntype hello")
+        assert m.save_routine(rec2) == ("updated", None)            # same name, any case
+        (r,) = m.list_routines()
+        assert r["name"] == "Notes Time" and r["triggers"] == ["write notes"]
+        assert r["lines"] == ["open Notepad", "type hello"] and r["run_count"] == 0
+        m.mark_routine_run("notes time")
+        assert m.list_routines()[0]["run_count"] == 1 and m.list_routines()[0]["last_run"]
+        for i in range(ROUTINES_MAX - 1):
+            assert m.save_routine(clean_routine(f"r{i}", "", "x")[0])[1] is None
+        assert m.save_routine(clean_routine("one more", "", "x")[0]) == (None, "limit")
+        assert m.save_routine(clean_routine("r0", "", "y")[0]) == ("updated", None)
+        assert m.delete_routine("NOTES TIME") is True and m.delete_routine("nope") is False
+        assert m.delete_all_routines() == ROUTINES_MAX - 1 and m.list_routines() == []
+    finally:
+        _close(m)
