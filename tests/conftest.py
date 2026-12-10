@@ -9,6 +9,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+# ============================================================
+# COMTYPES CACHE BEFORE PYWINAUTO
+# ============================================================
+# Test modules import pywinauto at collection, which makes comtypes generate
+# its UIAutomation wrapper. With an all-users Python (C:\Python313) whose
+# cached wrapper is stale, comtypes tries to rewrite it there and collection
+# fails with PermissionError. core/__init__.py makes the same call when the
+# package loads; this keeps it explicit before any test module is imported.
+# No-op off Windows; never raises.
+if sys.platform == "win32":
+    from core import config as _config
+
+    _config.configure_comtypes_cache(quiet=True)
+
+
 import pytest
 
 

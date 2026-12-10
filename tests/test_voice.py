@@ -101,6 +101,7 @@ import re
 import time
 import os
 import struct
+import sys
 
 import pytest
 import speech_recognition as sr
@@ -2666,6 +2667,78 @@ def test_comtypes_cache_falls_back_to_memory_when_nothing_is_writable(tmp_path, 
     assert config.configure_comtypes_cache(folder, memory_only=True, comtypes_client=client,
                                            gen_package=gen) == "memory"
     assert gen.__path__ == ["C:/site/comtypes/gen"] and client.gen_dir is None
+
+
+def test_comtypes_cache_from_another_version_is_moved_aside_not_deleted(tmp_path):
+    from core import config
+    folder = tmp_path / "cache"
+    (folder / "__pycache__").mkdir(parents=True)
+    (folder / "_944DE083_0_1_0.py").write_text("old", encoding="utf-8")
+    (folder / config.COMTYPES_STAMP).write_text("1.4.0", encoding="utf-8")
+    client, gen = _fake_comtypes(["C:/site/comtypes/gen"])
+    assert config.configure_comtypes_cache(str(folder), comtypes_client=client, gen_package=gen,
+                                           version="1.4.15") == "dir"
+    assert sorted(os.listdir(folder)) == sorted([config.COMTYPES_STAMP, config.COMTYPES_STALE_DIR])
+    [kept] = os.listdir(folder / config.COMTYPES_STALE_DIR)
+    assert kept.startswith("1.4.0-")
+    assert sorted(os.listdir(folder / config.COMTYPES_STALE_DIR / kept)) == [
+        "_944DE083_0_1_0.py", "__pycache__"]                              # moved, never deleted
+    assert (folder / config.COMTYPES_STAMP).read_text(encoding="utf-8") == "1.4.15"
+    # Same version again: nothing moves. Modules with no stamp count as unknown.
+    (folder / "_new.py").write_text("new", encoding="utf-8")
+    assert config.retire_stale_comtypes_cache(str(folder), "1.4.15") is False
+    (folder / config.COMTYPES_STAMP).unlink()
+    assert config.retire_stale_comtypes_cache(str(folder), "1.4.15") is True
+    assert any(n.startswith("unknown-") for n in os.listdir(folder / config.COMTYPES_STALE_DIR))
+    # An empty cache is only stamped; an unknown version changes nothing.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert config.retire_stale_comtypes_cache(str(empty), "1.4.15") is False
+    assert os.listdir(empty) == [config.COMTYPES_STAMP]
+    assert config.retire_stale_comtypes_cache(str(empty), None) is False
+
+
+def test_comtypes_cache_is_a_quiet_no_op_off_windows(monkeypatch, capsys):
+    from core import config
+    monkeypatch.setattr(config.sys, "platform", "linux")
+    assert config.configure_comtypes_cache() == ""
+    assert capsys.readouterr().out == ""
+
+
+# Every way in (the app's entry module, a tools script importing core.*)
+# must point comtypes at the user cache BEFORE pywinauto is imported: a fresh
+# interpreter with an import hook that stops the process the moment anything
+# asks for pywinauto and reports where comtypes would write then.
+_IMPORT_ORDER_PROBE = r"""
+import json, os, sys
+class Watch:
+    def find_spec(self, name, path=None, target=None):
+        if name == "pywinauto" or name.startswith("pywinauto."):
+            client = sys.modules.get("comtypes.client")
+            print(json.dumps({"gen_dir": getattr(client, "gen_dir", "comtypes.client not imported")}))
+            sys.stdout.flush()
+            os._exit(0)
+        return None
+sys.meta_path.insert(0, Watch())
+sys.path.insert(0, sys.argv[1])
+import importlib
+importlib.import_module(sys.argv[2])
+print(json.dumps({"gen_dir": "pywinauto never imported"}))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="comtypes and pywinauto are Windows only")
+@pytest.mark.parametrize("entry", ["assistant", "core.api", "core.enhanced_utils"])
+def test_comtypes_cache_is_set_before_pywinauto_is_imported(tmp_path, entry):
+    import subprocess
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, USERPROFILE=str(tmp_path), HOME=str(tmp_path))
+    out = subprocess.run([sys.executable, "-c", _IMPORT_ORDER_PROBE, repo, entry], cwd=str(tmp_path),
+                         env=env, capture_output=True, text=True, timeout=120)
+    last = [line for line in out.stdout.splitlines() if line.startswith("{")]
+    assert last, out.stderr[-2000:]
+    got = json.loads(last[-1])["gen_dir"]
+    assert got == str(tmp_path / "MistAI" / "comtypes_cache"), got
 
 
 def test_writability_is_probed_with_a_real_file_not_os_access(tmp_path, monkeypatch):

@@ -33,6 +33,13 @@ Read [Limits](#limits) before trusting it with anything important.
 - **Follow-ups.** Mist keeps its last answer and the items it listed for 15
   minutes (in memory only), so "make it shorter" or "open the second one"
   work.
+- **Welcome home.** Your phrase (typed, said, or a double clap) runs a
+  fixed routine outside the agent: a greeting, then your open list in order
+  (by default your last VS Code project; you can add apps, folders and
+  http/https websites, up to five) and a recap of your work notes, pending
+  reminders and unfinished task (each can be turned off). It never opens
+  anything that is not on the list; an item that fails gets a "Couldn't
+  open ..." line and the rest still open.
 - **Routines.** "Remember this as a routine called focus mode" saves your
   recent requests as plain-language steps with trigger phrases; saying a
   trigger runs them as a normal task. Mist re-plans each run and still asks
@@ -114,7 +121,7 @@ Assistant, Voice & Listening, Welcome Home, Browser, Privacy & Data, About &
 Advanced) and a
 search box. It holds every setting: captions, the floating orb and task
 panels, "Ask before sending" (on by default), facts about you, listening,
-claps, how much Mist speaks (Quiet / Brief / Normal / Full; full answers
+claps, Welcome home's phrase, open list and recap, how much Mist speaks (Quiet / Brief / Normal / Full; full answers
 always appear on screen), the Talk shortcut, browser sign-ins (Mist's own
 browser; sign-ins can be copied from Firefox, or made once inside Mist's
 browser), run logs and the API key. The model is

@@ -88,6 +88,16 @@ answered "I'm still working on ..." instead of queued.
 | files and projects | `core/workspace.py` (workspace state, `find_file` search) |
 | overlays | `core/caption.py` (caption window, click indicator) |
 | floating orb and panels | `core/floating_orb.py` (window, geometry, spring motion, panels) |
+| Welcome home | `core/greeting.py` (pure: settings, phrase matching, work notes, the open list's validation, the recap and briefing text, the clap detector, the trigger gate); `core/api.py` `WelcomeHomeActionsMixin` (the routine and its openers) |
+
+Welcome home is a fixed routine, never an agent task: the trigger passes one
+gate (`_welcome_gate`), then `run_welcome_home` speaks the response, opens
+the user's open list in order through existing openers only (VS Code's
+verified launch path, the open_app resolver for a known app name, File
+Explorer for an existing folder, `open_url` for an http(s) address; no shell
+strings, no model call) and shows the recap (`greeting.welcome_recap`: work
+notes, reminders and the unfinished task as chosen, plus one line per item
+that failed). Git is read only when the recap shows work notes.
 
 Each merged file starts with a section index; every section has a banner
 (`# ====` / TITLE / `# ====`), so Ctrl+F on a title lands in one place.

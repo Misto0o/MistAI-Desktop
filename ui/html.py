@@ -199,6 +199,9 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .set-empty{font-size:.8em;color:var(--muted2);padding:24px 0}
 .set-list{list-style:none;margin:0 0 6px;padding:0}.set-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;font-size:.78em;border-bottom:1px solid rgba(0,217,255,0.04)}.set-list li span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .set-sub{display:flex;align-items:center;gap:8px;font-size:.66em;color:var(--muted);font-family:'DM Mono',monospace;margin:6px 0}
+.set-sub .set-input{width:200px;font-size:1.2em}.set-sub .set-select{max-width:160px}
+.set-check{display:inline-flex;align-items:center;gap:4px;font-size:.72em;color:var(--muted);cursor:pointer}.set-check input{margin:0;accent-color:var(--accent)}
+.set-list li .set-ctrls{flex:none;gap:10px}
 .link-btn{background:none;border:none;padding:0;color:var(--muted2);font:inherit;text-decoration:underline;cursor:pointer}
 .link-btn:hover{color:var(--red)}
 .listen-chip{cursor:pointer;font-size:.68em}
@@ -426,7 +429,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         <section class="set-section" id="pane-welcome" data-cat="welcome" role="tabpanel" aria-labelledby="cat-welcome">
           <h3 class="set-group">Routine</h3>
           <div class="set-row" data-label="Welcome home">
-            <div class="set-text"><span class="set-name">Welcome home</span><span class="set-hint">Your phrase: a greeting, VS Code and a recap of your work.</span></div>
+            <div class="set-text"><span class="set-name">Welcome home</span><span class="set-hint">Your phrase: a greeting, your open list and a recap.</span></div>
             <div class="sw" id="sw-wh"></div>
           </div>
           <div class="set-row" data-label="Phrase preset" data-dep="wh">
@@ -442,9 +445,23 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
             <input class="modal-input set-input" id="wh-response" type="text" maxlength="200" autocomplete="off"/>
           </div>
           <h3 class="set-group">Recap</h3>
-          <div class="set-row" data-label="Open VS Code and recap" data-dep="wh">
-            <div class="set-text"><span class="set-name">Open VS Code and recap</span><span class="set-hint">Opens your last project and shows where you left off.</span></div>
+          <div class="set-row" data-label="Open my list and recap VS Code apps folders websites" data-dep="wh">
+            <div class="set-text"><span class="set-name">Open my list and recap</span><span class="set-hint">Opens the items below in order and shows where you left off.</span></div>
             <div class="sw" id="sw-wh-vscode"></div>
+          </div>
+          <ul class="set-list" id="wh-open-list" aria-label="What Welcome home opens"></ul>
+          <div class="set-row" data-label="Add to the open list app folder website VS Code" data-dep="wh">
+            <div class="set-text"><span class="set-name">Add to the list</span><span class="set-hint" id="wh-add-hint">Up to 5: an app, a folder or a website.</span></div>
+            <div class="set-ctrls"><button class="btn-cancel set-btn" id="btn-wh-add-app">Add app</button><button class="btn-cancel set-btn" id="btn-wh-add-folder">Add folder</button><button class="btn-cancel set-btn" id="btn-wh-add-site">Add website</button><button class="btn-cancel set-btn" id="btn-wh-add-vscode" hidden>Add VS Code project</button></div>
+          </div>
+          <div class="set-sub" id="wh-add-box" hidden>
+            <select id="sel-wh-open-apps" class="set-select" aria-label="Pick an open app"></select>
+            <input class="modal-input set-input" id="wh-add-input" type="text" maxlength="2000" autocomplete="off" aria-label="App name or web address"/>
+            <button class="btn-cancel set-btn" id="btn-wh-add-ok">Add</button><button class="link-btn" id="btn-wh-add-cancel">Cancel</button>
+          </div>
+          <div class="set-row" data-label="Recap shows work notes reminders unfinished task" data-dep="wh">
+            <div class="set-text"><span class="set-name">Recap shows</span><span class="set-hint">Work notes: project, branch, last commit, uncommitted files.</span></div>
+            <div class="set-ctrls"><label class="set-check"><input type="checkbox" id="chk-wh-recap-notes"/>Work notes</label><label class="set-check"><input type="checkbox" id="chk-wh-recap-reminders"/>Reminders</label><label class="set-check"><input type="checkbox" id="chk-wh-recap-unfinished"/>Unfinished task</label></div>
           </div>
           <div class="set-row" data-label="Speak recap details" data-dep="wh">
             <div class="set-text"><span class="set-name">Speak recap details</span><span class="set-hint">Off: details on screen; Mist just names the project.</span></div>
@@ -574,7 +591,7 @@ const SETTING_SWITCHES=[['sw-wake','Listen for Welcome home'],['sw-cap','Caption
   ['sw-orb','Floating orb'],['sw-orb_panels','Task panels'],['sw-send','Ask before sending'],
   ['sw-signins',"Use my browser's sign-ins"],['sw-prestart','Start browser early'],
   ['sw-runlog','Save run logs'],['sw-wh','Welcome home'],
-  ['sw-wh-vscode','Open VS Code and recap'],['sw-wh-details','Speak recap details'],
+  ['sw-wh-vscode','Open my list and recap'],['sw-wh-details','Speak recap details'],
   ['sw-wh-launch','Listen at launch'],['sw-wh-clap','Clap-only mode'],
   ['sw-wh-combo','Require clap AND phrase'],['sw-briefing','Briefing at first launch']];
 for(const [id,label] of SETTING_SWITCHES){
@@ -1098,7 +1115,91 @@ function showWelcome(s){
   selWhSens.value=String(s.clap_sensitivity||'medium');
   const n=s.notes||{};
   document.getElementById('btn-wh-clear').disabled=!n.has;
+  showOpenList(s);
+  const parts=s.recap||{};
+  for(const [id,key] of Object.entries(WH_RECAP))document.getElementById(id).checked=parts[key]!==false;
   showWelcomeDeps(s);
+}
+// WELCOME HOME OPEN LIST: one row per item (label, move up/down, Remove);
+// moving and removing send the whole reordered list (set_welcome_home), adding
+// goes through add_welcome_item / pick_welcome_folder (Python checks the app
+// resolves and the folder exists). Adding stops at open_max items.
+const whOpenList=document.getElementById('wh-open-list'),whAddBox=document.getElementById('wh-add-box');
+const whAddInput=document.getElementById('wh-add-input'),selWhApps=document.getElementById('sel-wh-open-apps');
+const WH_RECAP={'chk-wh-recap-notes':'notes','chk-wh-recap-reminders':'reminders','chk-wh-recap-unfinished':'unfinished'};
+let whItems=[],whAddKind='';
+function whItemRef(it){return it.kind==='vscode'?{kind:'vscode'}:{kind:String(it.kind),value:String(it.value)};}
+function whListButton(text,title,fn,disabled){
+  const b=document.createElement('button');b.className='link-btn';b.textContent=text;b.title=title;
+  b.disabled=!!disabled;b.onclick=fn;return b;
+}
+function showOpenList(s){
+  const items=Array.isArray(s.open_list)?s.open_list:[],max=Number(s.open_max)||5;
+  whItems=items.map(whItemRef);
+  whOpenList.textContent='';
+  items.forEach((it,i)=>{
+    const li=document.createElement('li'),label=document.createElement('span');
+    label.textContent=(i+1)+'. '+String(it.label||'');
+    if(it.value)label.title=String(it.value);
+    const ctrls=document.createElement('span');ctrls.className='set-ctrls';
+    ctrls.appendChild(whListButton('Up','Move up',()=>moveOpenItem(i,-1),i===0));
+    ctrls.appendChild(whListButton('Down','Move down',()=>moveOpenItem(i,1),i===items.length-1));
+    ctrls.appendChild(whListButton('Remove','Remove from the list',()=>moveOpenItem(i,0)));
+    li.appendChild(label);li.appendChild(ctrls);whOpenList.appendChild(li);
+  });
+  if(!items.length){const li=document.createElement('li');li.textContent='Nothing opens.';whOpenList.appendChild(li);}
+  const full=items.length>=max;
+  for(const id of ['btn-wh-add-app','btn-wh-add-folder','btn-wh-add-site','btn-wh-add-vscode'])
+    document.getElementById(id).disabled=full;
+  document.getElementById('btn-wh-add-vscode').hidden=items.some(it=>it.kind==='vscode');
+  document.getElementById('wh-add-hint').textContent=full?('The list is full ('+max+' items).'):('Up to '+max+': an app, a folder or a website.');
+  if(full)closeAddBox();
+}
+function moveOpenItem(i,step){
+  const list=whItems.slice(),[it]=list.splice(i,1);
+  if(step)list.splice(i+step,0,it);
+  saveWelcome({open_items:list});
+}
+async function addOpenItem(call){
+  if(!ready)return;
+  try{
+    const r=await call();
+    if(r&&r.presets)showWelcome(r);
+    const ok=!!(r&&r.success);
+    if(ok)closeAddBox();
+    showWhNote(ok?'':((r&&r.error)||'Could not add this item'),!ok);
+  }catch(e){console.error('[welcome] add failed:',e);await loadWelcome();}
+}
+function closeAddBox(){whAddBox.hidden=true;whAddKind='';whAddInput.value='';}
+async function openAddBox(kind){
+  whAddKind=kind;whAddInput.value='';whAddBox.hidden=false;
+  whAddInput.placeholder=kind==='app'?'App name':'https://...';
+  selWhApps.hidden=kind!=='app';selWhApps.innerHTML='';
+  if(kind==='app'){
+    const first=document.createElement('option');first.value='';first.textContent='Open apps...';selWhApps.appendChild(first);
+    try{
+      const r=await pywebview.api.get_welcome_open_apps();
+      for(const a of ((r&&Array.isArray(r.apps))?r.apps:[])){
+        const o=document.createElement('option');o.value=String(a);o.textContent=String(a);selWhApps.appendChild(o);
+      }
+    }catch(e){console.error('[welcome] open apps failed:',e);}
+  }
+  whAddInput.focus();
+}
+selWhApps.onchange=()=>{if(selWhApps.value)whAddInput.value=selWhApps.value;};
+document.getElementById('btn-wh-add-app').onclick=()=>openAddBox('app');
+document.getElementById('btn-wh-add-site').onclick=()=>openAddBox('url');
+document.getElementById('btn-wh-add-folder').onclick=()=>{closeAddBox();addOpenItem(()=>pywebview.api.pick_welcome_folder());};
+document.getElementById('btn-wh-add-vscode').onclick=()=>addOpenItem(()=>pywebview.api.add_welcome_item('vscode',''));
+document.getElementById('btn-wh-add-ok').onclick=()=>{
+  const kind=whAddKind,value=whAddInput.value.trim();
+  if(kind)addOpenItem(()=>pywebview.api.add_welcome_item(kind,value));
+};
+whAddInput.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();document.getElementById('btn-wh-add-ok').onclick();}};
+document.getElementById('btn-wh-add-cancel').onclick=()=>{closeAddBox();showWhNote('',false);};
+for(const [id,key] of Object.entries(WH_RECAP)){
+  const box=document.getElementById(id);
+  box.onchange=()=>saveWelcome({recap:{[key]:box.checked}});
 }
 // Dependent rows dim while Welcome home is off (still usable, nothing hides).
 // Clap-only and "Require clap AND phrase" exclude each other: the one that

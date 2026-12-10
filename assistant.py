@@ -46,6 +46,13 @@ class FilteredStderr:
 
 sys.stderr = FilteredStderr()
 
+# comtypes' generated modules go to a user-writable cache BEFORE anything
+# imports pywinauto (core.click_handler does at import time); else a stale
+# all-users cache crashes the next import with PermissionError. core/__init__
+# does this too; this line keeps the order explicit. No-op off Windows.
+from core.config import configure_comtypes_cache  # noqa: E402
+configure_comtypes_cache(quiet=True)
+
 import webview  # noqa: E402  (must come after stderr filtering / env setup)
 
 from core import run_log  # noqa: E402

@@ -1583,9 +1583,12 @@ class WindowActionsMixin:
 # Settings > Welcome home (pure parts in core/greeting.py). A user-configured
 # trigger phrase (the selected preset or a custom phrase; typed, push-to-talk
 # or the wake loop) or a double clap runs a FIXED routine outside the agent:
-# the configured spoken response, VS Code on the last noted workspace (the
-# existing verified launch path, not an agent action) and a recap of the work
-# notes on screen (chat + the orb's "note" panel). Nothing is added to the
+# the configured spoken response, the user's open list in order (by default
+# only VS Code on the last noted workspace, the existing verified launch path,
+# not an agent action; apps, folders and websites can be added, at most 5)
+# and a recap on screen (chat + the orb's "note" panel): the work notes,
+# pending reminders and the unfinished task, as chosen under "Recap shows",
+# plus one line per list item that did not open. Nothing is added to the
 # agent's action menu or system prompt. Logs: labels and counts only, never
 # the phrase, a project name, a path, a branch or a commit subject.
 # Every trigger source (typed, push-to-talk, the wake loop's phrase, a clap)
@@ -1650,6 +1653,9 @@ class WelcomeHomeActionsMixin:
         notes = self._welcome_notes()
         return dict(
             s,
+            open_list=[dict(item, label=greeting.open_item_label(item))
+                       for item in s["open_items"]],
+            open_max=greeting.OPEN_MAX_ITEMS,
             presets=[{"id": p, "label": greeting.PRESETS[p]} for p in greeting.PRESET_ORDER],
             sensitivities=list(greeting.CLAP_SENSITIVITIES),
             phrase=greeting.active_phrase(s),
@@ -1669,16 +1675,28 @@ class WelcomeHomeActionsMixin:
         new, error = greeting.apply_update(current, changes)
         if error:
             return dict(self.get_welcome_home(), success=False, error=error)
+        return self._save_welcome_settings(new)
+
+    # ------------------------------------------------------------
+    # WELCOME HOME SETTINGS SAVE
+    # ------------------------------------------------------------
+
+    def _save_welcome_settings(self, new):
+        """Write validated settings and return the page's new state. Logs
+        on/off labels and counts only."""
         try:
-            memory.set_profile(greeting.PROFILE_KEY, json.dumps(new))
+            self.memory.set_profile(greeting.PROFILE_KEY, json.dumps(new))
         except Exception as e:
             print(f"[WelcomeHome] settings not saved ({type(e).__name__})")
             return dict(self.get_welcome_home(), success=False,
                         error="Could not save this setting")
         self.__dict__.pop("_welcome_cache", None)
+        recap_on = sum(1 for v in new["recap"].values() if v)
         print(f"[WelcomeHome] settings saved (enabled {'on' if new['enabled'] else 'off'}, "
               f"trigger {'custom' if new['custom_phrase'] else 'preset'}, "
-              f"vscode {'on' if new['open_vscode'] else 'off'}, "
+              f"open list {'on' if new['open_vscode'] else 'off'} "
+              f"({len(new['open_items'])} items), "
+              f"recap parts {recap_on} of {len(new['recap'])}, "
               f"details {'on' if new['speak_details'] else 'off'}, "
               f"listen at launch {'on' if new['listen_at_launch'] else 'off'}, "
               f"clap-only {'on' if new['clap_only'] else 'off'}, "
@@ -1686,6 +1704,80 @@ class WelcomeHomeActionsMixin:
               f"sensitivity {new['clap_sensitivity']})")
         self._sync_work_notes_recorder()
         return dict(self.get_welcome_home(), success=True)
+
+    # ------------------------------------------------------------
+    # WELCOME HOME OPEN LIST SETTINGS
+    # ------------------------------------------------------------
+    # Settings > Welcome Home > Recap: "Add app" (an open app picked from the
+    # list, or a typed name the open_app resolver knows), "Add folder" (the
+    # native folder picker; the folder must exist), "Add website" (http or
+    # https), "Last VS Code project" (when it was removed). Moving and
+    # removing go through set_welcome_home (greeting.reorder_open_items:
+    # nothing new can be added that way). Logs counts only.
+
+    def _welcome_item_missing(self, item):
+        """A plain sentence when ``item`` cannot be opened on this PC now (a
+        folder that does not exist, an app the resolver does not know), else
+        None."""
+        if item["kind"] == "folder" and not os.path.isdir(item["value"]):
+            return "That folder doesn't exist."
+        if item["kind"] == "app" and not self._welcome_app_known(item["value"]):
+            return f"I couldn't find an app called {item['value']} on this PC."
+        return None
+
+    def add_welcome_item(self, kind, value=""):
+        """Append one item to the open list (checked first: shape, the cap,
+        repeats, then that it exists here). A problem saves nothing."""
+        if getattr(self, "memory", None) is None:
+            return {"success": False, "error": "Could not save this setting"}
+        current = self._welcome_settings(fresh=True)
+        item = {"kind": kind} if kind == "vscode" else {"kind": kind, "value": value}
+        clean, problem = greeting.clean_open_item(item)
+        if not problem:
+            items, problem = greeting.add_open_item(current["open_items"], clean)
+        if not problem:
+            problem = self._welcome_item_missing(clean)
+        if problem:
+            print(f"[WelcomeHome] open list: {kind if kind in greeting.OPEN_KINDS else 'unknown'} "
+                  "item not added")
+            return dict(self.get_welcome_home(), success=False, error=problem)
+        print(f"[WelcomeHome] open list: {kind} item added ({len(items)} items)")
+        return self._save_welcome_settings(dict(current, open_items=items))
+
+    def pick_welcome_folder(self):
+        """"Add folder": the native folder picker, then add_welcome_item.
+        Cancelling changes nothing."""
+        window = getattr(self, "_window", None)
+        if window is None:
+            return dict(self.get_welcome_home(), success=False,
+                        error="Could not open the folder picker")
+        try:
+            import webview
+
+            dialog = getattr(getattr(webview, "FileDialog", None), "FOLDER", None)
+            picked = window.create_file_dialog(dialog if dialog is not None
+                                               else webview.FOLDER_DIALOG)
+        except Exception as e:
+            print(f"[WelcomeHome] folder picker failed ({type(e).__name__})")
+            return dict(self.get_welcome_home(), success=False,
+                        error="Could not open the folder picker")
+        if isinstance(picked, (list, tuple)):
+            picked = picked[0] if picked else None
+        if not picked:
+            return dict(self.get_welcome_home(), success=True, cancelled=True)
+        return self.add_welcome_item("folder", str(picked))
+
+    def get_welcome_open_apps(self):
+        """"Add app": the apps open now (the Open apps list's names, with a
+        window first), for the picker."""
+        try:
+            snap = self.live.snapshot
+            background = set(snap.get("background_apps", []))
+            apps = list(snap.get("open_apps", []))
+        except Exception:
+            return {"apps": []}
+        apps.sort(key=lambda a: a in background)
+        return {"apps": apps}
 
     def clear_work_notes(self):
         """Settings "Clear work notes": the saved record is wiped."""
@@ -1774,7 +1866,8 @@ class WelcomeHomeActionsMixin:
     def run_welcome_home(self, source="typed", kind="preset", input_mode="text",
                          gated=None, heard_at=None):
         """The fixed routine: speak the configured response (plus "You were
-        in <project>."), open VS Code on the noted workspace, show the recap.
+        in <project>." when the recap shows work notes), open the open list in
+        order (by default VS Code on the noted workspace), show the recap.
         Refused while a task runs. Every call passes _welcome_gate first
         (``gated`` = the token of a trigger that already passed it): a merged
         trigger does nothing; in "Require clap AND phrase" mode a lone phrase
@@ -1803,21 +1896,27 @@ class WelcomeHomeActionsMixin:
         try:
             self._listen_off_after_welcome()
             settings = self._welcome_settings(fresh=True) or greeting.settings_from_saved(None)
-            notes = self._welcome_recap_notes()
-            recap = greeting.recap_text(notes)
-            speech = greeting.spoken_line(greeting.response_for(settings), notes,
+            parts = greeting.recap_parts_from_saved(settings.get("recap"))
+            items = (greeting.open_items_from_saved(settings.get("open_items"))
+                     if settings["open_vscode"] else [])
+            # Git is read only for the recap's work notes; the VS Code item
+            # needs only the saved folder.
+            notes = self._welcome_recap_notes() if parts["notes"] else self._welcome_notes()
+            shown = notes if parts["notes"] else {}
+            reminders, unfinished = self._welcome_recap_extras(parts)
+            speech = greeting.spoken_line(greeting.response_for(settings), shown,
                                           settings["speak_details"])
             self.speak(speech)
-            problem = ""
-            if settings["open_vscode"]:
-                ok, problem = self._welcome_open_vscode(notes.get("folder"))
-                if problem:
-                    self.speak(problem)
+            problem, failed = self._welcome_open_list(items, notes)
+            if problem:
+                self.speak(problem)
+            recap = greeting.welcome_recap(shown, reminders, unfinished, parts, failed)
             chat = speech + (" " + problem if problem else "")
             self._welcome_show(chat, recap, source)
-            print(f"[WelcomeHome] done (notes {'yes' if notes else 'no'}, "
-                  f"recap {'shown' if recap else 'none'}, vscode "
-                  f"{'off' if not settings['open_vscode'] else 'failed' if problem else 'ok'})")
+            vscode = ("off" if not any(i["kind"] == "vscode" for i in items)
+                      else "failed" if problem else "ok")
+            print(f"[WelcomeHome] done (notes {'yes' if shown else 'no'}, "
+                  f"recap {'shown' if recap else 'none'}, vscode {vscode})")
             return {"success": True, "steps": 0, "error": "", "recap": recap,
                     "command": {"action": "done", "parameter": "", "speech": chat}}
         finally:
@@ -2282,6 +2381,123 @@ class WelcomeHomeActionsMixin:
         except Exception as e:
             print(f"[WelcomeHome] vscode: failed ({type(e).__name__})")
             return False, "I couldn't open VS Code."
+
+    # ------------------------------------------------------------
+    # WELCOME HOME OPEN LIST
+    # ------------------------------------------------------------
+    # The items open in order, WELCOME_OPEN_GAP_S apart, each through an
+    # existing opener only: the VS Code item through _welcome_open_vscode
+    # (unchanged: its problem is spoken and added to the chat line, as
+    # before); an app through the open_app resolver (only a name it knows:
+    # a window, App Paths or the Start-apps list, so never the Start-menu
+    # typing fallback); a folder through File Explorer only when it is a
+    # directory; a website through open_url only when it is http(s). No
+    # shell strings, no model call. A failed item does not stop the rest;
+    # the recap gets one "Couldn't open X." line for it. Logs counts only.
+
+    WELCOME_OPEN_GAP_S = 0.6
+    WELCOME_APP_WAIT_S = 6.0
+
+    def _welcome_open_list(self, items, notes):
+        """(vscode problem, failed items). Never raises."""
+        problem, failed, opened = "", [], 0
+        for n, item in enumerate(items):
+            if n:
+                time.sleep(self.WELCOME_OPEN_GAP_S)
+            try:
+                if item["kind"] == "vscode":
+                    ok, problem = self._welcome_open_vscode((notes or {}).get("folder"))
+                else:
+                    ok = self._welcome_open_item(item)
+                    if not ok:
+                        failed.append(item)
+            except Exception as e:
+                print(f"[WelcomeHome] open list: item failed ({type(e).__name__})")
+                ok = False
+                if item.get("kind") != "vscode":
+                    failed.append(item)
+            opened += 1 if ok else 0
+        if items:
+            print(f"[WelcomeHome] opened {opened} of {len(items)} items")
+        return problem, failed
+
+    def _welcome_open_item(self, item):
+        """Open one app / folder / website item. True when it opened."""
+        kind, value = item["kind"], item.get("value", "")
+        if kind == "app":
+            ok = self._welcome_open_app(value)
+        elif kind == "folder":
+            ok = self._welcome_open_folder(value)
+        elif kind == "url":
+            ok = self._welcome_open_url(value)
+        else:
+            ok = False
+        print(f"[WelcomeHome] open list: {kind} {'opened' if ok else 'failed'}")
+        return ok
+
+    def _welcome_app_known(self, name):
+        """Does the open_app resolver know ``name`` (a window now, App Paths
+        or the Start-apps list)? Then open_app never falls back to typing it
+        into the Start menu."""
+        try:
+            if self.app_window_state(str(name).lower().strip())[0] in ("foreground", "visible"):
+                return True
+            return bool(self._resolve_app_exe(name) or self._start_app_candidates(name))
+        except Exception:
+            return False
+
+    def _welcome_open_app(self, name):
+        """An app item: brought forward when open, else launched through the
+        open_app resolver. A browser name opens the user's own browser (open_app
+        would open MistAI's)."""
+        app_lower = str(name).lower().strip()
+        state = self.app_window_state(app_lower)[0]
+        if state in ("foreground", "visible"):
+            if state == "visible":
+                self.switch_to_app(app_lower)       # open already; behind is still open
+            return True
+        if not self._welcome_app_known(name):
+            return False
+        if app_lower not in self._BROWSER_APP_NAMES:
+            return bool(self._act_open_app(name))
+        exe = self._resolve_app_exe(name)
+        if exe:
+            subprocess.Popen([exe])
+            return bool(self._wait_for_app_window(app_lower, timeout=self.WELCOME_APP_WAIT_S))
+        candidates = self._start_app_candidates(name)
+        times = {"lookup": 0.0, "launch": 0.0, "window": 0.0, "focus": 0.0}
+        return bool(candidates) and bool(
+            self._open_start_app(name, candidates, times, "app-id", time.perf_counter()))
+
+    def _welcome_open_folder(self, path):
+        """A folder item: File Explorer on it, only when it is a directory."""
+        if not (isinstance(path, str) and os.path.isabs(path) and os.path.isdir(path)):
+            return False
+        os.startfile(path)
+        return True
+
+    def _welcome_open_url(self, url):
+        """A website item: the existing open_url path (the user's own
+        browser), only for an http(s) address."""
+        if greeting.url_problem(url):
+            return False
+        return bool(self.open_url(url))
+
+    def _welcome_recap_extras(self, parts):
+        """(pending reminder texts, kept unfinished task) for the recap, each
+        read only when its part is on ([] / None otherwise or on error)."""
+        reminders, unfinished = [], None
+        if parts.get("reminders"):
+            try:
+                reminders = [str(r[1]) for r in self.memory.get_pending_reminders()]
+            except Exception:
+                reminders = []
+        if parts.get("unfinished"):
+            try:
+                unfinished = self._unfinished_task()
+            except Exception:
+                unfinished = None
+        return reminders, unfinished
 
 
 # ============================================================

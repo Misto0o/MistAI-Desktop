@@ -55,11 +55,12 @@
 #   48. WELCOME HOME ROUTINE TESTS
 #   49. WELCOME HOME VS CODE TESTS
 #   50. WELCOME HOME TRIGGER GATE TESTS
-#   51. HOW MUCH MIST SPEAKS TESTS
-#   52. TALK SHORTCUT TESTS
-#   53. LISTENING STATE TESTS
-#   54. ROUTINES TESTS
-#   55. DAILY BRIEFING TESTS
+#   51. WELCOME HOME OPEN LIST TESTS
+#   52. HOW MUCH MIST SPEAKS TESTS
+#   53. TALK SHORTCUT TESTS
+#   54. LISTENING STATE TESTS
+#   55. ROUTINES TESTS
+#   56. DAILY BRIEFING TESTS
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -1042,6 +1043,12 @@ OLD_SETTING_IDS = (
     "sw-prestart", "prestart-note", "sw-wh", "sel-wh-preset", "wh-phrase", "wh-response",
     "sw-wh-vscode", "sw-wh-details", "sw-wh-launch", "sw-wh-clap", "sw-wh-combo", "sel-wh-sens",
     "btn-wh-clear", "wh-note", "sw-runlog", "runlog-note", "btn-open-logs")
+# Welcome home's open list and "Recap shows" checkboxes (added 2026-12-09).
+WELCOME_LIST_IDS = (
+    "wh-open-list", "wh-add-hint", "btn-wh-add-app", "btn-wh-add-folder", "btn-wh-add-site",
+    "btn-wh-add-vscode", "wh-add-box", "sel-wh-open-apps", "wh-add-input", "btn-wh-add-ok",
+    "btn-wh-add-cancel", "chk-wh-recap-notes", "chk-wh-recap-reminders",
+    "chk-wh-recap-unfinished")
 SETTINGS_CATEGORIES = ("general", "assistant", "voice", "welcome", "browser", "privacy", "about")
 
 
@@ -1052,9 +1059,12 @@ def _modal_html():
 
 def test_every_old_setting_id_appears_exactly_once_in_the_settings_modal():
     modal = _modal_html()
-    for el in OLD_SETTING_IDS:
+    welcome = modal[modal.index('id="pane-welcome"'):modal.index('id="pane-browser"')]
+    for el in OLD_SETTING_IDS + WELCOME_LIST_IDS:
         assert HTML.count(f'id="{el}"') == 1, el                 # nowhere else on the page
         assert modal.count(f'id="{el}"') == 1, el
+    for el in WELCOME_LIST_IDS:
+        assert welcome.count(f'id="{el}"') == 1, el             # all under Welcome Home
     side = HTML.split('<div class="sidebar">', 1)[1].split('<div class="center">', 1)[0]
     assert 'class="sw"' not in side and "<select" not in side    # no second settings UI
     for el in ("sw-speech", "sel-speech", "btn-talk-change", "btn-talk-reset", "btn-talk-off"):
@@ -2276,8 +2286,10 @@ def test_settings_page_has_the_welcome_home_controls():
     for el in ('id="sw-wh"', 'id="sel-wh-preset"', 'id="wh-phrase"', 'id="wh-response"',
                'id="sw-wh-vscode"', 'id="sw-wh-details"', 'id="wh-note"'):
         assert el in sec, el
-    for text in ("Open VS Code and recap", "Speak recap details"):
+    for text in ("Open my list and recap", "Speak recap details", "Recap shows"):
         assert text in sec, text
+    assert "Open VS Code and recap" not in HTML                 # relabelled, same id and key
+    assert "'sw-wh-vscode':'open_vscode'" in HTML
     assert 'maxlength="40"' in sec and 'maxlength="200"' in sec
     # Listening and claps sit under Voice & Listening; the notes under Privacy & Data.
     voice = HTML[HTML.index('id="pane-voice"'):HTML.index('id="pane-welcome"')]
@@ -2762,6 +2774,267 @@ def test_settings_page_has_the_combo_switch_beside_clap_only():
     assert 'id="sw-wh-combo"' in HTML and "'sw-wh-combo':'clap_and_phrase'" in HTML
     assert HTML.index('id="sw-wh-clap"') < HTML.index('id="sw-wh-combo"')
     assert "Require clap AND phrase" in HTML
+
+
+# ============================================================
+# WELCOME HOME OPEN LIST TESTS
+# ============================================================
+
+# The user's open list (greeting OPEN LIST, Api WELCOME HOME OPEN LIST) and
+# "Recap shows" (greeting WELCOME RECAP). The default reproduces the old
+# routine exactly: VS Code on the noted folder, the one-line notes recap.
+
+def _list_api(monkeypatch, items, recap=None, notes=NOTES, reminders=(), unfinished=None):
+    """A routine Api whose openers only record (VS Code via _welcome_api)."""
+    saved = {"open_items": items}
+    if recap is not None:
+        saved["recap"] = recap
+    api = _routine_api(monkeypatch, saved=saved, notes=notes)
+    api.memory.get_pending_reminders = lambda: [(i, t, None) for i, t in enumerate(reminders)]
+    if unfinished:
+        api.__dict__["_unfinished"] = {"goal": unfinished, "at": time.time()}
+    api.order, api.gaps = [], []
+    monkeypatch.setattr(api_mod.time, "sleep", api.gaps.append)
+    real_vscode = api._welcome_open_vscode
+
+    def vscode(folder):
+        api.order.append(("vscode", folder))
+        return real_vscode(folder)
+
+    api._welcome_open_vscode = vscode
+    api._welcome_open_app = lambda name: api.order.append(("app", name)) or name != "Broken"
+    api._welcome_open_folder = lambda p: api.order.append(("folder", p)) or os.path.isdir(p)
+    api._welcome_open_url = lambda u: api.order.append(("url", u)) or True
+    return api
+
+
+def test_default_open_list_and_recap_are_todays_behavior(monkeypatch, capsys):
+    from core import greeting
+
+    s = greeting.settings_from_saved(None)
+    assert s["open_items"] == [{"kind": "vscode"}] and s["open_vscode"] is True
+    assert s["recap"] == {"notes": True, "reminders": True, "unfinished": True}
+    # An old saved row (no open_items / recap keys) gets the same defaults.
+    old = greeting.settings_from_saved(json.dumps({"enabled": True, "open_vscode": True}))
+    assert old["open_items"] == [{"kind": "vscode"}] and old["recap"] == s["recap"]
+    api = _routine_api(monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(api_mod.time, "sleep", sleeps.append)
+    res = api.ask_mistai("I'm home")
+    assert api.opened == ["D:\\MistAI Desktop"]                       # VS Code once
+    assert Api.WELCOME_OPEN_GAP_S not in sleeps                         # no pause with one item
+    assert res["recap"] == ("Last time: MistAI Desktop (agent-fixes). Last commit: Ownership "
+                            "check (4333b7d). 3 files uncommitted.")
+    assert api.rec["spoken"] == ["Welcome home. Good to have you back. You were in MistAI Desktop."]
+    assert "[WelcomeHome] opened 1 of 1 items" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("https://example.com/x?y=1", True), ("http://localhost:8080", True),
+    ("ftp://example.com", False), ("javascript:alert(1)", False), ("file:///C:/x", False),
+    ("example.com", False), ("https://", False), ("https://exa mple.com", False),
+    ('https://x.com/"a"', False), ("https://x.com/" + "a" * 2000, False), ("", False)])
+def test_open_list_urls_are_http_or_https_only(url, ok):
+    from core import greeting
+
+    assert (greeting.url_problem(url) is None) is ok, url
+
+
+def test_open_list_items_are_validated_capped_and_never_added_by_reordering():
+    from core import greeting
+
+    bad = [{"kind": "app", "value": "C:\\Tools\\x.exe"}, {"kind": "app", "value": "calc | del x"},
+           {"kind": "app", "value": "a"}, {"kind": "folder", "value": "relative\\dir"},
+           {"kind": "url", "value": "ftp://x.com"}, {"kind": "script", "value": "x"},
+           {"kind": "app", "value": 5}, "vscode"]
+    for item in bad:
+        assert greeting.clean_open_item(item)[0] is None, item
+    items = []
+    for n in range(greeting.OPEN_MAX_ITEMS):
+        items, problem = greeting.add_open_item(items, {"kind": "url", "value": f"https://s{n}.com"})
+        assert problem is None
+    same, problem = greeting.add_open_item(items, {"kind": "app", "value": "Spotify"})
+    assert problem == greeting.OPEN_MAX_MESSAGE and same == items
+    two, _ = greeting.add_open_item([], {"kind": "app", "value": "Spotify"})
+    assert greeting.add_open_item(two, {"kind": "app", "value": "spotify"})[1] == (
+        "That is already on the list.")
+    # Reordering and removing work; a new item through the reorder path does not.
+    flipped, problem = greeting.reorder_open_items(items, list(reversed(items)))
+    assert problem is None and flipped == list(reversed(items))
+    assert greeting.reorder_open_items(items, items[1:])[0] == items[1:]
+    sneaky = items[:2] + [{"kind": "url", "value": "https://other.com"}]
+    assert greeting.reorder_open_items(items, sneaky) == (items, "Could not save the list.")
+    # A hand-edited row: bad items and repeats dropped, capped; an empty list stays empty.
+    raw = items + [{"kind": "url", "value": "https://s0.com"}, {"kind": "url", "value": "ftp://x"}]
+    assert greeting.open_items_from_saved(raw) == items
+    assert greeting.open_items_from_saved([]) == []
+    assert greeting.open_items_from_saved("junk") == [{"kind": "vscode"}]
+
+
+def test_add_item_checks_folder_app_and_url_and_saves_nothing_on_a_problem(monkeypatch, tmp_path):
+    api = _welcome_api(monkeypatch)
+    api._welcome_app_known = lambda name: name == "Spotify"
+    before = api.memory.rows.get("welcome_home")
+    for kind, value, why in (("folder", str(tmp_path / "gone"), "doesn't exist"),
+                             ("folder", "relative", "full folder path"),
+                             ("app", "Nope App", "couldn't find an app called Nope App"),
+                             ("url", "ftp://x.com", "http:// or https://"),
+                             ("vscode", "", "already on the list")):
+        r = api.add_welcome_item(kind, value)
+        assert r["success"] is False and why in r["error"], (kind, value)
+        assert api.memory.rows.get("welcome_home") == before
+    assert api.add_welcome_item("app", " Spotify ")["success"]
+    assert api.add_welcome_item("folder", str(tmp_path))["success"]
+    r = api.add_welcome_item("url", " https://example.com/page ")
+    assert r["success"] and [i["label"] for i in r["open_list"]] == [
+        "last VS Code project", "Spotify", tmp_path.name, "example.com"]
+    assert r["open_list"][3]["value"] == "https://example.com/page"           # trimmed
+    assert api.add_welcome_item("url", "https://two.com")["success"]
+    full = api.add_welcome_item("url", "https://three.com")
+    assert full["success"] is False and full["error"] == api_mod.greeting.OPEN_MAX_MESSAGE
+    # Removing VS Code, then the "Add VS Code project" button puts it back at the end.
+    items = [dict(kind=i["kind"], **({"value": i["value"]} if "value" in i else {}))
+             for i in full["open_list"]]
+    r = api.set_welcome_home({"open_items": items[1:]})
+    assert r["success"] and len(r["open_list"]) == 4
+    assert api.add_welcome_item("vscode")["open_list"][-1]["kind"] == "vscode"
+
+
+def test_items_open_in_order_and_a_failure_does_not_stop_the_rest(monkeypatch, tmp_path, capsys):
+    items = [{"kind": "app", "value": "Spotify"}, {"kind": "folder", "value": str(tmp_path / "gone")},
+             {"kind": "app", "value": "Broken"}, {"kind": "url", "value": "https://example.com"},
+             {"kind": "vscode"}]
+    api = _list_api(monkeypatch, items, notes=dict(NOTES, folder=str(tmp_path)))
+    res = api.ask_mistai("I'm home")
+    assert api.order == [("app", "Spotify"), ("folder", str(tmp_path / "gone")), ("app", "Broken"),
+                         ("url", "https://example.com"), ("vscode", str(tmp_path))]
+    assert api.gaps.count(Api.WELCOME_OPEN_GAP_S) == 4                 # a short pause between items
+    lines = res["recap"].split("\n")
+    assert lines[0].startswith("Last time: MistAI Desktop")
+    assert lines[1:] == ["Couldn't open gone.", "Couldn't open Broken."]
+    assert api.rec["spoken"] == ["Welcome home. Good to have you back. You were in MistAI Desktop."]
+    out = capsys.readouterr().out
+    assert "[WelcomeHome] opened 3 of 5 items" in out
+    for private in ("Spotify", "Broken", "example.com", str(tmp_path)):
+        assert private not in out, private
+
+
+def test_open_list_off_or_empty_opens_nothing(monkeypatch):
+    api = _list_api(monkeypatch, [{"kind": "app", "value": "Spotify"}, {"kind": "vscode"}])
+    api.memory.rows["welcome_home"] = json.dumps(dict(json.loads(api.memory.rows["welcome_home"]),
+                                                      open_vscode=False))
+    res = api.ask_mistai("I'm home")
+    assert api.order == [] and res["recap"].startswith("Last time:")
+    api = _list_api(monkeypatch, [])
+    api.ask_mistai("I'm home")
+    assert api.order == []
+
+
+@pytest.mark.parametrize("notes_on", [True, False])
+@pytest.mark.parametrize("reminders_on", [True, False])
+@pytest.mark.parametrize("unfinished_on", [True, False])
+def test_recap_checkboxes_choose_the_recap_lines(monkeypatch, notes_on, reminders_on, unfinished_on):
+    api = _list_api(monkeypatch, [], recap={"notes": notes_on, "reminders": reminders_on,
+                                            "unfinished": unfinished_on},
+                    reminders=["Call the dentist"], unfinished="Sort my downloads folder")
+    res = api.ask_mistai("I'm home")
+    recap = res["recap"]
+    assert ("Last time: MistAI Desktop" in recap) is notes_on
+    assert ("Reminders (1): Call the dentist." in recap) is reminders_on
+    assert ("Unfinished task from earlier today: Sort my downloads folder." in recap) is unfinished_on
+    # "Speak recap details" keeps its meaning; the project is only said with work notes on.
+    assert ("You were in MistAI Desktop." in api.rec["spoken"][0]) is notes_on
+    if not (notes_on or reminders_on or unfinished_on):
+        assert recap == "" and api.notes_shown == []
+
+
+def test_git_is_read_only_for_the_work_notes(monkeypatch):
+    reads = []
+    monkeypatch.setattr(api_mod.greeting, "git_summary",
+                        lambda folder, timeout=0: reads.append(folder) or {"branch": "main"})
+
+    def run(items, notes_on):
+        api = _list_api(monkeypatch, items, recap={"notes": notes_on})
+        del api._welcome_recap_notes                       # the real one (reads git)
+        api.ask_mistai("I'm home")
+        return api
+
+    run([{"kind": "app", "value": "Spotify"}], notes_on=False)
+    assert reads == []
+    api = run([{"kind": "vscode"}], notes_on=False)       # VS Code needs only the saved folder
+    assert reads == [] and api.order == [("vscode", NOTES["folder"])]
+    run([], notes_on=True)
+    assert reads == [NOTES["folder"]]
+
+
+def test_list_and_recap_choices_persist_across_a_restart(monkeypatch, tmp_path):
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "mem.db"))
+    api = _welcome_api(monkeypatch)
+    api.memory = Memory()
+    api._welcome_app_known = lambda name: True
+    assert api.add_welcome_item("app", "Spotify")["success"]
+    assert api.add_welcome_item("url", "https://example.com")["success"]
+    assert api.set_welcome_home({"recap": {"reminders": False}})["success"]
+    later = _welcome_api(monkeypatch)
+    later.memory = Memory()                                   # a new process, same database
+    s = later.get_welcome_home()
+    assert s["open_items"] == [{"kind": "vscode"}, {"kind": "app", "value": "Spotify"},
+                               {"kind": "url", "value": "https://example.com"}]
+    assert s["recap"] == {"notes": True, "reminders": False, "unfinished": True}
+    assert later.set_welcome_home({"recap": {"reminders": "no"}})["success"] is False
+
+
+def test_openers_never_open_anything_unchecked(monkeypatch, tmp_path):
+    api = Api.__new__(Api)
+    calls = []
+    monkeypatch.setattr(api_mod.os, "startfile", lambda p: calls.append(("startfile", p)),
+                        raising=False)
+    api.open_url = lambda u: calls.append(("open_url", u)) or True
+    api._act_open_app = lambda n: calls.append(("open_app", n)) or True
+    api.app_window_state = lambda name: ("not_running", "")
+    api._resolve_app_exe = lambda name: None
+    api._start_app_candidates = lambda name: []
+    # An app the resolver does not know never reaches open_app (no Start-menu typing).
+    assert api._welcome_open_app("Made Up App") is False and calls == []
+    api._start_app_candidates = lambda name: [{"app_id": "Spotify!App"}]
+    assert api._welcome_open_app("Spotify") is True and calls == [("open_app", "Spotify")]
+    calls.clear()
+    # A file, a missing folder or a relative path is not opened; a folder is.
+    (tmp_path / "f.txt").write_text("x", encoding="utf-8")
+    for bad in (str(tmp_path / "f.txt"), str(tmp_path / "gone"), "relative"):
+        assert api._welcome_open_folder(bad) is False
+    assert calls == [] and api._welcome_open_folder(str(tmp_path)) is True
+    assert calls == [("startfile", str(tmp_path))]
+    calls.clear()
+    assert api._welcome_open_url("ftp://x.com") is False and calls == []
+    assert api._welcome_open_url("https://example.com") is True
+    assert calls == [("open_url", "https://example.com")]
+
+
+def test_a_browser_name_opens_the_users_browser_not_mistais(monkeypatch):
+    api = Api.__new__(Api)
+    popen = []
+    monkeypatch.setattr(api_mod.subprocess, "Popen", lambda args, **k: popen.append(args))
+    api.app_window_state = lambda name: ("not_running", "")
+    api._resolve_app_exe = lambda name: "C:\\Firefox\\firefox.exe"
+    api._start_app_candidates = lambda name: []
+    api._act_open_app = lambda n: pytest.fail("open_app would open MistAI's own browser")
+    api._wait_for_app_window = lambda name, timeout=0: True
+    assert api._welcome_open_app("Firefox") is True
+    assert popen == [["C:\\Firefox\\firefox.exe"]]
+
+
+def test_settings_page_open_list_controls():
+    sec = HTML[HTML.index('id="pane-welcome"'):HTML.index('id="pane-browser"')]
+    for text in ("Add app", "Add folder", "Add website", "Work notes", "Reminders",
+                 "Unfinished task", 'type="checkbox"'):
+        assert text in sec, text
+    js = _script()
+    for call in ("pywebview.api.add_welcome_item(", "pywebview.api.pick_welcome_folder()",
+                 "pywebview.api.get_welcome_open_apps()", "saveWelcome({open_items:list})",
+                 "saveWelcome({recap:{[key]:box.checked}})"):
+        assert call in js, call
+    assert "document.getElementById(id).disabled=full" in js         # adding stops at the cap
 
 
 # ============================================================

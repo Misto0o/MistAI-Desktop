@@ -2414,7 +2414,8 @@ class AgentLoop:
         convo_block = self._recent_conversation_block(task)
         if LAST_ITEMS_HEADER in convo_block:          # the context store's items (count only)
             items_part = convo_block.split(LAST_ITEMS_HEADER, 1)[1]
-            print(f"[Context] last result items: {len(re.findall(r'(?m)^    \d+\. ', items_part))}")
+            n_items = len(re.findall(r'(?m)^    \d+\. ', items_part))
+            print(f"[Context] last result items: {n_items}")
         declined_once = False
         steps_taken = 0
         last_action = "none"

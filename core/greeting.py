@@ -4,8 +4,9 @@
 #
 # The "Welcome home" routine's pure parts: a user-configured trigger phrase
 # (one selected preset or a custom phrase) runs a fixed routine OUTSIDE the
-# agent (core/api.py WELCOME HOME section): a short greeting, VS Code on the
-# last workspace, and a recap of what the user was last working on. Nothing
+# agent (core/api.py WELCOME HOME section): a short greeting, the user's open
+# list (by default VS Code on the last workspace; apps, folders and websites
+# can be added) and a recap of what the user was last working on. Nothing
 # here touches the agent, its action menu or its system prompt.
 #
 # Everything in this module is pure or read-only: settings validation,
@@ -27,13 +28,15 @@
 #   9. READ-ONLY GIT SUMMARY
 #   10. WORK NOTES RECORD
 #   11. RECAP TEXT
-#   12. CLAP DETECTOR SETTINGS
-#   13. CLAP DETECTOR
-#   14. CLAP TAP STREAM
-#   15. CLAP COST METER
-#   16. INPUT CLIPPING WATCH
-#   17. TRIGGER GATE
-#   18. BRIEFING TEXT
+#   12. OPEN LIST
+#   13. WELCOME RECAP
+#   14. CLAP DETECTOR SETTINGS
+#   15. CLAP DETECTOR
+#   16. CLAP TAP STREAM
+#   17. CLAP COST METER
+#   18. INPUT CLIPPING WATCH
+#   19. TRIGGER GATE
+#   20. BRIEFING TEXT
 # ============================================================
 
 import json
@@ -73,12 +76,17 @@ DEFAULTS = {
     "preset": "home",
     "custom_phrase": "",         # when set, it replaces the preset
     "responses": {},             # edited spoken lines, by preset id or "custom"
-    "open_vscode": True,         # "Open VS Code and recap"
+    "open_vscode": True,         # "Open my list and recap" (the old "Open VS Code and recap")
     "speak_details": False,      # file/commit details on screen only by default
     "listen_at_launch": False,   # "Start listening when MistAI starts"
     "clap_only": False,          # claps only: nothing goes to the speech service
     "clap_sensitivity": "medium",
     "clap_and_phrase": False,    # "Require clap AND phrase": both within COMBO_S
+    # The open list (OPEN LIST section): what the routine opens, in order.
+    # The default is today's behavior: the last VS Code project only.
+    "open_items": [{"kind": "vscode"}],
+    # What the on-screen recap shows (WELCOME RECAP section). All on.
+    "recap": {"notes": True, "reminders": True, "unfinished": True},
 }
 _BOOL_KEYS = ("enabled", "open_vscode", "speak_details", "listen_at_launch", "clap_only",
               "clap_and_phrase")
@@ -115,6 +123,9 @@ def settings_from_saved(raw):
         data = {}
     out = dict(DEFAULTS)
     out["responses"] = {}
+    out["open_items"] = (open_items_from_saved(data["open_items"]) if "open_items" in data
+                         else default_open_items())
+    out["recap"] = recap_parts_from_saved(data.get("recap"))
     for key in _BOOL_KEYS:
         if isinstance(data.get(key), bool):
             out[key] = data[key]
@@ -192,6 +203,19 @@ def apply_update(current, changes):
             new["responses"][key] = line
         else:
             new["responses"].pop(key, None)
+    if "open_items" in changes:
+        # The Settings list only reorders or removes here; adding goes through
+        # add_open_item (the Api checks the folder / app first).
+        items, problem = reorder_open_items(new["open_items"], changes["open_items"])
+        if problem:
+            return settings_from_saved(current), problem
+        new["open_items"] = items
+    if "recap" in changes:
+        parts = changes["recap"]
+        if not isinstance(parts, dict) or any(
+                k not in RECAP_PARTS or not isinstance(v, bool) for k, v in parts.items()):
+            return settings_from_saved(current), "Could not save this setting."
+        new["recap"] = dict(new["recap"], **parts)
     return new, None
 
 
@@ -540,6 +564,203 @@ def spoken_line(response, notes, speak_details=False):
         if isinstance(dirty, int):
             words.append("No uncommitted files." if dirty == 0 else f"{_files(dirty)} uncommitted.")
     return " ".join(w for w in words if w)
+
+
+# ============================================================
+# OPEN LIST
+# ============================================================
+
+# What the routine opens, in order (Settings > Welcome Home > Recap; at most
+# OPEN_MAX_ITEMS). Kinds: "vscode" (the last VS Code project: the existing
+# launch path and its focus fallbacks), "app" (a name the existing open_app
+# resolver knows), "folder" (an absolute path to a directory) and "url"
+# (http or https only). Each item is {"kind", "value"} ("vscode" has no
+# value). Pure: shape checks only; the Api checks that a folder exists and an
+# app resolves when one is added, and again when the routine runs.
+OPEN_KINDS = ("vscode", "app", "folder", "url")
+OPEN_MAX_ITEMS = 5
+OPEN_APP_MAX_CHARS = 80
+OPEN_URL_MAX_CHARS = 2000
+OPEN_MAX_MESSAGE = f"The list holds at most {OPEN_MAX_ITEMS} items."
+# Characters a web address never needs (spaces, quotes, angle brackets...).
+_URL_BAD_CHARS = re.compile(r'[\s"<>\\^`{|}\x00-\x1f\x7f]')
+_APP_BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
+
+
+def default_open_items():
+    """Today's behavior: the last VS Code project only."""
+    return [{"kind": "vscode"}]
+
+
+def url_problem(url):
+    """Why ``url`` cannot be on the list, or None. http(s) with a host only."""
+    text = str(url or "").strip()
+    if not text:
+        return "Type a web address."
+    if len(text) > OPEN_URL_MAX_CHARS:
+        return "That web address is too long."
+    if _URL_BAD_CHARS.search(text):
+        return "That web address has spaces or characters a link can't have."
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return "That isn't a web address."
+    if parts.scheme.lower() not in ("http", "https"):
+        return "Only web addresses starting with http:// or https:// can be added."
+    if not parts.hostname:
+        return "That web address has no site name."
+    return None
+
+
+def folder_problem(path):
+    """Why ``path`` cannot be a folder item by its shape, or None (whether it
+    exists is the Api's check)."""
+    text = str(path or "").strip()
+    if not text:
+        return "Choose a folder."
+    if len(text) > NOTE_PATH_MAX:
+        return "That folder path is too long."
+    if any(ord(c) < 32 for c in text) or not os.path.isabs(text):
+        return "That isn't a full folder path."
+    return None
+
+
+def app_problem(name):
+    """Why ``name`` cannot be an app item by its shape, or None (whether the
+    resolver knows it is the Api's check)."""
+    text = _clean_line(name, OPEN_APP_MAX_CHARS + 1)
+    if len(re.sub(r"[^0-9a-z]", "", text.lower())) < 2:
+        return "Type the app's name."
+    if len(text) > OPEN_APP_MAX_CHARS:
+        return "That app name is too long."
+    if _APP_BAD_CHARS.search(text):
+        return "Type the app's name, not a path or a command."
+    return None
+
+
+def clean_open_item(item):
+    """(item, problem): one list item in its stored shape, or None and why."""
+    if not isinstance(item, dict) or item.get("kind") not in OPEN_KINDS:
+        return None, "Unknown kind of item."
+    kind = item["kind"]
+    if kind == "vscode":
+        return {"kind": "vscode"}, None
+    value = item.get("value")
+    if not isinstance(value, str):
+        return None, "Could not save this item."
+    if kind == "app":
+        problem = app_problem(value)
+        value = _clean_line(value, OPEN_APP_MAX_CHARS)
+    elif kind == "folder":
+        problem = folder_problem(value)
+        value = value.strip()
+    else:
+        problem = url_problem(value)
+        value = value.strip()
+    return (None, problem) if problem else ({"kind": kind, "value": value}, None)
+
+
+def _item_key(item):
+    return (item["kind"], str(item.get("value", "")).casefold())
+
+
+def open_items_from_saved(raw):
+    """The saved list, cleaned: bad items and repeats dropped, at most
+    OPEN_MAX_ITEMS. An empty saved list stays empty (the user removed
+    everything); anything that is not a list = the default."""
+    if not isinstance(raw, list):
+        return default_open_items()
+    out, seen = [], set()
+    for item in raw:
+        clean, _problem = clean_open_item(item)
+        if clean and _item_key(clean) not in seen:
+            seen.add(_item_key(clean))
+            out.append(clean)
+    return out[:OPEN_MAX_ITEMS]
+
+
+def add_open_item(items, item):
+    """(new list, problem): ``item`` appended at the end."""
+    items = open_items_from_saved(items)
+    clean, problem = clean_open_item(item)
+    if problem:
+        return items, problem
+    if len(items) >= OPEN_MAX_ITEMS:
+        return items, OPEN_MAX_MESSAGE
+    if any(_item_key(i) == _item_key(clean) for i in items):
+        return items, "That is already on the list."
+    return items + [clean], None
+
+
+def reorder_open_items(current, wanted):
+    """(new list, problem): ``wanted`` may only reorder or drop items already
+    on ``current`` (Settings' move up/down and Remove); nothing new."""
+    current = open_items_from_saved(current)
+    if not isinstance(wanted, list):
+        return current, "Could not save the list."
+    known = {_item_key(i): i for i in current}
+    out = []
+    for item in wanted:
+        clean, _problem = clean_open_item(item)
+        if clean is None or _item_key(clean) not in known:
+            return current, "Could not save the list."
+        if clean not in out:
+            out.append(known[_item_key(clean)])
+    return out, None
+
+
+def open_item_label(item):
+    """A short label for Settings and the recap's failure line: "last VS Code
+    project", the app name, the folder's name, the site's host."""
+    kind = item.get("kind")
+    value = str(item.get("value") or "")
+    if kind == "vscode":
+        return "last VS Code project"
+    if kind == "folder":
+        return os.path.basename(value.rstrip("\\/")) or value
+    if kind == "url":
+        try:
+            host = urllib.parse.urlsplit(value).hostname or value
+        except ValueError:
+            host = value
+        return host[4:] if host.startswith("www.") else host
+    return value
+
+
+# ============================================================
+# WELCOME RECAP
+# ============================================================
+
+# "Recap shows:" (Settings): the work notes (recap_text), pending reminders and
+# the unfinished task (the briefing's own lines, task_lines), then one
+# "Couldn't open X." line per list item that failed. With only the work notes
+# it is exactly the old one-line recap.
+RECAP_PARTS = ("notes", "reminders", "unfinished")
+
+
+def recap_parts_from_saved(raw):
+    """{part: bool} for every RECAP_PARTS key; missing or bad = on."""
+    raw = raw if isinstance(raw, dict) else {}
+    return {k: raw[k] if isinstance(raw.get(k), bool) else True for k in RECAP_PARTS}
+
+
+def failure_line(item):
+    return f"Couldn't open {open_item_label(item)}."
+
+
+def welcome_recap(notes, reminders, unfinished, parts, failed, now=None):
+    """The on-screen recap ("" = nothing to show). ``parts``: the "Recap
+    shows" choices; ``failed``: the list items that did not open."""
+    parts = recap_parts_from_saved(parts)
+    lines = []
+    if parts["notes"]:
+        line = recap_text(notes)
+        if line:
+            lines.append(line)
+    lines += task_lines(reminders if parts["reminders"] else [],
+                        unfinished if parts["unfinished"] else None, [], now or datetime.now())
+    lines += [failure_line(item) for item in (failed or [])]
+    return "\n".join(lines)
 
 
 # ============================================================
@@ -942,6 +1163,20 @@ def briefing_lines(notes, reminders, unfinished, paused_tasks, now):
     """The briefing's lines (at most four; [] = nothing to show).
     ``reminders``: texts; ``unfinished``: {goal, at (epoch seconds)} or None;
     ``paused_tasks``: names; ``now``: a datetime."""
+    lines = task_lines(reminders, unfinished, paused_tasks, now)
+    recap = recap_text(notes)
+    if recap:
+        lines.append(recap)
+    return lines[:4]
+
+
+# ------------------------------------------------------------
+# BRIEFING: REMINDER, UNFINISHED AND PAUSED LINES
+# ------------------------------------------------------------
+
+def task_lines(reminders, unfinished, paused_tasks, now):
+    """The reminders / unfinished task / paused tasks lines, shared by the
+    briefing and Welcome home's recap (welcome_recap)."""
     lines = []
     texts = [_brief_cut(t) for t in (reminders or []) if str(t or "").strip()]
     if texts:
@@ -957,10 +1192,7 @@ def briefing_lines(notes, reminders, unfinished, paused_tasks, now):
     if names:
         lines.append("Paused: " + ", ".join(f"say \"resume {n}\""
                                             for n in names[:BRIEFING_PAUSED_SHOWN]) + ".")
-    recap = recap_text(notes)
-    if recap:
-        lines.append(recap)
-    return lines[:4]
+    return lines
 
 
 def briefing_text(notes, reminders, unfinished, paused_tasks, now):
