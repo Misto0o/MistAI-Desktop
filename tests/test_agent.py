@@ -2940,14 +2940,15 @@ STATES = {
 # rule saying a search result never shows that something is the user's own, then for
 # done's menu line naming its spoken-line parameter (same length, 47 chars), then for
 # the Electron chat-apps sentence moved into config.APP_NOTES (V2 batch 1), then for
-# the routine menu line (V2 batch 1; paid for by the Electron sentence).
+# the routine menu line (V2 batch 1; paid for by the Electron sentence), then for the
+# routine menu line naming where steps come from (batch 1 follow-up, 3 chars shorter).
 PROMPT_HASHES = {
-    "plain": "2678e95d144d5fd212d83341b665e5ec1a842f562d8a176b074d5d16f18f5507",
-    "project": "1032db122d1fad5c28d3ddfbb8fffda8188d332307e1a8a85f4fb72c72481402",
-    "long-screen": "90449826b80a4033d6a1201b16dc5b42ef0c16c4a19b242e43da14ff6c05b97d",
-    "hints-and-conversation": "b9b0eb8a967d476c0be7a3e5aa1af98bf5c6607017120772bec39e6146e92a73",
+    "plain": "d6d5ddcb75b719ed5f823231e07573b1967c0de2289edf0c2b3f218931250c90",
+    "project": "3e528b45b17d4becff7d20f92769e857e9e1200d8ff3c52b62b38423677421d4",
+    "long-screen": "9268c2f8297cf1cfb8b693c2006aec67e00f2120f1d5b8dcba61fab04be8a049",
+    "hints-and-conversation": "7ed68208a620bc37b776248efd2687ef7a844267d7e63552276eaca78d4ffc76",
 }
-PLAIN_LENGTH = 16538            # 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16535            # 16,538 before the routine line rewording; 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================

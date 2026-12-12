@@ -43,7 +43,9 @@ _lock = threading.Lock()
 # "ms"}: ts is local ISO time; result is ok | unverified (ran, effect not
 # confirmed: open_url) | failed | blocked | refused;
 # guard is {"decision", "reason", "what", "protected"} (decision: allow,
-# approved, denied, refused, unattended, no-prompt, stopped). Text fields are
+# approved, denied, refused, unattended, no-prompt, stopped). "asked": "yes"
+# is added when the agent's own confirmation gate asked the user and they
+# said yes before this action ran (absent otherwise). Text fields are
 # cut (MAX_FIELD_CHARS) so one line stays small; args keep MAX_ARGS_CHARS.
 
 MAX_FIELD_CHARS = 500
@@ -55,7 +57,8 @@ def _cut(value, limit):
     return text if len(text) <= limit else text[:limit] + f"...[+{len(text) - limit} chars]"
 
 
-def make_entry(tool, args, result, window="", control="", detail="", guard=None, ms=None):
+def make_entry(tool, args, result, window="", control="", detail="", guard=None, ms=None,
+               asked=None):
     entry = {
         "ts": datetime.now().isoformat(timespec="milliseconds"),
         "tool": str(tool or ""),
@@ -66,6 +69,8 @@ def make_entry(tool, args, result, window="", control="", detail="", guard=None,
         "detail": _cut(detail, MAX_FIELD_CHARS),
         "guard": {k: _cut(v, MAX_FIELD_CHARS) for k, v in (guard or {"decision": "allow"}).items()},
     }
+    if asked:
+        entry["asked"] = str(asked)
     if ms is not None:
         entry["ms"] = int(ms)
     return entry
@@ -175,6 +180,8 @@ def format_entry(e):
     head = f"{e.get('ts', '')}  {e.get('tool', ''):<14} {e.get('result', ''):<8} guard={decision}"
     if g.get("reason"):
         head += f" ({g['reason']})"
+    if e.get("asked"):
+        head += f" asked={e['asked']}"
     lines = [head]
     if e.get("window") or e.get("control"):
         lines.append(f"    window: {e.get('window', '')!r}  control: {e.get('control', '')!r}")

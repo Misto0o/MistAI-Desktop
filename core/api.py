@@ -147,7 +147,7 @@ from .tools import ToolRegistry, command_timeout, RUN_COMMAND_MAX_TIMEOUT_S
 from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
 from .tts import NeuralTTS, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
 from .tts import (SPEECH_LEVEL_HINT, SPEECH_LEVEL_KEY, SPEECH_LEVELS, SPEECH_WORD_BUDGET,
-                  NarrationGate, speakable, speech_level_from_saved, spoken_answer)
+                  NarrationGate, speakable, speech_level_from_saved, spoken_answer_parts)
 from .workspace import Workspace
 
 # ============================================================
@@ -2530,7 +2530,8 @@ ROUTINE_REFUSALS = {
     "stop": "a trigger is a stop or filler word",
     "resume": "a trigger starts with \"resume\"",
     "clash": "a trigger is already another routine's name or trigger",
-    "format": "use save name|triggers|steps, list, or run name",
+    "format": "use save name|triggers|steps, list, or run name. To rename one, save it under "
+              "the new name; the old one can be deleted only in Settings (routines are not files)",
     "storage": "the routine storage is not available",
 }
 
@@ -3241,11 +3242,15 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         """Say ``text`` (an answer) cut to the speech level; ``short`` is the
         model's own spoken line. Returns what was said ("" = nothing)."""
         level = self.speech_level()
-        said = spoken_answer(text, level, short=short, kind=kind)
+        said, model_line, pointer = spoken_answer_parts(text, level, short=short, kind=kind)
         if level != "full":
+            # N counts every word said; a pointer sentence ("I put the links
+            # on screen.") is labelled, since it can make N larger than M.
+            labels = (["model line"] if model_line else []) + (
+                [f"+{len(pointer.split())}-word pointer"] if pointer else [])
             print(f"[Speech] {level}: said {len(said.split())} of "
                   f"{len(str(text or '').split())} words"
-                  + (" (model line)" if str(short or "").strip() else ""))
+                  + (f" ({', '.join(labels)})" if labels else ""))
         if said:
             self.speak(said)
         return said

@@ -44,7 +44,8 @@ Read [Limits](#limits) before trusting it with anything important.
   recent requests as plain-language steps with trigger phrases; saying a
   trigger runs them as a normal task. Mist re-plans each run and still asks
   before sending, deleting or pressing Enter in risky places. Routines are
-  kept on this PC (Settings > Assistant lists and deletes them).
+  kept on this PC (Settings > Assistant lists and deletes them). To rename
+  one, ask Mist to save it under the new name, then delete the old one there.
 - **Daily briefing (optional, off by default).** The first launch of the
   day shows a short summary built on this PC from your reminders, an
   unfinished task, paused tasks and Welcome home's work notes; nothing is

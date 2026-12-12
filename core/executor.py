@@ -692,6 +692,10 @@ class Executor:
                        "what": getattr(decision, "what", ""),
                        "protected": getattr(decision, "protected", "")},
                 ms=(res.duration or 0) * 1000,
+                # The agent's confirmation gate asked and got a yes for this
+                # very step (AgentLoop sets _guard_preapproved around the run).
+                asked="yes" if getattr(self.api, "_guard_preapproved", None) == (
+                    res.action, str(res.parameter or "")) else None,
             )
         except Exception:
             pass

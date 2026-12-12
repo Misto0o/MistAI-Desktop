@@ -3628,6 +3628,30 @@ def test_the_models_short_line_wins_and_the_pointer_still_comes_from_the_full_an
     assert len(spoken_answer("x", "brief", short=long_short).split()) <= 20
 
 
+def test_a_model_line_longer_than_the_answer_is_not_used():
+    # 2026-12-12 "[Speech] brief: said 9 of 6 words (model line)": the done
+    # parameter was longer than the 6-word answer it was meant to shorten.
+    from core.tts import spoken_answer_parts
+
+    answer = "Notes Time routine executed successfully, sir."
+    said, model_line, pointer = spoken_answer_parts(
+        answer, "brief", short="The Notes Time routine ran and read your clipboard, sir.")
+    assert (said, model_line, pointer) == (answer, False, "")
+    said, model_line, _ = spoken_answer_parts(answer, "brief", short="Routine done, sir.")
+    assert said == "Routine done, sir." and model_line is True
+
+
+def test_speak_answer_log_counts_add_up(monkeypatch, capsys):
+    api = SimpleNamespace(speech_level=lambda: "brief", speak=lambda _t: None)
+    Api.speak_answer(api, "Notes Time routine executed successfully, sir.",
+                     short="The Notes Time routine ran and read your clipboard, sir.")
+    out = capsys.readouterr().out
+    assert "[Speech] brief: said 6 of 6 words\n" in out
+    Api.speak_answer(api, "Here: https://weather.example.com/today", short="Here.")
+    out = capsys.readouterr().out
+    assert f"said 7 of 2 words (model line, +{len(POINTER_LINKS.split())}-word pointer)" in out
+
+
 def test_markup_is_dropped_before_speaking():
     assert spoken_answer("**Done.** The `file` is saved.", "brief") == "Done. The file is saved."
 

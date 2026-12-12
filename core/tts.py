@@ -836,18 +836,31 @@ def _clause_cut(sentence, budget):
 def spoken_answer(text, level, short=None, kind="answer"):
     """What Mist says for an answer ``text`` at ``level`` ("" = nothing).
     ``short`` is the model's own spoken line (done's parameter), used instead
-    of ``text`` when it has one; ``kind`` "error" still speaks when quiet
-    (at the brief budget). Full returns ``text`` unchanged."""
+    of ``text`` when it has one that is not longer than ``text``; ``kind``
+    "error" still speaks when quiet (at the brief budget). Full returns
+    ``text`` unchanged."""
+    return spoken_answer_parts(text, level, short=short, kind=kind)[0]
+
+
+def spoken_answer_parts(text, level, short=None, kind="answer"):
+    """spoken_answer's (said, used_model_line, pointer): whether the model's
+    line was the source, and the pointer sentence appended ("" = none), so
+    the log can say why ``said`` may hold more words than ``text``. The
+    model line shortens the answer: one with more words than the answer is
+    not used (the answer itself is said, cut to the budget)."""
     level = speech_level_from_saved(level)
     text = str(text or "").strip()
     if level == "full" or not text:
-        return text
+        return text, False, ""
     if level == "quiet":
         if kind != "error":
-            return ""
+            return "", False, ""
         level = "brief"
     budget = SPEECH_WORD_BUDGET[level]
-    source = str(short or "").strip() or text
+    short = str(short or "").strip()
+    if short and _words(short) > _words(text):
+        short = ""
+    source = short or text
     pieces = _sentences(source)
     kinds = {k for _, k in pieces}
     if source is not text:
@@ -870,7 +883,7 @@ def spoken_answer(text, level, short=None, kind="answer"):
         break
     if pointer:
         said.append(pointer)
-    return " ".join(said).strip()
+    return " ".join(said).strip(), bool(short), pointer
 
 
 # ============================================================

@@ -3469,6 +3469,38 @@ def test_saving_a_routine_shows_its_full_text_and_logs_counts_only(monkeypatch, 
         api.memory.conn.close()
 
 
+def test_the_routine_entry_says_this_means_the_users_requests_never_the_clipboard():
+    # 2026-12-12: "remember this as a routine called X" after "open Notepad"
+    # ran get_clipboard and saved "get_clipboard" as the steps. The menu line
+    # (in the prompt) must point at the user's requests without growing; the
+    # full entry (describe_action, and the observation of a misformatted
+    # call) spells out "this", rename and delete.
+    from core import tools
+
+    line = tools.action_line("routine")
+    old_line = ("- routine <save name|triggers|steps, list, run name>: "
+                "Save, list or run a user routine")
+    assert len(line) <= len(old_line) and "the user asked for" in line
+    entry = tools.describe_action("routine")
+    assert "RECENT CONVERSATION" in entry and '"this" or "that"' in entry
+    assert "never the clipboard" in entry and "read nothing first" in entry
+    assert "save it again" in entry and "not files" in entry and "only in Settings" in entry
+    assert "open Spotify\\nset volume" in entry          # the newline stays written as \n
+    assert list(tools.SPECS).count("routine") == 1
+
+
+def test_a_rename_attempt_is_refused_with_how_to_rename(monkeypatch, tmp_path, capsys):
+    api = _rt_api(monkeypatch, tmp_path)
+    try:
+        assert _save(api, "save no time|open notes|open Notepad")[0]
+        ok, text = _save(api, "No Time|Notes Time")
+        assert not ok and "[Routine] refused (format)" in capsys.readouterr().out
+        assert "save it under the new name" in text and "not files" in text
+        assert [r["name"] for r in api.memory.list_routines()] == ["no time"]
+    finally:
+        api.memory.conn.close()
+
+
 @pytest.mark.parametrize("triggers, label", [
     ("I'm home", "welcome"), ("Daddys home", "welcome"), ("continue", "continue"),
     ("keep going", "continue"), ("stop", "stop"), ("thanks", "stop"),

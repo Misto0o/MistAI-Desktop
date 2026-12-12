@@ -3107,6 +3107,31 @@ def test_audit_records_executed_and_blocked_actions(monkeypatch, tmp_path):
     assert typed["guard"]["decision"] == "allow" and typed["control"] == "Search"
 
 
+def test_audit_marks_a_step_the_agents_gate_confirmed(monkeypatch, tmp_path):
+    # 2026-12-12: the audit trail showed guard=allow for a confirmed
+    # Remove-Item; only the run log proved the agent's gate had asked.
+    from core.executor import Executor
+    from core.tools import ToolRegistry
+    path = tmp_path / "audit.jsonl"
+    monkeypatch.setenv("MISTAI_AUDIT_PATH", str(path))
+    remove = 'Remove-Item "$env:APPDATA\\MistAI\\routines\\No Time.json" -ErrorAction SilentlyContinue'
+    check = 'Test-Path "$env:APPDATA\\MistAI\\routines\\No Time.json"'
+    reg = ToolRegistry(db_path=":memory:")
+    assert reg.requires_confirmation("run_command", remove)        # asked before it ran
+    assert not reg.requires_confirmation("run_command", check)     # read-only
+    api = SimpleNamespace(live=SimpleNamespace(snapshot={}), _guard_preapproved=None)
+    owner = SimpleNamespace(api=api)
+    for cmd in (remove, check):
+        api._guard_preapproved = ("run_command", remove) if cmd == remove else None
+        res = SimpleNamespace(action="run_command", parameter=cmd, success=True,
+                              detail="ok", duration=0.1)
+        Executor._audit(owner, res, SimpleNamespace(), "allow")
+    rows = audit_mod.tail(10, str(path))
+    assert [r.get("asked") for r in rows] == ["yes", None]
+    assert "asked=yes" in audit_mod.format_entry(rows[0])
+    assert "asked" not in audit_mod.format_entry(rows[1])
+
+
 def test_audit_records_an_unconfirmed_open_url_as_unverified(monkeypatch, tmp_path):
     from core.executor import Executor
     path = tmp_path / "audit.jsonl"
