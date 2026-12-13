@@ -7,18 +7,19 @@
 #
 # SECTION INDEX
 #   1. OPTIONAL CAPTURE LIBRARY
-#   2. WINDOW WATCH
-#   3. VISION
-#   4. OPTIONAL VISION LIBRARY
-#   5. COHERE VISION CLIENT
-#   6. ACCESSIBILITY TEXT
-#   7. ACCESSIBILITY TEXT SETTINGS
-#   8. ACCESSIBILITY TREE WALK
-#   9. WINDOW PROCESS NAME
-#   10. SLOW WINDOW MEMORY
-#   11. VISUAL QUESTIONS
-#   12. SUFFICIENT TEXT CHECK
-#   13. FOREGROUND WINDOW TEXT
+#   2. MASKED SCREEN CAPTURE
+#   3. WINDOW WATCH
+#   4. VISION
+#   5. OPTIONAL VISION LIBRARY
+#   6. COHERE VISION CLIENT
+#   7. ACCESSIBILITY TEXT
+#   8. ACCESSIBILITY TEXT SETTINGS
+#   9. ACCESSIBILITY TREE WALK
+#   10. WINDOW PROCESS NAME
+#   11. SLOW WINDOW MEMORY
+#   12. VISUAL QUESTIONS
+#   13. SUFFICIENT TEXT CHECK
+#   14. FOREGROUND WINDOW TEXT
 # ============================================================
 
 """
@@ -35,7 +36,8 @@ import re
 import pyautogui
 from PIL import Image, ImageGrab
 
-from .config import secret_text_reason, verbose_logs
+from .config import (secret_text_reason, verbose_logs, mask_never_read, never_read,
+                     never_read_label)
 
 
 # ============================================================
@@ -50,6 +52,16 @@ try:
 except Exception:
     OCR_AVAILABLE = False
     from PIL import ImageGrab
+
+
+# ============================================================
+# MASKED SCREEN CAPTURE
+# ============================================================
+
+def capture_screen():
+    """The one screen grab for reads: the primary screen with every
+    never-read app's window blacked out (config.mask_never_read)."""
+    return mask_never_read(ImageGrab.grab())
 
 
 # ============================================================
@@ -108,7 +120,7 @@ class WindowWatch:
     def _capture(self):
         """A fresh capture, kept as the last frame (memory only)."""
         t0 = time.monotonic()
-        pil = ImageGrab.grab()
+        pil = capture_screen()
         with self._lock:
             self._pil, self._cv, self._time = pil, None, t0
         return pil
@@ -380,6 +392,8 @@ class CohereVision:
             return ""
         try:
             t0 = time.perf_counter()
+            if frame is not None:
+                frame = mask_never_read(frame)    # every image sent to Cohere, again
             image = self._b64(frame) if frame else ""
             t1 = time.perf_counter()
             content = (
@@ -417,7 +431,7 @@ class CohereVision:
                 if self._cache and (now - self._cache_time) < self._cache_ttl:
                     return self._cache
 
-        shot = frame or ImageGrab.grab()
+        shot = frame or capture_screen()
 
         max_attempts = 2
         for attempt in range(max_attempts):
@@ -451,7 +465,7 @@ class CohereVision:
     def find_element_coords(self, description, frame=None):
         if not self.ready:
             return None
-        shot = frame or ImageGrab.grab()
+        shot = frame or capture_screen()
         iw, ih, sw, sh, size_line = self._coord_space(shot)
         result = self._call(
             f"Find '{description}' on this screen.\n"
@@ -474,7 +488,7 @@ class CohereVision:
     def find_nth_element_coords(self, item_type, n, frame=None):
         if not self.ready:
             return None, None
-        shot = frame or ImageGrab.grab()
+        shot = frame or capture_screen()
         iw, ih, sw, sh, size_line = self._coord_space(shot)
         ordinals = [
             "first", "second", "third", "fourth", "fifth",
@@ -509,7 +523,7 @@ class CohereVision:
     def is_screen_ready(self, context, frame=None):
         if not self.ready:
             return True
-        shot = frame or ImageGrab.grab()
+        shot = frame or capture_screen()
         r = self._call(
             f"Context: {context}\n"
             "Is this screen fully loaded? Look for loading spinners, progress bars, or 'Loading...' text.\n"
@@ -666,7 +680,7 @@ def text_is_sufficient(text, title="", cap=TEXT_CAP):
 
 def foreground_uia_text(hwnd=None, budget=1.5, cap=TEXT_CAP):
     """(text, title) for the foreground window (or ``hwnd``); text is "" when
-    UIA found nothing, ran past ``budget`` seconds, the process is on the
+    the window is a never-read app's (title = its never-read label), UIA found nothing, ran past ``budget`` seconds, the process is on the
     too-slow list, or the text looks like it holds a secret. Never raises."""
     title = ""
     try:
@@ -676,6 +690,8 @@ def foreground_uia_text(hwnd=None, budget=1.5, cap=TEXT_CAP):
             from .live_state import foreground_for_reading
 
             hwnd = foreground_for_reading()[0]      # never MistAI's own overlays
+        if hwnd and never_read(hwnd):               # config NEVER-READ APPS
+            return "", never_read_label(hwnd)
         title = win32gui.GetWindowText(hwnd)
     except Exception:
         return "", title

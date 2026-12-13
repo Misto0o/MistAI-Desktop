@@ -82,6 +82,7 @@
 #   74. CRASH LOG
 #   75. COMTYPES CACHE
 #   76. DESTRUCTIVE GUARD AND AUDIT TRAIL
+#   77. NEVER-READ APPS
 # ============================================================
 
 """
@@ -95,6 +96,8 @@ import difflib
 import threading
 import unicodedata
 import urllib.parse
+import json
+import time
 
 
 # ============================================================
@@ -2389,3 +2392,278 @@ def audit_path():
     """The audit file: MISTAI_AUDIT_PATH, else ~/MistAI/audit.jsonl."""
     return os.environ.get(AUDIT_PATH_ENV) or os.path.join(
         os.path.expanduser("~"), "MistAI", "audit.jsonl")
+
+
+# ============================================================
+# NEVER-READ APPS
+# ============================================================
+# Settings > Privacy & Data "Never-read apps" (user_profile row
+# NEVER_READ_PROFILE_KEY, a JSON list; default empty): process names whose
+# windows MistAI never reads or screenshots, by any path (questions and
+# tasks alike). Matched with process_matches (exact, never substrings);
+# UWP apps through their ApplicationFrameHost children like
+# live_state.window_belongs_to. The list lives here in memory (Api loads the
+# saved row at start and on every change); never_read(hwnd) is cached per
+# top-level window for NEVER_READ_CACHE_S. Every read path asks it:
+# captures black out never_read_rects() (mask_never_read; a lookup failure
+# blacks out the whole frame), UIA text, control lists, type read-back and
+# click-effect probes return nothing, and titles become never_read_label().
+# Input still works; a read that was refused says NEVER_READ_RESULT. The
+# destructive guard still reads dialog/button names locally (never sent,
+# stored or logged). MistAI's own windows and its Playwright browser are
+# never on the list (they are MistAI's, not the user's app). Logs carry
+# counts only, never names or titles.
+NEVER_READ_PROFILE_KEY = "never_read_apps"
+NEVER_READ_MAX = 30
+NEVER_READ_NAME_MAX = 60
+NEVER_READ_CACHE_S = 2.0
+NEVER_READ_AUDIT = "(never-read app)"
+NEVER_READ_RESULT = "NOT READ: this window belongs to an app on the user's never-read list."
+_NEVER_READ_NAME_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .+_\-]*$")
+_GA_ROOT = 2
+
+_never_read_lock = threading.Lock()
+_never_read_state = {"apps": (), "cache": {}, "masked": 0}
+
+
+def _never_read_name(raw):
+    """One list entry as stored: whitespace collapsed, quotes off, lower
+    case, ".exe" dropped; "" when it is not a plausible process name."""
+    name = " ".join(str(raw or "").split()).strip(" \"'`").lower()
+    if name.endswith(".exe"):
+        name = name[:-4].rstrip()
+    if (not name or len(name) > NEVER_READ_NAME_MAX or not _NEVER_READ_NAME_RX.match(name)
+            or len(normalize_process_name(name)) < 2):
+        return ""
+    return name
+
+
+def clean_never_read_apps(names):
+    """(list, None) or (None, error label): "name" (an entry that is not a
+    process name), "limit" (over NEVER_READ_MAX). Repeats (by normalized
+    process name) are dropped; order kept."""
+    if isinstance(names, str):
+        names = [names]
+    out, seen = [], set()
+    for raw in names or []:
+        name = _never_read_name(raw)
+        if not name:
+            return None, "name"
+        key = normalize_process_name(name)
+        if key not in seen:
+            seen.add(key)
+            out.append(name)
+    if len(out) > NEVER_READ_MAX:
+        return None, "limit"
+    return out, None
+
+
+def never_read_apps():
+    """The current never-read list (a copy)."""
+    return list(_never_read_state["apps"])
+
+
+def set_never_read_apps(names):
+    """Validate and use a new list (the caller saves it). (list, None) or
+    (None, error label); a refused list leaves the current one in place."""
+    cleaned, error = clean_never_read_apps(names)
+    if error:
+        return None, error
+    with _never_read_lock:
+        _never_read_state["apps"] = tuple(cleaned)
+        _never_read_state["cache"] = {}
+    return cleaned, None
+
+
+def load_never_read_apps(saved):
+    """Use the saved row (JSON list text, or a list). Bad entries are
+    skipped and the cap applied, so a damaged row never blocks start-up.
+    Returns the list now in use."""
+    try:
+        items = json.loads(saved) if isinstance(saved, str) else list(saved or [])
+    except Exception:
+        items = []
+    names = [n for n in (_never_read_name(x) for x in items if isinstance(x, str)) if n]
+    cleaned, _ = clean_never_read_apps(names[:NEVER_READ_MAX])
+    set_never_read_apps(cleaned or [])
+    return never_read_apps()
+
+
+def _window_process_names(hwnd):
+    """{pid: process name} for a top-level window: its own process, plus the
+    child windows' processes of a UWP ApplicationFrameWindow."""
+    import psutil
+    import win32gui
+    import win32process
+
+    pids = {win32process.GetWindowThreadProcessId(hwnd)[1]}
+    if win32gui.GetClassName(hwnd) == "ApplicationFrameWindow":
+        def _child(c, _):
+            pids.add(win32process.GetWindowThreadProcessId(c)[1])
+            return True
+        try:
+            win32gui.EnumChildWindows(hwnd, _child, None)
+        except Exception:
+            pass
+    names = {}
+    for pid in pids:
+        try:
+            names[pid] = psutil.Process(pid).name()
+        except Exception:
+            pass
+    return names
+
+
+def _is_mistai_browser_pid(pid):
+    """MistAI's own Playwright Firefox (its exe lives under a Playwright
+    folder). Unknown = not MistAI's."""
+    try:
+        import psutil
+
+        exe = psutil.Process(pid).exe().lower()
+        return any(h in exe for h in ("ms-playwright", ".local-browsers"))
+    except Exception:
+        return False
+
+
+def _never_read_match(hwnd):
+    """The list entry a top-level window belongs to, else ""."""
+    apps = _never_read_state["apps"]
+    for pid, proc in _window_process_names(hwnd).items():
+        if is_self_process(proc, pid):
+            continue
+        for app in apps:
+            if process_matches(app, proc) and not _is_mistai_browser_pid(pid):
+                return app
+    return ""
+
+
+def _never_read_lookup(hwnd):
+    """(matched entry or "") for hwnd's top-level window, cached
+    NEVER_READ_CACHE_S. A failed lookup counts as never-read (fail closed)."""
+    if not _never_read_state["apps"] or not hwnd:
+        return ""
+    try:
+        import win32gui
+
+        root = win32gui.GetAncestor(int(hwnd), _GA_ROOT) or int(hwnd)
+    except Exception:
+        root = hwnd
+    now = time.monotonic()
+    with _never_read_lock:
+        hit = _never_read_state["cache"].get(root)
+    if hit and now - hit[0] < NEVER_READ_CACHE_S:
+        return hit[1]
+    try:
+        match = _never_read_match(root)
+    except Exception:
+        match = "unknown app"
+    with _never_read_lock:
+        cache = _never_read_state["cache"]
+        if len(cache) > 512:
+            cache.clear()
+        cache[root] = (now, match)
+    return match
+
+
+def never_read(hwnd):
+    """True when hwnd (or its top-level window) belongs to a never-read app."""
+    return bool(_never_read_lookup(hwnd))
+
+
+def never_read_label(hwnd):
+    """What prompts, results and logs show instead of such a window's
+    title: the app's entry from the user's own list, never the title."""
+    match = _never_read_lookup(hwnd)
+    return f"[never-read app: {match}]" if match else ""
+
+
+def safe_title(hwnd, title):
+    """``title``, or never_read_label(hwnd) for a never-read window."""
+    return never_read_label(hwnd) or title
+
+
+def never_read_windows():
+    """[(hwnd, rect)] of the visible, not minimized top-level windows of
+    never-read apps; [] with an empty list; None when they could not be
+    enumerated (the caller fails closed)."""
+    if not _never_read_state["apps"]:
+        return []
+    try:
+        import win32gui
+
+        found = []
+
+        def _cb(h, _):
+            if win32gui.IsWindowVisible(h) and not win32gui.IsIconic(h) and never_read(h):
+                found.append((h, tuple(win32gui.GetWindowRect(h))))
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+        return found
+    except Exception:
+        return None
+
+
+def never_read_rects():
+    """The screen rects (l, t, r, b) to black out; None = enumeration failed."""
+    wins = never_read_windows()
+    return None if wins is None else [r for _h, r in wins]
+
+
+def _image_size(img):
+    if hasattr(img, "size") and isinstance(getattr(img, "size"), tuple):
+        return img.size                                   # PIL: (w, h)
+    return int(img.shape[1]), int(img.shape[0])           # numpy: rows, cols
+
+
+def _blacken(img, box):
+    l, t, r, b = box
+    if r <= l or b <= t:
+        return
+    if hasattr(img, "paste"):
+        bands = len(img.getbands())
+        img.paste(0 if bands == 1 else (0,) * bands, (l, t, r, b))
+    else:
+        img[t:b, l:r] = 0
+
+
+def mask_never_read(img, rects=None, screen_size=None):
+    """Black out never-read windows in a primary-screen capture (a PIL image
+    or a numpy array, changed in place and returned). Rects are scaled when
+    the capture and the screen metrics differ. With a non-empty list and no
+    rects (enumeration failed) the whole frame is blacked out. Never
+    raises; over-masking (a window on top of a masked one) is accepted."""
+    if img is None or not _never_read_state["apps"]:
+        return img
+    try:
+        rects = never_read_rects() if rects is None else rects
+        w, h = _image_size(img)
+        if rects is None:
+            _blacken(img, (0, 0, w, h))
+            print("[NeverRead] window lookup failed -- whole frame blacked out")
+            return img
+        if screen_size is None:
+            try:
+                import win32api
+
+                screen_size = (win32api.GetSystemMetrics(0), win32api.GetSystemMetrics(1))
+            except Exception:
+                screen_size = (w, h)
+        sx = w / max(1, screen_size[0])
+        sy = h / max(1, screen_size[1])
+        for l, t, r, b in rects:
+            box = (max(0, int(l * sx)), max(0, int(t * sy)),
+                   min(w, int(r * sx + 0.999)), min(h, int(b * sy + 0.999)))
+            _blacken(img, box)
+        if len(rects) != _never_read_state["masked"]:
+            _never_read_state["masked"] = len(rects)
+            print(f"[NeverRead] {len(rects)} window(s) blacked out of captures")
+    except Exception as e:
+        try:
+            w, h = _image_size(img)
+            _blacken(img, (0, 0, w, h))
+        except Exception:
+            pass
+        print(f"[NeverRead] mask failed ({type(e).__name__}) -- whole frame blacked out")
+    return img

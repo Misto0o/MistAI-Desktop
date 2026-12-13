@@ -1755,6 +1755,39 @@
           "[Context] last result items:"
         ]
       }
+    },
+    {
+      "name": "jv-screen-question",
+      "type": "desktop",
+      "tags": [
+        "jarvis"
+      ],
+      "comment": "V2 batch 2 (plan 5h): 'what's on my screen?' takes the router's screen route and is answered by ONE more call (the scripted text answer, or one vision read: off in --stub). No agent steps, no run gate. Reads the real window in front locally; nothing is typed or clicked.",
+      "turns": [
+        "what's on my screen?"
+      ],
+      "timeout": 60,
+      "stub_llm": [
+        [
+          {
+            "route": "screen",
+            "reply": ""
+          },
+          "A terminal window is in front."
+        ]
+      ],
+      "stub": [
+        []
+      ],
+      "expect": {
+        "log_contains": [
+          "route=screen",
+          "[ScreenQ] "
+        ],
+        "log_not_contains": [
+          "[AgentLoop] Task:"
+        ]
+      }
     }
   ]
 }

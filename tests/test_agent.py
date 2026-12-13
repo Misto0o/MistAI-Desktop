@@ -3370,7 +3370,7 @@ def test_single_shot_yes_skips_the_planning_call_for_that_goal_only(monkeypatch)
     from core import planner as conversation
     monkeypatch.setenv("MISTAI_SINGLE_SHOT", "1")
     p = conversation.build_prompt("x", "now", single=True)
-    assert '"route": "chat" or "task"' in p and '"single": true or false' in p
+    assert '"route": "chat", "task" or "screen"' in p and '"single": true or false' in p
     api = _router(monkeypatch, '{"route": "task", "reply": "", "single": true}')
     assert _plans(monkeypatch, api) == 0
     assert api._single_shot_goal is None                     # consumed

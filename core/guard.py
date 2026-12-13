@@ -157,6 +157,7 @@ class UIContext:
     focus_type: str = ""              # UIA control type of the focused element
     focus_name: str = ""
     focus_password: bool = False
+    never_read: bool = False          # a never-read app's window (names stay local)
 
     @property
     def dialog_destructive(self):
@@ -646,8 +647,11 @@ def read_ui_context(budget=PROBE_BUDGET_S):
             style = win32gui.GetWindowLong(hwnd, -16)            # GWL_STYLE
             small = ((r - l) <= DIALOG_MAX_SIZE[0] and (b - t) <= DIALOG_MAX_SIZE[1]
                      and not style & 0x00010000)                 # WS_MAXIMIZEBOX
+            from .config import never_read
+
             ctx = UIContext(known=True, hwnd=hwnd, title=title, cls=cls,
-                            is_dialog=cls == "#32770" or owned or small)
+                            is_dialog=cls == "#32770" or owned or small,
+                            never_read=never_read(hwnd))
             box["ctx"] = ctx
             try:
                 from .click_handler import _uia
@@ -662,7 +666,10 @@ def read_ui_context(budget=PROBE_BUDGET_S):
             if ctx.is_dialog:
                 from .click_handler import read_controls
 
-                rows = read_controls(hwnd, budget=max(0.2, budget - 0.3)).get("rows") or []
+                # Read locally even in a never-read app (the safety check needs
+                # the names); redact_never_read keeps them out of every output.
+                rows = read_controls(hwnd, budget=max(0.2, budget - 0.3),
+                                     guard_local=True).get("rows") or []
                 names = [title] + [r["name"] for r in rows if r.get("name")
                                    and r.get("type") in ("Text", "Button", "SplitButton", "Edit",
                                                          "Document", "Pane", "Window", "Group")]
@@ -726,10 +733,38 @@ def preview(api, action, param):
         d = classify(action, param, ctx, row=_row_for(api, action, param), entries=entries,
                      resolve=resolve if callable(resolve) else None)
         d.password = bool(ctx.focus_password and action in KEY_ACTIONS)
-        return d
+        return redact_never_read(d) if ctx.never_read else d
     except Exception as e:
         print(f"[Guard] check failed ({type(e).__name__}); allowed")
         return Decision()
+
+
+# ============================================================
+# NEVER-READ APPS
+# ============================================================
+# In a never-read app's window (config NEVER-READ APPS) the guard still reads
+# the dialog and button names to decide, but none of them leaves this module:
+# the question, the model's observation, the audit line and the logs get
+# generic wording (NEVER_READ_WHAT) instead of names or titles.
+
+NEVER_READ_WHAT = "act on a dialog or control in an app on your never-read list that may delete or discard something"
+
+
+def redact_never_read(d):
+    """A held decision in a never-read window, with every name removed."""
+    from .config import NEVER_READ_AUDIT
+
+    d.window = NEVER_READ_AUDIT
+    d.control = NEVER_READ_AUDIT if d.control else ""
+    if not d.held:
+        return d
+    d.what = NEVER_READ_WHAT
+    d.question = NEVER_READ_WHAT[:1].upper() + NEVER_READ_WHAT[1:] + "?"
+    if d.refusal:
+        d.refusal = ("NOT SENT: in a window of an app on the user's never-read list, this "
+                     "input would land on a list item or a destructive control. Nothing was "
+                     "sent. Ask the user (ask_user) or stop.")
+    return d
 
 
 def _ask(api, question):

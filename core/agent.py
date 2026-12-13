@@ -19,6 +19,9 @@ import requests
 
 from . import guard, planner
 from .config import (
+    NEVER_READ_RESULT,
+    never_read,
+    never_read_label,
     page_problem,
     page_problem_message,
     page_problem_stops,
@@ -1864,8 +1867,11 @@ class AgentLoop:
 
             hwnd = (window_events.playwright_window()
                     if str(action).startswith("browser_") else None)
-            title = (win32gui.GetWindowText(hwnd) if hwnd
-                     else window_events.foreground_for_reading()[1])
+            if hwnd:
+                title = win32gui.GetWindowText(hwnd)
+            else:
+                hwnd, title, _own = window_events.foreground_for_reading()
+                title = never_read_label(hwnd) or title      # never a never-read title
         except Exception:
             return ""
         return _BROWSER_SUFFIX_RX.sub("", str(title or "").strip())
@@ -1877,7 +1883,7 @@ class AgentLoop:
             import win32gui
 
             hwnd = win32gui.GetForegroundWindow()
-            return (hwnd, win32gui.GetWindowText(hwnd))
+            return (hwnd, never_read_label(hwnd) or win32gui.GetWindowText(hwnd))
         except Exception:
             return self._foreground_key(getattr(self.api.live, "snapshot", {}) or {})
 
@@ -3805,7 +3811,11 @@ class AgentLoop:
         control summary. lazy (MISTAI_LAZY_VISION) never takes a screenshot:
         1/True = window title + Open apps + a UIA summary capped at
         LAZY_UIA_BUDGET seconds; 2 = title + Open apps only. The model is
-        told to call analyze_screen if it needs pixels."""
+        told to call analyze_screen if it needs pixels. A never-read app's
+        window in front is never read (config NEVER-READ APPS)."""
+        blind = self._never_read_context()
+        if blind:
+            return blind
         if lazy:
             snap = self.api.live.snapshot
             fw = snap.get("foreground_window", "Unknown")
@@ -4023,6 +4033,22 @@ class AgentLoop:
         return (f"Window: {fw} | Open apps: {apps} | {page_problem_message(*got)} | (No "
                 "screenshot was taken: the page itself says what is wrong.)"), ""
 
+    def _never_read_context(self):
+        """The context line when the window in front belongs to a never-read
+        app: its label, Open apps and NEVER_READ_RESULT; nothing is read or
+        captured. "" otherwise. Never raises."""
+        try:
+            hwnd = window_events.foreground_for_reading()[0]
+            if not never_read(hwnd):
+                return ""
+            snap = self.api.live.snapshot
+            apps = describe_open_apps(snap, limit=10) or "none"
+        except Exception:
+            return ""
+        print("  [Screen] never-read app in front: not read, no vision")
+        return (f"Window: {never_read_label(hwnd)} | Open apps: {apps} | {NEVER_READ_RESULT} "
+                "(No screenshot was taken.)")
+
     def _uia_summary_within(self, budget):
         """_uia_summary(), or None if it takes longer than ``budget`` seconds."""
         box = []
@@ -4046,6 +4072,8 @@ class AgentLoop:
                 for w in desktop.windows():
                     try:
                         if fw.lower()[:30] in w.window_text().lower():
+                            if never_read(getattr(w, "handle", 0)):
+                                return ""
                             try:
                                 descendants = w.descendants(depth=3)
                                 visible_controls = []
@@ -4128,7 +4156,8 @@ class AgentLoop:
 
         now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
         title = "sir" if gender == "male" else "ma'am" if gender == "female" else ""
-        fw = snap.get("foreground_window", "?")
+        fw = (never_read_label(snap.get("foreground_hwnd") or 0)    # never a never-read title
+              or snap.get("foreground_window", "?"))
         apps = describe_open_apps(snap, limit=10) or "none"
         res = snap.get("screen_resolution", (1920, 1080))
         cpu = snap.get("cpu_percent", 0)

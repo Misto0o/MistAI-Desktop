@@ -30,6 +30,13 @@ Read [Limits](#limits) before trusting it with anything important.
   progress is saved, so "Mist, resume <name>" continues after a stop or a
   crash. A task that stopped part-way is kept for a day: "continue" or "pick
   up where we left off" carries on, even after a restart.
+- **Screen questions.** "What's on my screen?" or "what does this window
+  say?" is answered with one extra call: the window's own text when it is
+  enough, else one screenshot read. Anything that also asks Mist to do
+  something ("...and close it") goes to the agent as a normal task.
+- **Never-read apps.** Settings > Privacy & Data > Never-read apps lists apps
+  (by process name, up to 30; empty by default) whose windows Mist never
+  reads or screenshots, for questions and tasks alike.
 - **Follow-ups.** Mist keeps its last answer and the items it listed for 15
   minutes (in memory only), so "make it shorter" or "open the second one"
   work.
@@ -69,6 +76,12 @@ Read [Limits](#limits) before trusting it with anything important.
 - **It can be wrong.** Vision can misread the screen, clicks can land on the
   wrong control, and the model can misunderstand. The safety gates below
   catch the irreversible cases; they don't make every step correct.
+- **Never-read apps are whole apps.** A website can only be kept out by
+  listing the whole browser. Mist can still type into a never-read app when
+  you ask, but can't check what happened (it says so), and clicks there work
+  by coordinates only. The safety check for delete/discard dialogs still
+  reads their button names on this PC; they are never sent, saved or logged.
+  Text you copy from such an app to the clipboard is not covered.
 - **Sites that detect automation** (Google, YouTube) may reject its browser
   session; logging in once by hand in MistAI's browser window usually
   persists.
@@ -102,6 +115,13 @@ Read [Limits](#limits) before trusting it with anything important.
   routine, and steps with instruction-like wording from outside.
 - **Logs are content-free** unless `MISTAI_VERBOSE_LOGS=1` (ignored in
   built apps): no typed text, window titles, paths or answers.
+- **Screen reading and never-read apps.** When you ask what's on your
+  screen, Mist reads the window's text or sends a screenshot to its vision
+  service (Cohere). Apps on your never-read list are blacked out of every
+  screenshot and are never read, by questions or by tasks. Mist can still
+  type into them when you ask it to, but cannot check what happened. A
+  website inside a browser can only be excluded by listing the whole
+  browser.
 
 ## Setup
 

@@ -65,6 +65,7 @@
 #   58. RESULT SIZE AND SECRETS HELPERS (2)
 #   59. RESULT SIZE AND SECRETS TESTS (3)
 #   60. RUN LOG FILE
+#   61. NEVER-READ APPS CANARIES
 # ============================================================
 
 """Content-free logs, verbose logs, privacy canaries, outbound scrub, injection notes, credential hints and the secret guard."""
@@ -2341,3 +2342,389 @@ def test_run_log_install_tees_the_real_streams_and_ends_cleanly(tmp_path, monkey
     saved = open(path, encoding="utf-8").read()
     assert "hello console\nan error line\n" in saved and "not saved" not in saved
     assert "(run log turned off in Settings)" in saved
+
+
+# ============================================================
+# NEVER-READ APPS CANARIES
+# ============================================================
+
+# config NEVER-READ APPS (jarvis-plan 5b, batch 2): a fake desktop holds a
+# never-read window whose title and contents carry NR_MARKER, beside an
+# ordinary window. Every read path runs for real (only win32/psutil/UIA and
+# the capture calls are faked) and none may let the marker through: frame
+# pixels, OCR frames, UIA text, control lists, type read-back, the prompt,
+# the screen context, the LiveState snapshot, the audit line, the guard's
+# question, work notes, the workspace and the console (the fixture checks
+# every test's output for the marker).
+
+import core.guard as _nr_guard
+
+# The real readers (conftest stubs both for every test).
+_NR_READ_FOCUSED = ch.read_focused_text
+_NR_READ_UI_CONTEXT = _nr_guard.read_ui_context
+
+NR_MARKER = "QUOKKA7731"
+NR_TITLE = f"{NR_MARKER} private chat - SecretApp"
+NR_SECRET, NR_OTHER = 101, 202
+NR_LABEL = "[never-read app: secretapp]"
+NR_SCREEN = (1000, 800)
+
+
+def _nr_windows():
+    return {NR_SECRET: {"title": NR_TITLE, "rect": (100, 100, 500, 400), "pid": 501,
+                        "proc": "SecretApp.exe", "cls": "SecretWnd"},
+            NR_OTHER: {"title": "Notes - Notepad", "rect": (600, 100, 900, 400), "pid": 502,
+                       "proc": "notepad.exe", "cls": "Notepad"}}
+
+
+@pytest.fixture
+def nr(monkeypatch, capsys):
+    import psutil
+
+    wins = _nr_windows()
+    state = {"fg": NR_SECRET, "wins": wins, "title_reads": []}
+    g = _Permissive("win32gui")
+    g.GetForegroundWindow = lambda: state["fg"]
+
+    def _title(h):
+        state["title_reads"].append(h)
+        return wins.get(h, {}).get("title", "")
+
+    def _enum(cb, extra):
+        for h in list(wins):
+            cb(h, extra)
+
+    g.GetWindowText = _title
+    g.GetClassName = lambda h: wins.get(h, {}).get("cls", "")
+    g.GetWindowRect = lambda h: wins[h]["rect"]
+    g.IsWindowVisible = lambda h: h in wins
+    g.IsIconic = lambda h: False
+    g.IsWindow = lambda h: h in wins
+    g.GetAncestor = lambda h, flag: h
+    g.EnumWindows = _enum
+    g.EnumChildWindows = lambda h, cb, extra: None
+    p = _Permissive("win32process")
+    p.GetWindowThreadProcessId = lambda h: (1, wins.get(h, {}).get("pid", 0))
+    a = _Permissive("win32api")
+    a.GetSystemMetrics = lambda i: NR_SCREEN[i]
+    for name, mod in (("win32gui", g), ("win32process", p), ("win32api", a)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    procs = {w["pid"]: w["proc"] for w in wins.values()}
+
+    class _Proc:
+        def __init__(self, pid):
+            if pid not in procs:
+                raise psutil.NoSuchProcess(pid)
+            self.pid = pid
+
+        def name(self):
+            return procs[self.pid]
+
+        def exe(self):
+            return "C:\\Apps\\" + procs[self.pid]
+
+    monkeypatch.setattr(psutil, "Process", _Proc)
+    state["procs"] = procs
+    config.set_never_read_apps(["secretapp"])
+    yield state
+    config.set_never_read_apps([])
+    out = capsys.readouterr()
+    assert NR_MARKER not in out.out + out.err          # the log canary, for every test
+
+
+def _nr_image(size=NR_SCREEN):
+    from PIL import Image
+
+    img = Image.new("RGB", size, (255, 255, 255))
+    return img
+
+
+def _nr_api(monkeypatch, snap=None):
+    api = Api.__new__(Api)
+    api.live = SimpleNamespace(snapshot=dict({"foreground_window": NR_TITLE,
+                                              "foreground_hwnd": NR_SECRET,
+                                              "open_apps": ["secretapp", "notepad"]},
+                                             **(snap or {})))
+    api.vision_calls = []
+    api.vision = SimpleNamespace(
+        ready=True, understand_screen=lambda *a, **k: api.vision_calls.append(a) or NR_MARKER,
+        _call=lambda *a, **k: api.vision_calls.append(a) or NR_MARKER)
+    api.screen = SimpleNamespace(frame_for_read=lambda label: api.vision_calls.append(label),
+                                 frame=None, mark_action=lambda: None)
+    monkeypatch.setattr(api_mod.clip, "playwright_window", lambda: 0)
+    return api
+
+
+def test_nr_core_matches_exactly_caches_and_validates(nr, monkeypatch):
+    assert config.never_read(NR_SECRET) and not config.never_read(NR_OTHER)
+    assert config.never_read_label(NR_SECRET) == NR_LABEL
+    assert config.safe_title(NR_SECRET, NR_TITLE) == NR_LABEL
+    assert config.safe_title(NR_OTHER, "Notes - Notepad") == "Notes - Notepad"
+    # Exact process matching, never a substring: "secr" does not match SecretApp.
+    config.set_never_read_apps(["secr"])
+    assert not config.never_read(NR_SECRET)
+    config.set_never_read_apps(["secretapp"])
+    calls = []
+    real = config._window_process_names
+    monkeypatch.setattr(config, "_window_process_names", lambda h: calls.append(h) or real(h))
+    config.never_read(NR_SECRET), config.never_read(NR_SECRET)
+    assert calls == [NR_SECRET]                         # cached
+    assert config.clean_never_read_apps(["SecretApp.exe", "secretapp", " Notepad "]) == (
+        ["secretapp", "notepad"], None)
+    assert config.clean_never_read_apps(["bad;name"]) == (None, "name")
+    assert config.clean_never_read_apps([f"app{i}" for i in range(31)]) == (None, "limit")
+    assert config.set_never_read_apps(["x"]) == (None, "name")     # refused: list kept
+    assert config.never_read_apps() == ["secretapp"]
+    assert config.load_never_read_apps("not json") == []
+    assert len(config.load_never_read_apps(json.dumps([f"app{i}" for i in range(40)]))) == 30
+    config.set_never_read_apps(["secretapp"])
+    # A lookup that fails counts as never-read (fail closed).
+    monkeypatch.setattr(config, "_window_process_names",
+                        lambda h: (_ for _ in ()).throw(RuntimeError()))
+    assert config.never_read(999)
+
+
+def test_nr_empty_list_reads_nothing_and_never_masks(nr, monkeypatch):
+    config.set_never_read_apps([])
+    monkeypatch.setattr(config, "_window_process_names", lambda h: pytest.fail("looked up"))
+    assert not config.never_read(NR_SECRET) and config.never_read_rects() == []
+    img = _nr_image()
+    assert config.mask_never_read(img).getpixel((300, 250)) == (255, 255, 255)
+
+
+def test_nr_canary_frame_pixels_are_blacked_out(nr, monkeypatch):
+    from core import screen
+
+    monkeypatch.setattr(screen.ImageGrab, "grab", lambda *a, **k: _nr_image())
+    pil = screen.WindowWatch.__new__(screen.WindowWatch)
+    pil._lock, pil._pil, pil._cv, pil._time = threading.Lock(), None, None, 0.0
+    frame = pil._capture()
+    assert frame.getpixel((300, 250)) == (0, 0, 0)            # inside the never-read window
+    assert frame.getpixel((700, 250)) == (255, 255, 255)      # the other window stays
+    assert screen.capture_screen().getpixel((499, 399)) == (0, 0, 0)
+    # A capture at twice the metrics (DPI) is masked at the scaled rect.
+    big = config.mask_never_read(_nr_image((2000, 1600)))
+    assert big.getpixel((600, 500)) == (0, 0, 0) and big.getpixel((1300, 500)) == (255,) * 3
+    # Windows that cannot be enumerated: the whole frame goes black.
+    monkeypatch.setattr(config, "never_read_windows", lambda: None)
+    blind = config.mask_never_read(_nr_image())
+    assert blind.getpixel((900, 700)) == (0, 0, 0)
+
+
+def test_nr_canary_every_cohere_image_is_masked_again(nr, monkeypatch):
+    from core import screen
+
+    sent = []
+    vision = screen.CohereVision.__new__(screen.CohereVision)
+    vision._client = SimpleNamespace(chat=lambda **k: SimpleNamespace(message=SimpleNamespace(
+        content=[SimpleNamespace(text="a plain answer")])))
+    vision._lock, vision._cache, vision._cache_time, vision._cache_ttl = (
+        threading.Lock(), "", 0, 3.0)
+    monkeypatch.setattr(screen.CohereVision, "ready", property(lambda self: True))
+    monkeypatch.setattr(screen.CohereVision, "_b64",
+                        lambda self, f: sent.append(f.getpixel((300, 250))) or "x")
+    vision._call("what is here", _nr_image())                # an unmasked frame handed in
+    monkeypatch.setattr(screen.ImageGrab, "grab", lambda *a, **k: _nr_image())
+    vision.understand_screen(use_cache=False)                 # the old ImageGrab fallback
+    assert sent == [(0, 0, 0), (0, 0, 0)]
+
+
+def test_nr_canary_ocr_frames_are_masked(nr, monkeypatch):
+    if not ch.OCR_AVAILABLE:
+        pytest.skip("OpenCV not installed")
+    monkeypatch.setattr(ch, "DXCAM_AVAILABLE", False)
+    monkeypatch.setattr(ch.pyautogui, "screenshot", lambda *a, **k: _nr_image())
+    handler = ch.ImprovedClickHandler.__new__(ch.ImprovedClickHandler)
+    frame = handler._get_frame_for_ocr()
+    assert int(frame[250, 300].sum()) == 0 and int(frame[250, 700].sum()) == 255 * 3
+
+
+def test_nr_canary_uia_text_is_never_walked(nr, monkeypatch):
+    walked = []
+    monkeypatch.setattr(uia_text, "_walk_text",
+                        lambda h, *a: walked.append(h) or (f"{NR_MARKER} hello", False))
+    assert uia_text.foreground_uia_text(NR_SECRET) == ("", NR_LABEL)
+    assert uia_text.foreground_uia_text() == ("", NR_LABEL)             # the one in front
+    assert walked == []
+    assert NR_MARKER in uia_text.foreground_uia_text(NR_OTHER)[0]       # others still read
+
+
+def test_nr_canary_control_lists_refuse(nr, monkeypatch):
+    monkeypatch.setattr(ch, "_uia", lambda: pytest.fail("the tree was read"))
+    got = ch.read_controls(NR_SECRET)
+    assert got["never_read"] and got["rows"] == []
+    api = _nr_api(monkeypatch)
+    api._last_opened_app = "secretapp"
+    text, got, sig = api._read_control_list(NR_SECRET, NR_TITLE)
+    assert text == config.NEVER_READ_RESULT and sig is None
+    assert api._act_ui_elements() is False
+    assert api.last_result_text == config.NEVER_READ_RESULT
+    api.last_result_text = "Launched 'secretapp'"
+    assert api._list_after("open_app", True) is True
+    assert api.last_result_text.endswith(config.NEVER_READ_RESULT)
+    assert api._click_probe() is None
+    assert NR_MARKER not in api.last_result_text
+
+
+def test_nr_the_guard_still_reads_dialogs_locally(nr, monkeypatch):
+    from core import guard
+
+    seen = []
+    monkeypatch.setattr(ch, "read_controls", lambda h, budget=0, guard_local=False: (
+        seen.append(guard_local) or {"rows": [{"type": "Button", "name": "Delete"},
+                                              {"type": "Text", "name": f"Delete {NR_MARKER}?"}]}))
+    monkeypatch.setattr(ch, "_uia", lambda: (_ for _ in ()).throw(RuntimeError()))
+    ctx = _NR_READ_UI_CONTEXT()
+    assert seen == [True] and ctx.never_read and "Delete" in ctx.buttons
+    api = SimpleNamespace(_guard_ui_context=lambda: ctx)
+    d = guard.preview(api, "press_key", "enter")
+    assert d.held
+    for text in (d.what, d.question, d.refusal, d.window, d.control, guard.blocked_text(d)):
+        assert NR_MARKER not in text and "Delete " + NR_MARKER not in text
+    assert d.window == config.NEVER_READ_AUDIT
+
+
+def test_nr_canary_type_readback_is_skipped(nr):
+    el = SimpleNamespace(CurrentControlType=50004, CurrentIsPassword=False,
+                         CurrentNativeWindowHandle=NR_SECRET)
+    uia = SimpleNamespace(iuia=SimpleNamespace(GetFocusedElement=lambda: el), UIA_dll=None,
+                          known_control_type_ids={50004: "Edit"})
+    got = _NR_READ_FOCUSED(uia=lambda: uia)
+    assert got.get("why") == "never-read" and "text" not in got
+    state, label, sentence = ch.type_check_verdict(None, got, "hello", False)
+    assert (state, label) == ("unconfirmed", "never-read") and "never-read list" in sentence
+
+
+def test_nr_canary_the_prompt_shows_the_label_not_the_title(nr):
+    api = SimpleNamespace(workspace=SimpleNamespace(context_block=lambda: ""),
+                          _resolve_path_placeholders=lambda p: p)
+    snap = {"open_apps": ["secretapp"], "foreground_window": NR_TITLE,
+            "foreground_hwnd": NR_SECRET}
+    text = AgentLoop(api, None)._build_system("none", snap, "", "", [])
+    assert NR_MARKER not in text and f"Foreground: {NR_LABEL}" in text
+
+
+def test_nr_canary_screen_context_reads_nothing(nr, monkeypatch):
+    api = _nr_api(monkeypatch)
+    loop = AgentLoop(api, None)
+    for lazy in (False, 1, 2):
+        ctx = loop._get_screen_context(lazy=lazy)
+        assert config.NEVER_READ_RESULT in ctx and NR_LABEL in ctx and NR_MARKER not in ctx
+    assert api.vision_calls == []
+
+
+def test_nr_canary_screen_reads_refuse_without_a_capture(nr, monkeypatch):
+    api = _nr_api(monkeypatch)
+    assert api.read_screen_text("what does the chat say") == config.NEVER_READ_RESULT
+    assert api.analyze_screen()["description"] == config.NEVER_READ_RESULT
+    assert api.vision_calls == []
+    assert NR_MARKER not in json.dumps(api.analyze_screen())          # even a stale snapshot
+    nr["fg"] = NR_OTHER                                     # another window in front: read
+    api.live.snapshot.update(foreground_hwnd=NR_OTHER, foreground_window="Notes - Notepad")
+    api.analyze_screen()
+    assert api.vision_calls
+
+
+def test_nr_canary_the_snapshot_keeps_labels_not_titles(nr, monkeypatch):
+    import core.live_state as ls
+
+    tracker = ls.LiveStateTracker.__new__(ls.LiveStateTracker)
+    tracker._state, tracker._lock, tracker.window_events = {}, threading.Lock(), None
+    monkeypatch.setattr(ls.psutil, "process_iter", lambda *a, **k: [])
+    monkeypatch.setattr(ls.clipboard, "peek_text", lambda n: "")
+    monkeypatch.setattr(ls.pyautogui, "size", lambda: NR_SCREEN)
+    tracker._update()
+    snap = tracker.snapshot
+    assert snap["foreground_window"] == NR_LABEL
+    assert NR_MARKER not in json.dumps(snap["all_windows"]) and NR_LABEL in snap["all_windows"]
+    assert "Notes - Notepad" in snap["all_windows"]
+
+
+def test_nr_canary_the_audit_records_the_label_only(nr, monkeypatch):
+    import core.executor as ex
+    from core.guard import Decision
+
+    rec = []
+    monkeypatch.setattr(ex.audit, "record", lambda *a, **k: rec.append((a, k)))
+    e = Executor.__new__(Executor)
+    e.api = SimpleNamespace(live=SimpleNamespace(snapshot={"foreground_window": NR_TITLE,
+                                                           "foreground_hwnd": NR_SECRET}))
+    res = SimpleNamespace(action="type_text", parameter="hi", success=True, detail="ok",
+                          duration=0.1)
+    e._audit(res, Decision(), "allow")
+    e._audit(res, Decision(window=NR_LABEL, control=f"{NR_MARKER} box"), "allow")
+    assert [k["window"] for _a, k in rec] == [config.NEVER_READ_AUDIT] * 2
+    assert rec[1][1]["control"] == config.NEVER_READ_AUDIT
+    assert NR_MARKER not in json.dumps(rec, default=str)
+
+
+def test_nr_canary_work_notes_skip_a_listed_vs_code(nr):
+    nr["procs"][501] = "Code.exe"
+    config.set_never_read_apps(["code"])
+    api = Api.__new__(Api)
+    nr["title_reads"].clear()
+    assert api._vscode_foreground_project() == (False, None)
+    assert nr["title_reads"] == []
+
+
+def test_nr_canary_the_workspace_and_window_results(nr, monkeypatch):
+    from core.workspace import Workspace
+
+    ws = SimpleNamespace(_lock=threading.Lock(), active_window="", open_windows=[NR_TITLE])
+    Workspace._on_focus(ws, SimpleNamespace(data={"title": NR_TITLE, "hwnd": NR_SECRET}))
+    assert ws.active_window == NR_LABEL
+    Workspace.forget_window_titles(ws)
+    assert ws.open_windows == []
+    api = _nr_api(monkeypatch)
+    api.enhanced_available = True
+    api.speak_narration = lambda *a, **k: None
+    api.window_mgr = SimpleNamespace(list_all_windows=lambda: [
+        {"title": NR_TITLE, "hwnd": NR_SECRET}, {"title": "Notes - Notepad", "hwnd": NR_OTHER}])
+    assert api._act_window_list()
+    assert NR_LABEL in api.last_result_text and NR_MARKER not in api.last_result_text
+    assert api._save_window(NR_SECRET)[2] == NR_LABEL
+    assert all(NR_MARKER not in t for _h, t in api._titled_windows())
+
+
+def test_nr_canary_the_screenshot_action_is_masked(nr, monkeypatch, tmp_path):
+    import core.enhanced_utils as eu
+    from PIL import Image
+
+    img = _nr_image()
+    shot = SimpleNamespace(size=img.size, rgb=img.tobytes())
+
+    class _Mss:
+        monitors = [None, {}]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def grab(self, monitor):
+            return shot
+
+    monkeypatch.setattr(eu, "MSS_AVAILABLE", True)
+    monkeypatch.setattr(eu, "mss", SimpleNamespace(mss=_Mss), raising=False)
+    path = str(tmp_path / "shot.png")
+    assert eu.ScreenControl.take_screenshot(path) == path
+    assert Image.open(path).getpixel((300, 250)) == (0, 0, 0)
+
+
+def test_nr_settings_save_and_log_counts_only(nr, monkeypatch, capsys):
+    api = Api.__new__(Api)
+    rows = {}
+    api.memory = SimpleNamespace(set_profile=rows.__setitem__,
+                                 get_profile=lambda k, d=None: rows.get(k, d))
+    api.live = SimpleNamespace(snapshot={"open_apps": ["notepad", "secretapp"],
+                                         "background_apps": []})
+    r = api.set_never_read_apps(["SecretApp.exe", "Signal"])
+    assert r["success"] and r["apps"] == ["secretapp", "signal"] and r["open_apps"] == ["notepad"]
+    assert json.loads(rows[config.NEVER_READ_PROFILE_KEY]) == ["secretapp", "signal"]
+    r = api.set_never_read_apps(["bad;name"])
+    assert not r["success"] and "process name" in r["error"] and r["apps"] == ["secretapp", "signal"]
+    config.set_never_read_apps([])
+    assert api._load_never_read() == ["secretapp", "signal"]
+    out = capsys.readouterr().out
+    assert "[NeverRead] list saved (2 app(s), was 1)" in out and "signal" not in out.lower()

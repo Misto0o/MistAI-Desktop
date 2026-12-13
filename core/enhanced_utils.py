@@ -147,7 +147,8 @@ class WindowManager:
     def list_all_windows() -> List[Dict[str, Any]]:
         if not WINDOW_MGMT_AVAILABLE:
             return []
-        return [{"title": w.title} for w in gw.getAllWindows() if w.title]
+        return [{"title": w.title, "hwnd": getattr(w, "_hWnd", 0) or 0}
+                for w in gw.getAllWindows() if w.title]
 
     @staticmethod
     def activate_window(window_title: str) -> bool:
@@ -478,15 +479,19 @@ class ScreenControl:
             logger.error("mss not installed; screenshot disabled")
             return None
         try:
+            from PIL import Image
+
+            from .config import mask_never_read
+
             with mss.mss() as sct:
                 monitor = sct.monitors[1]
                 screenshot = sct.grab(monitor)
+                # Never-read apps' windows are blacked out of every capture.
+                img = mask_never_read(Image.frombytes("RGB", screenshot.size, screenshot.rgb))
                 if save_path:
-                    from PIL import Image
-                    img = Image.frombytes("RGB", screenshot.size, screenshot.rgb)
                     img.save(save_path)
                     return save_path
-                return screenshot
+                return img
         except Exception as e:
             logger.error(f"Failed to take screenshot: {e}")
             return None

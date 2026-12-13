@@ -214,6 +214,11 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 #factsModal{z-index:1001}
 #factsModal .modal-content{max-width:480px}
 .facts-input{min-height:180px;resize:vertical;line-height:1.5;margin-bottom:8px}
+#neverReadModal{z-index:1001}
+#neverReadModal .modal-content{max-width:480px}
+.neverread-open{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:.78em;margin:0 0 10px}
+.neverread-open label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.neverread-add{display:flex;gap:10px;margin:0 0 8px}
 
 /* Shared states: one keyboard focus ring for everything focusable, the app
    font and the same easing on every text button, a visible pressed state,
@@ -496,6 +501,11 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         </section>
 
         <section class="set-section" id="pane-privacy" data-cat="privacy" role="tabpanel" aria-labelledby="cat-privacy">
+          <h3 class="set-group">Never read</h3>
+          <div class="set-row" data-label="Never-read apps screenshots privacy">
+            <div class="set-text"><span class="set-name">Never-read apps</span><span class="set-hint">Mist never reads or screenshots these apps' windows.</span><span class="card-note" id="neverread-note" role="status"></span></div>
+            <button class="btn-cancel set-btn" id="btn-neverread-edit">Edit list</button>
+          </div>
           <h3 class="set-group">Logs</h3>
           <div class="set-row" data-label="Save run logs">
             <div class="set-text"><span class="set-name">Save run logs</span><span class="set-hint">Keeps the last 10 runs' console on this PC to share.</span><span class="card-note" id="runlog-note" role="status"></span></div>
@@ -549,6 +559,25 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
     <div class="modal-buttons">
       <button class="btn-save" id="btn-facts-save">Save</button>
       <button class="btn-cancel" id="btn-facts-cancel">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- NEVER-READ APPS POPUP (over Settings): the list (Remove per entry), the
+     apps open now to tick, and a name box; Save sends the whole list to
+     Api.set_never_read_apps; Esc or Cancel closes without saving. -->
+<div class="modal" id="neverReadModal">
+  <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="neverread-title">
+    <div class="modal-title" id="neverread-title">NEVER-READ APPS</div>
+    <span class="set-help">Mist never reads or screenshots these apps' windows, for questions or tasks. It can still type into them when you ask, but can't check the result. A website can only be kept out by listing the whole browser.</span>
+    <ul class="set-list" id="neverread-list" aria-label="Never-read apps"></ul>
+    <span class="set-help" id="neverread-open-label">Open now (tick to add):</span>
+    <div class="neverread-open" id="neverread-open" role="group" aria-labelledby="neverread-open-label"></div>
+    <div class="neverread-add"><input class="modal-input set-input" id="neverread-input" maxlength="60" placeholder="App name, e.g. signal" aria-label="App name to add" autocomplete="off"/><button class="btn-cancel set-btn" id="btn-neverread-add">Add</button></div>
+    <div class="card-note" id="neverread-popup-note" role="status"></div>
+    <div class="modal-buttons">
+      <button class="btn-save" id="btn-neverread-save">Save</button>
+      <button class="btn-cancel" id="btn-neverread-cancel">Cancel</button>
     </div>
   </div>
 </div>
@@ -981,11 +1010,12 @@ function openAPIModal(){
   apiModal.classList.add('open');
   showCategory(settingsCat);
   setSearch.focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('briefing',loadBriefing);runStep('unfinished',loadUnfinished);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('briefing',loadBriefing);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
   closeFactsModal();
+  closeNeverRead();
   endTalkCapture(true);
   apiModal.classList.remove('open');
   if(setSearch.value){setSearch.value='';filterSettings();}
@@ -1012,8 +1042,8 @@ function trapSettingsTab(e){
 // the Talk shortcut takes every key first); Enter in the key field saves it.
 window.addEventListener('keydown',e=>{
   if(talkCapturing){captureTalkKey(e);return;}
-  if(e.key==='Escape'){if(factsOpen())closeFactsModal();else closeAPIModal();}
-  else if(e.key==='Tab'&&apiModal.classList.contains('open')&&!factsOpen())trapSettingsTab(e);
+  if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else closeAPIModal();}
+  else if(e.key==='Tab'&&apiModal.classList.contains('open')&&!factsOpen()&&!neverReadOpen())trapSettingsTab(e);
   else if(e.key==='Enter'&&e.target&&e.target.id==='apiKeyInput')saveAPIKey();
   else keyClick(e);
 });
@@ -1604,6 +1634,108 @@ btnFactsSave.onclick=async()=>{
     factsPopupNote.textContent='Could not save the facts';
     factsPopupNote.className='card-note error';
   }finally{factsSaving=false;btnFactsSave.disabled=false;}
+};
+
+// PRIVACY & DATA > NEVER-READ APPS (config NEVER-READ APPS): a popup over
+// Settings. It edits a draft of the list (Remove per entry, the apps open now
+// as checkboxes, a name box); Save sends the whole draft to
+// Api.set_never_read_apps, which validates it (process names, 30 at most)
+// and saves it; a refusal keeps the popup open with the reason. Esc or Cancel
+// closes without saving; Tab stays inside; focus returns to "Edit list".
+const neverReadModal=document.getElementById('neverReadModal'),neverReadList=document.getElementById('neverread-list');
+const neverReadOpenBox=document.getElementById('neverread-open'),neverReadInput=document.getElementById('neverread-input');
+const neverReadNote=document.getElementById('neverread-note'),neverReadPopupNote=document.getElementById('neverread-popup-note');
+const btnNeverReadEdit=document.getElementById('btn-neverread-edit'),btnNeverReadAdd=document.getElementById('btn-neverread-add');
+const btnNeverReadSave=document.getElementById('btn-neverread-save'),btnNeverReadCancel=document.getElementById('btn-neverread-cancel');
+let neverReadDraft=[],neverReadOpenApps=[],neverReadMax=30,neverReadSaving=false;
+function neverReadOpen(){return !!neverReadModal&&neverReadModal.classList.contains('open');}
+function neverReadKey(name){return String(name||'').toLowerCase().replace(/\\.exe$/,'').replace(/[^a-z0-9+]/g,'');}
+function neverReadHas(name){const k=neverReadKey(name);return neverReadDraft.some(a=>neverReadKey(a)===k);}
+function showNeverReadCount(apps){
+  const n=Array.isArray(apps)?apps.length:0;
+  neverReadNote.textContent=n?(n+(n===1?' app is':' apps are')+' on the list.'):'The list is empty.';
+  neverReadNote.className='card-note';
+}
+async function loadNeverRead(){
+  try{const r=await pywebview.api.get_never_read_apps();showNeverReadCount(r&&r.apps);}
+  catch(e){console.error('[neverread] could not load:',(e&&e.name)||'error');}
+}
+function renderNeverRead(){
+  neverReadList.textContent='';
+  for(const name of neverReadDraft){
+    const li=document.createElement('li');
+    const label=document.createElement('span');label.textContent=String(name);
+    const del=document.createElement('button');
+    del.className='link-btn';del.textContent='Remove';del.title='Take this app off the list';
+    del.onclick=()=>{neverReadDraft=neverReadDraft.filter(a=>a!==name);renderNeverRead();};
+    li.appendChild(label);li.appendChild(del);neverReadList.appendChild(li);
+  }
+  if(!neverReadDraft.length){const li=document.createElement('li');li.textContent='No apps yet.';neverReadList.appendChild(li);}
+  neverReadOpenBox.textContent='';
+  for(const name of neverReadOpenApps){
+    const lab=document.createElement('label');
+    const box=document.createElement('input');box.type='checkbox';box.checked=neverReadHas(name);
+    box.onchange=()=>{
+      if(box.checked&&!neverReadHas(name))neverReadDraft.push(String(name));
+      if(!box.checked)neverReadDraft=neverReadDraft.filter(a=>neverReadKey(a)!==neverReadKey(name));
+      renderNeverRead();
+    };
+    lab.appendChild(box);lab.appendChild(document.createTextNode(String(name)));neverReadOpenBox.appendChild(lab);
+  }
+  if(!neverReadOpenApps.length)neverReadOpenBox.textContent='No other apps are open.';
+}
+function neverReadMessage(text,error){neverReadPopupNote.textContent=text||'';neverReadPopupNote.className=error?'card-note error':'card-note';}
+async function openNeverRead(){
+  if(!ready)return;
+  let r=null;
+  try{r=await pywebview.api.get_never_read_apps();}
+  catch(e){console.error('[neverread] could not load:',(e&&e.name)||'error');}
+  neverReadDraft=(r&&Array.isArray(r.apps))?r.apps.map(String):[];
+  neverReadOpenApps=(r&&Array.isArray(r.open_apps))?r.open_apps.map(String):[];
+  neverReadMax=(r&&Number(r.max))||30;
+  neverReadInput.value='';neverReadMessage('',false);
+  renderNeverRead();
+  neverReadModal.classList.add('open');
+  neverReadInput.focus();
+}
+function closeNeverRead(){
+  if(!neverReadOpen())return;
+  neverReadModal.classList.remove('open');
+  neverReadDraft=[];neverReadInput.value='';
+  btnNeverReadEdit.focus();
+}
+function addNeverReadName(){
+  const name=neverReadInput.value.trim();
+  if(!name)return;
+  if(neverReadHas(name)){neverReadMessage('That app is already on the list.',false);}
+  else if(neverReadDraft.length>=neverReadMax){neverReadMessage('Up to '+neverReadMax+' apps can be on the list.',true);return;}
+  else{neverReadDraft.push(name);neverReadMessage('',false);}
+  neverReadInput.value='';renderNeverRead();neverReadInput.focus();
+}
+neverReadModal.addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&e.target===neverReadInput){e.preventDefault();addNeverReadName();return;}
+  if(e.key!=='Tab')return;
+  const items=Array.from(neverReadModal.querySelectorAll('button,input')).filter(el=>!el.disabled&&el.offsetParent!==null);
+  if(!items.length)return;
+  const i=items.indexOf(document.activeElement);
+  e.preventDefault();
+  const next=e.shiftKey?(i<=0?items.length-1:i-1):(i<0||i>=items.length-1?0:i+1);
+  items[next].focus();
+});
+btnNeverReadEdit.onclick=openNeverRead;
+btnNeverReadAdd.onclick=addNeverReadName;
+btnNeverReadCancel.onclick=closeNeverRead;
+btnNeverReadSave.onclick=async()=>{
+  if(!ready||neverReadSaving)return;
+  neverReadSaving=true;btnNeverReadSave.disabled=true;
+  try{
+    const r=await pywebview.api.set_never_read_apps(neverReadDraft);
+    if(r&&r.success){showNeverReadCount(r.apps);closeNeverRead();}
+    else neverReadMessage(String((r&&r.error)||'Could not save the list.'),true);
+  }catch(e){
+    console.error('[neverread] save failed:',(e&&e.name)||'error');
+    neverReadMessage('Could not save the list.',true);
+  }finally{neverReadSaving=false;btnNeverReadSave.disabled=false;}
 };
 
 btnSend.onclick=send;

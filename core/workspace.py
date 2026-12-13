@@ -132,8 +132,18 @@ class Workspace:
     # -- Event handlers ------------------------------------------------------
 
     def _on_focus(self, ev):
+        from .config import safe_title
+
+        title = safe_title(ev.data.get("hwnd") or 0, ev.data.get("title", ""))
         with self._lock:
-            self.active_window = ev.data.get("title", "")
+            self.active_window = title          # a never-read app's window: its label only
+
+    def forget_window_titles(self):
+        """Drop the remembered window titles (the never-read list changed:
+        a title seen before must not reach a prompt later)."""
+        with self._lock:
+            self.active_window = ""
+            self.open_windows.clear()
 
     def _on_win_open(self, ev):
         t = ev.data.get("title", "")

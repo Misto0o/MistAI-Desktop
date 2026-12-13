@@ -36,6 +36,7 @@
 #   29. TASK END MESSAGE
 #   30. CONTINUE ROUTE
 #   31. ROUTINE PLANS
+#   32. SCREEN ROUTE
 # ============================================================
 
 """The planner, the tool registry and the conversation router."""
@@ -588,7 +589,7 @@ def test_prompt_escalates_everything_but_pure_conversation():
                  "news", "prices", "needs an action", "mixing chat with a request",
                  "too loud", "whenever you are unsure"):
         assert rule in p, rule
-    assert '"route": "chat" or "task"' in p
+    assert '"route": "chat", "task" or "screen"' in p
 
 
 def test_prompt_forbids_claims_about_the_computer_and_long_replies():
@@ -1493,7 +1494,7 @@ def test_flag_on_sends_router_in_agent_form_with_the_voice_line(monkeypatch, cap
     assert body["mode"] == "agent" and body["system"] == planner.ROUTER_SYSTEM
     assert "spoken aloud" in body["system"]
     assert body["messages"] == [{"role": "user", "content": body["message"]}]
-    assert '"route": "chat" or "task"' in body["message"]          # same schema prompt
+    assert '"route": "chat", "task" or "screen"' in body["message"]          # same schema prompt
     assert re.search(r"\[Timing\] Router LLM: [\d.]+s mode=agent", capsys.readouterr().out)
 
 
@@ -1763,9 +1764,10 @@ class _ContinueApi:
 def test_the_unfinished_line_and_route_appear_only_when_a_task_is_kept():
     plain = conversation.build_prompt("go on", NOW)
     assert "UNFINISHED TASK" not in plain and '"continue"' not in plain
+    assert plain.endswith(conversation._SCREEN_RULE)
     p = conversation.build_prompt("go on", NOW, unfinished="find a white dresser " + "x" * 300)
     assert 'UNFINISHED TASK: "find a white dresser ' in p
-    assert '"route": "chat", "task" or "continue"' in p
+    assert '"route": "chat", "task", "screen" or "continue"' in p
     assert p.endswith(conversation._CONTINUE_RULE) and "never when unsure" in p
     line = next(l for l in p.splitlines() if l.startswith("UNFINISHED TASK"))
     assert len(line) <= len("UNFINISHED TASK: ") + 2 + 120
@@ -1923,3 +1925,128 @@ def test_continuing_a_routine_stays_one_phase():
     goal = planner.routine_goal("big", [f"l{i}" for i in range(9)]) + planner.CONTINUE_MARK + ": x]"
     plan, _name = planner.make_plan(SimpleNamespace(), goal, "gemini")
     assert plan.order == ["main"]
+
+
+# ============================================================
+# SCREEN ROUTE
+# ============================================================
+
+# Batch 2 (jarvis-plan 5b): the router's "screen" value for a question only
+# about what is visible now. Explicit only (doubt = task), never for a message
+# with an action verb, and answered by Api.answer_screen_question with ONE
+# call after the router: no gate, agent, planner or minimize.
+
+@pytest.mark.parametrize("raw, expected", [
+    ('{"route": "screen", "reply": ""}', True),
+    ('```json\n{"route": "screen"}\n```', True),
+    ('{"route": "Screen"}', False), ('{"route": "screen?"}', False), ("screen", False),
+    ('[{"route": "screen"}]', False), ('{"route": "task"}', False), ("", False), (None, False),
+])
+def test_parse_screen_needs_an_explicit_screen_route(raw, expected):
+    assert conversation.parse_screen(raw) is expected
+
+
+def test_the_screen_rule_is_small_and_says_task_otherwise():
+    p = conversation.build_prompt("what's on my screen?", NOW)
+    old = conversation._PROMPT.format(address="", now=NOW, history="",
+                                      message=json.dumps("what's on my screen?"))
+    assert '"route": "chat", "task" or "screen"' in p and p.endswith(conversation._SCREEN_RULE)
+    assert 'else "task"' in conversation._SCREEN_RULE and "nothing to do" in conversation._SCREEN_RULE
+    assert len(p) - len(old) <= 110, len(p) - len(old)
+
+
+@pytest.mark.parametrize("message, ok", [
+    ("what's on my screen?", True), ("what does this window say", True),
+    ("can you read what's on my screen", True), ("which tab is showing", True),
+    ("what's on my screen and close it", False), ("what's on screen, then delete it", False),
+    ("type what you see on my screen", False), ("what's on my screen? copy it", False),
+])
+def test_a_screen_verdict_needs_a_message_that_asks_nothing_done(message, ok):
+    assert conversation.screen_question_ok(message) is ok
+
+
+def test_try_chat_sets_the_screen_flag_and_logs_the_route(monkeypatch, capsys):
+    api = _routing_api(monkeypatch, '{"route": "screen", "reply": ""}')
+    assert conversation.try_chat(api, "what's on my screen?") is None
+    assert api._router_screen is True and "route=screen" in capsys.readouterr().out
+    assert conversation.try_chat(api, "what's on my screen and close it") is None
+    out = capsys.readouterr().out
+    assert api._router_screen is False and "route=task" in out and "action word" in out
+    api2 = _routing_api(monkeypatch, "not json")
+    assert conversation.try_chat(api2, "what's on my screen?") is None
+    assert api2._router_screen is False                               # fail closed
+
+
+def _screen_api(monkeypatch, replies, text="Shopping list | milk | eggs | bread", never=False):
+    api = _routing_api(monkeypatch, "")
+    calls = []
+
+    def fake_llm(*a, **k):
+        calls.append(k.get("label") or "")
+        return replies[len(calls) - 1]
+
+    monkeypatch.setattr("core.planner._llm", fake_llm)
+    monkeypatch.setattr(api_mod.clip, "foreground_for_reading", lambda *a: (5, "Notes", False))
+    monkeypatch.setattr(config, "never_read", lambda h: never)
+    api._screenq_text = lambda hwnd: ("Notes - Notepad", text, "accessibility text, exact")
+    api._screenq_other_titles = lambda h: ["Inbox - Mail"]
+    api.vision_calls = []
+    api.vision = SimpleNamespace(ready=True, _call=lambda prompt, frame: (
+        api.vision_calls.append(prompt) or "The button is blue."))
+    api.screen = SimpleNamespace(frame_for_read=lambda label: object())
+    api.speak_answer = lambda text, **k: api.rec["spoken"].append(text)
+    api._note_last_result = lambda reply: None
+    api.current_model = lambda: DEFAULT_MODEL
+    return api, calls
+
+
+@pytest.mark.parametrize("mode", ["text", "voice"])
+def test_a_screen_question_from_text_is_router_plus_one_call(monkeypatch, capsys, mode):
+    api, calls = _screen_api(monkeypatch, ['{"route": "screen", "reply": ""}',
+                                           "Your list has milk, eggs and bread."])
+    result = Api.ask_mistai(api, "what's on my screen?", input_mode=mode)
+    assert result["command"]["speech"] == "Your list has milk, eggs and bread."
+    assert calls == ["Conversation", "ScreenQ"] and api.vision_calls == []
+    assert api.agent.runs == [] and api.rec["minimized"] == 0 and not api._agent_lock.locked()
+    assert api.rec["spoken"] == (["Your list has milk, eggs and bread."] if mode == "voice" else [])
+    out = capsys.readouterr().out
+    assert "[ScreenQ] answered from text in" in out and "(35 chars)" in out
+    assert "milk" not in out and "Notes" not in out                     # content-free log
+
+
+def test_a_visual_or_thin_screen_question_is_one_vision_call(monkeypatch, capsys):
+    api, calls = _screen_api(monkeypatch, ['{"route": "screen", "reply": ""}'])
+    result = Api.ask_mistai(api, "what colour is the button?")
+    assert result["command"]["speech"] == "The button is blue."
+    assert calls == ["Conversation"] and len(api.vision_calls) == 1
+    assert "milk" in api.vision_calls[0]                         # the exact text beside it
+    api, calls = _screen_api(monkeypatch, ['{"route": "screen", "reply": ""}'], text="")
+    Api.ask_mistai(api, "what's on my screen?")
+    assert calls == ["Conversation"] and len(api.vision_calls) == 1
+    assert "[ScreenQ] answered from vision in" in capsys.readouterr().out
+
+
+def test_a_never_read_app_in_front_is_refused_without_a_look(monkeypatch, capsys):
+    api, calls = _screen_api(monkeypatch, ['{"route": "screen", "reply": ""}'], never=True)
+    api._screenq_text = lambda hwnd: pytest.fail("read")
+    result = Api.ask_mistai(api, "what's on my screen?")
+    assert result["command"]["speech"] == Api.SCREENQ_NEVER_READ
+    assert calls == ["Conversation"] and api.vision_calls == []
+    assert "[ScreenQ] refused (never-read)" in capsys.readouterr().out
+
+
+def test_a_screen_question_is_refused_while_a_task_runs(monkeypatch, capsys):
+    api, calls = _screen_api(monkeypatch, [])
+    api._agent_lock.acquire()
+    try:
+        result = Api.answer_screen_question(api, "what's on my screen?")
+    finally:
+        api._agent_lock.release()
+    assert result["command"]["speech"] == Api.SCREENQ_BUSY and calls == []
+    assert "[ScreenQ] refused (busy)" in capsys.readouterr().out
+
+
+def test_a_screen_question_that_gets_no_answer_says_so(monkeypatch):
+    api, calls = _screen_api(monkeypatch, ['{"route": "screen", "reply": ""}', ""])
+    result = Api.ask_mistai(api, "what's on my screen?")
+    assert result["command"]["speech"] == Api.SCREENQ_FAILED and result["success"] is False

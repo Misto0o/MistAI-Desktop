@@ -478,9 +478,12 @@ class StubBackend:
         return _Resp(reply)
 
 
-def install_stub_fences(stub, plan_reply):
+def install_stub_fences(stub, plan_reply, llm_script=None):
     """--stub: the agent and planner talk to scripts, and anything else that
-    tries to reach the MistAI backend or Cohere fails loudly."""
+    tries to reach the MistAI backend or Cohere fails loudly. ``llm_script``
+    (a list, refilled per turn from the scenario's "stub_llm") answers the
+    planner-module calls (router, planner, screen question) in order before
+    ``plan_reply`` does."""
     import requests
 
     import core.agent
@@ -489,7 +492,8 @@ def install_stub_fences(stub, plan_reply):
     saved = (core.agent.requests, core.planner._llm, requests.sessions.Session.request)
     # exceptions: AgentLoop's network-error check reads requests.exceptions.
     core.agent.requests = SimpleNamespace(post=stub.post, exceptions=requests.exceptions)
-    core.planner._llm = lambda *_a, **_k: plan_reply[0]
+    script = llm_script if llm_script is not None else []
+    core.planner._llm = lambda *_a, **_k: script.pop(0) if script else plan_reply[0]
     original = saved[2]
 
     def guarded(self, method, url, *a, **k):
@@ -924,6 +928,7 @@ class Runner:
         self.log_dir = log_dir
         self.stub = StubBackend() if args.stub else None
         self.plan_reply = [""]
+        self.llm_script = []      # per turn: the scenario's "stub_llm" replies, in order
         self._api = None
         self._api_factory = api_factory
         self.questions = []
@@ -1070,6 +1075,9 @@ class Runner:
                     scripts = sc.get("stub", [])
                     self.stub.load(scripts[i] if i < len(scripts) else [])
                     self.plan_reply[0] = json.dumps(sc["stub_plan"]) if sc.get("stub_plan") else ""
+                    llm = sc.get("stub_llm", [])
+                    self.llm_script[:] = [r if isinstance(r, str) else json.dumps(r)
+                                          for r in (llm[i] if i < len(llm) else [])]
                 print(f"[Harness] Turn {i + 1}: {prompt}")
                 result, error, stuck = self._ask(prompt, sc.get("timeout", DEFAULT_TIMEOUT))
                 if error:
@@ -1372,7 +1380,7 @@ def main(argv=None, api_factory=None):
     runner.run_tmp = run_tmp
     undo = []
     if args.stub:
-        undo.append(install_stub_fences(runner.stub, runner.plan_reply))
+        undo.append(install_stub_fences(runner.stub, runner.plan_reply, runner.llm_script))
     if args.no_vision:
         undo.append(disable_vision())
 

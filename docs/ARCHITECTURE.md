@@ -29,8 +29,13 @@ answered "I'm still working on ..." instead of queued.
    planner `plan_from_lines`, every safety gate), fixed filler replies
    ("thanks").
 2. **Router** (`core/planner.py` `try_chat`): one small model call
-   returns `{"route": "chat"|"task", "reply"}`. Chat replies are answered
-   at once. While an unfinished task is kept (24 h, `user_profile`
+   returns `{"route": "chat"|"task"|"screen", "reply"}`. Chat replies are
+   answered at once. `"screen"` (a question only about what is visible now,
+   with no action word in the message: `screen_question_ok`) goes to
+   `Api.answer_screen_question`: the window in front's exact text, then ONE
+   backend call, or ONE Cohere call on the masked frame when the text is
+   thin or the question is visual; nothing at all when that window is a
+   never-read app's. While an unfinished task is kept (24 h, `user_profile`
    `unfinished_task`) the prompt names it and may answer `"continue"`,
    which runs that goal with its progress summary. Anything doubtful,
    failed or slow (`MISTAI_CHAT_TIMEOUT`, default 5 s) goes to the agent;
@@ -129,6 +134,17 @@ own setting (`ask_before_sending`: always / when unsure / never) and checks
 the recipient on screen before typing and again right before Enter. Input
 handlers refuse to type when the intended app is not in front. Batched
 steps go through every one of these gates individually.
+
+**Never-read apps** (`core/config.py` NEVER-READ APPS): one list (Settings,
+`user_profile` `never_read_apps`) and one check, `never_read(hwnd)` (cached
+2 s, exact process matching, fail closed). Every read path asks it: captures
+black out the windows' rects (`mask_never_read`, in `screen.capture_screen`,
+`WindowWatch._capture`, `CohereVision._call`, the OCR frame and the
+screenshot action), UIA text, control lists, click probes and type
+read-back return nothing, and titles become the app's label (LiveState
+snapshot, prompt, workspace, results, audit). The agent sees `NOT READ: ...`
+as a result string; the destructive guard still reads dialog names locally
+and redacts its question, observation and audit line.
 
 ## Tests and harnesses
 

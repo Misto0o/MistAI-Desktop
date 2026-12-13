@@ -664,7 +664,7 @@ class Executor:
 
     def _audit(self, res, decision, outcome):
         try:
-            from .config import scrub_outbound
+            from .config import NEVER_READ_AUDIT, never_read, scrub_outbound
 
             args = str(res.parameter or "")
             if getattr(decision, "password", False):
@@ -672,11 +672,18 @@ class Executor:
             else:
                 args = scrub_outbound(args)[0]
             window = getattr(decision, "window", "") or ""
+            control = getattr(decision, "control", "") or ""
             if not window:
                 try:
-                    window = self.api.live.snapshot.get("foreground_window", "") or ""
+                    snap = self.api.live.snapshot
+                    window = snap.get("foreground_window", "") or ""
+                    if never_read(snap.get("foreground_hwnd") or 0):
+                        window = NEVER_READ_AUDIT
                 except Exception:
                     window = ""
+            if window.startswith("[never-read app") or window == NEVER_READ_AUDIT:
+                window = NEVER_READ_AUDIT           # never a title or a control name
+                control = NEVER_READ_AUDIT if control else ""
             if outcome in ("allow", "approved"):
                 result = "ok" if res.success else "failed"
                 # It ran, but its own check could not confirm the effect (open_url).
@@ -686,7 +693,7 @@ class Executor:
                 result = "refused" if outcome == "refused" else "blocked"
             audit.record(
                 res.action, args, result, window=window,
-                control=getattr(decision, "control", "") or "",
+                control=control,
                 detail=scrub_outbound(res.detail or "")[0],
                 guard={"decision": outcome, "reason": getattr(decision, "reason", ""),
                        "what": getattr(decision, "what", ""),

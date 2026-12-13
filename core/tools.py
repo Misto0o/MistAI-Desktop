@@ -1059,7 +1059,7 @@ _ARG_RX = {
     "click_coords": r"\s*\d+\s*,\s*\d+\s*$",
     "brightness_set": r"\s*(100|\d{1,2})\s*%?\s*$",
     "schedule_reminder": r"\s*\d+\s*(\||$)",
-    "routine": r"(?i)\s*(list\s*$|run\s+\S|save\s+[^|]*\S[^|]*\|[^|]*\|\s*\S)",
+    "routine": r"(?i)\s*[\"'`]?(?:routine\s+)?(list\b|run\s+\S|save\b[\s:=]*[^|]*\S[^|]*\|.*\S)",
     "scroll": r"(?i)\s*(up|down)\b",
 }
 

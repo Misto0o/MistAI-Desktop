@@ -1097,8 +1097,15 @@ In a chat reply, never claim you did, opened, checked, saw or changed anything o
 # one line naming its goal, the third route value and its rule.
 UNFINISHED_GOAL_CHARS = 120
 _ROUTE_FIELD = '"route": "chat" or "task"'
-_ROUTE_FIELD_CONTINUE = '"route": "chat", "task" or "continue"'
 _CONTINUE_RULE = '\nUse "continue" only to carry on that unfinished task; never when unsure.'
+
+# The "screen" route (batch 2, jarvis-plan 5b): a question only about what is
+# visible now, asking nothing to be done, answered by Api.answer_screen_question
+# with one call (router + 1). Fail closed: anything else or doubt = "task".
+_ROUTE_FIELD_SCREEN = '"route": "chat", "task" or "screen"'
+_ROUTE_FIELD_SCREEN_CONTINUE = '"route": "chat", "task", "screen" or "continue"'
+_SCREEN_RULE = ('\nUse "screen" only to ask what is visible on screen now, with nothing to do '
+                'or change; else "task".')
 
 # MISTAI_SINGLE_SHOT (default on; 0 = off): the extra field and its rule.
 _REPLY_FIELD = '"reply": "your spoken answer, empty for task"}'
@@ -1117,10 +1124,10 @@ def build_prompt(message, now, history="", title="", single=False, unfinished=""
     ``single`` adds the one-deliverable field (MISTAI_SINGLE_SHOT).
     ``unfinished`` (the kept unfinished task's goal) adds its line and the
     "continue" route; without it the prompt is unchanged."""
-    template = _PROMPT
+    template = _PROMPT.replace(
+        _ROUTE_FIELD, _ROUTE_FIELD_SCREEN_CONTINUE if unfinished else _ROUTE_FIELD_SCREEN, 1)
     if unfinished:
         goal = " ".join(str(unfinished).split())[:UNFINISHED_GOAL_CHARS]
-        template = template.replace(_ROUTE_FIELD, _ROUTE_FIELD_CONTINUE, 1)
         history = f"{history}UNFINISHED TASK: {json.dumps(goal)}\n"
     text = template.format(
         address=f" Occasionally address the user as {title}, not in every reply."
@@ -1129,6 +1136,7 @@ def build_prompt(message, now, history="", title="", single=False, unfinished=""
         history=history,
         message=json.dumps(str(message)),
     )
+    text += _SCREEN_RULE
     if unfinished:
         text += _CONTINUE_RULE
     if single:
@@ -1174,6 +1182,24 @@ def _route_value(raw):
 def parse_continue(raw):
     """True only for an explicit {"route": "continue"} (doubt = task)."""
     return _route_value(raw) == "continue"
+
+
+def parse_screen(raw):
+    """True only for an explicit {"route": "screen"} (doubt = task)."""
+    return _route_value(raw) == "screen"
+
+
+# Fail-closed check on a "screen" verdict: a message with any action verb
+# (the local fallback's _ACTION_VERBS, minus the verbs that only read) goes
+# to the agent, so "what's on my screen and close it" is never answered
+# without doing what it asks.
+_SCREEN_READ_VERBS = frozenset({"show", "read", "check", "look", "find", "list", "search"})
+
+
+def screen_question_ok(message):
+    """True when the message asks nothing to be done (no action verb)."""
+    words = re.findall(r"[a-z]+", str(message or "").lower())
+    return not any(w in _ACTION_VERBS and w not in _SCREEN_READ_VERBS for w in words)
 
 
 # The local fallback, used ONLY when the router gave no usable decision and an
@@ -1331,6 +1357,8 @@ def try_chat(api, message, gender="none", model=None):
     agent. Never raises. ``model`` is the request's model (ask_mistai). A
     timed-out routing call is retried once with CHAT_RETRY_TIMEOUT; if that
     fails too, ``looks_like_action`` decides (agent, or CHAT_SLOW_REPLY).
+    The router may answer "screen" (a question about what is visible now):
+    then ``api._router_screen`` is True and None is returned.
     While an unfinished task is kept the router may also answer "continue":
     then ``api._router_continue`` is True and None is returned; when the
     router gave no usable decision, ``looks_like_continue`` decides it."""
@@ -1341,10 +1369,12 @@ def try_chat(api, message, gender="none", model=None):
     single = single_shot_enabled()
     unfinished = _unfinished_goal(api)
     cont = False
+    screen = False
     raw = ""
     try:
         api._single_shot_goal = None    # a hint is only ever for this message
         api._router_continue = False
+        api._router_screen = False
     except Exception:
         pass
     try:
@@ -1372,7 +1402,12 @@ def try_chat(api, message, gender="none", model=None):
                 cont, path = True, "local: continue"
             if cont:
                 reply, reason = None, ""
-        if single and reply is None and not cont:
+        if not cont and parse_screen(raw):
+            if screen_question_ok(message):
+                screen, reply, reason = True, None, ""
+            else:
+                print("[Conversation] screen route not taken (action word) -- task")
+        if single and reply is None and not cont and not screen:
             one = parse_single(raw)
             print(f"[Conversation] single deliverable: {'yes' if one else 'no'}")
             if one:
@@ -1391,6 +1426,7 @@ def try_chat(api, message, gender="none", model=None):
             cont, path, reason = True, "local: continue", ""
     try:
         api._router_continue = cont
+        api._router_screen = screen
     except Exception:
         pass
     elapsed = time.monotonic() - t0
@@ -1405,7 +1441,7 @@ def try_chat(api, message, gender="none", model=None):
     elif path == "retry":
         label = f"retry, {label}"
     print(
-        f"[Conversation] route={'continue' if cont else 'chat' if reply else 'task'} "
+        f"[Conversation] route={'continue' if cont else 'screen' if screen else 'chat' if reply else 'task'} "
         f"in {elapsed:.2f}s" + (f" ({label})" if label else "")
     )
     return reply

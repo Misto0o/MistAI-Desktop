@@ -709,7 +709,7 @@ class TestFloatingOrbWindow:
         wins = [SimpleNamespace(title=""), SimpleNamespace(title="Untitled - Notepad")]
         monkeypatch.setattr(eu, "WINDOW_MGMT_AVAILABLE", True)
         monkeypatch.setattr(eu, "gw", SimpleNamespace(getAllWindows=lambda: wins), raising=False)
-        assert eu.WindowManager.list_all_windows() == [{"title": "Untitled - Notepad"}]
+        assert eu.WindowManager.list_all_windows() == [{"title": "Untitled - Notepad", "hwnd": 0}]
         assert eu.WindowManager.find_window_normalized("") is None
 
     def test_the_ocr_mask_blacks_out_the_orb(self, monkeypatch):

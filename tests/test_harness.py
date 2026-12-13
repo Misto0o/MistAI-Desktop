@@ -43,6 +43,7 @@
 #   36. SCENARIO HARNESS LOOSENED CHECKS
 #   37. SCENARIO HARNESS GUARD TIER
 #   38. SCENARIO HARNESS JARVIS TIER
+#   39. STUB LLM SCRIPT
 # ============================================================
 
 """tools/live_checks.py, tools/run_scenarios.py and tools/probe_calculator.py."""
@@ -1722,7 +1723,7 @@ def test_bundled_realistic_tier_order_gates_and_stub_skips(tmp_path, monkeypatch
     # after the realistic tier: only the opt-in guard and jarvis scenarios
     assert [s["name"] for s in later if s not in real] == [
         "guard-delete-dialog", "jv-routine-save-run", "jv-follow-up-second-item",
-        "jv-search-second-result"]
+        "jv-search-second-result", "jv-screen-question"]
     assert all("realistic" in s["tags"] and s.get("stub") for s in real)
     kinds = ["browser-ui" if "ui_input" in s["tags"] and s.get("needs") else
              "notepad" if "ui_input" in s["tags"] else "browser" if s.get("needs") else "file"
@@ -2020,8 +2021,10 @@ def test_harness_runs_are_unattended_with_a_temp_audit_file(monkeypatch, tmp_pat
 def test_the_jarvis_scenarios_exist_and_stay_out_of_plain_runs(tmp_path):
     with open(SCENARIOS, encoding="utf-8") as f:
         sc = {s["name"]: s for s in json.load(f)["scenarios"]}
-    for name in ("jv-routine-save-run", "jv-follow-up-second-item", "jv-search-second-result"):
+    for name in ("jv-routine-save-run", "jv-follow-up-second-item", "jv-search-second-result",
+                 "jv-screen-question"):
         assert "jarvis" in sc[name]["tags"], name
+    assert sc["jv-screen-question"]["stub_llm"][0][0] == {"route": "screen", "reply": ""}
     assert "[Routine] run (trigger, 1 steps)" in sc["jv-routine-save-run"]["expect"]["log_contains"]
     assert sc["jv-follow-up-second-item"]["expect"]["log_contains"] == [
         "[Context] last result items: 2"]
@@ -2050,3 +2053,45 @@ def test_reset_session_clears_the_context_store_and_the_unfinished_task(tmp_path
             getattr(api, attr, None), "_conn", None)
         if conn is not None:
             conn.close()
+
+
+
+# ============================================================
+# STUB LLM SCRIPT
+# ============================================================
+
+# Batch 2: a scenario's "stub_llm" (one list per turn) answers the planner
+# module's calls (router, planner, screen question) in order, then the usual
+# stub_plan reply; the screen scenario takes the screen route with no agent.
+
+def test_stub_llm_answers_planner_calls_in_order_then_the_plan_reply():
+    import core.planner
+
+    script, plan = ["a", "b"], ["plan"]
+    undo = rs.install_stub_fences(rs.StubBackend(), plan, script)
+    try:
+        assert [core.planner._llm(None, "p", "m") for _ in range(3)] == ["a", "b", "plan"]
+    finally:
+        undo()
+
+
+class _LlmApi(_EchoApi):
+    """Calls the planner module's _llm twice per turn and prints the replies."""
+
+    def ask_mistai(self, prompt, input_mode="text"):
+        import core.planner
+
+        self.calls.append((prompt, None))
+        got = [core.planner._llm(self, "p", "m") for _ in range(2)]
+        print("[Replies] " + " | ".join(got))
+        return {"success": True, "command": {"speech": got[-1]}}
+
+
+def test_each_turn_gets_its_own_stub_llm_script(tmp_path):
+    scen = _scen(tmp_path, [{"name": "s", "tags": ["jarvis"], "turns": ["one", "two"],
+                             "stub_llm": [[{"route": "screen"}, "first answer"], ["x"]],
+                             "expect": {"log_contains": [
+                                 '[Replies] {"route": "screen"} | first answer',
+                                 "[Replies] x | "]}}])
+    code, recs, _ = _main(tmp_path, scen, "--stub", "--tag", "jarvis", api=_LlmApi())
+    assert recs["s"]["status"] == "PASS", recs["s"]["failures"]

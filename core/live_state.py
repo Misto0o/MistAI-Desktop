@@ -66,6 +66,7 @@ import pyautogui
 
 from . import live_state as clipboard, live_state as events
 from .config import (
+    never_read_label,
     window_events_enabled,
     TRACKED_APPS,
     TRACKED_PROCESS_NAMES,
@@ -1308,6 +1309,7 @@ class LiveStateTracker:
             # For reading: MistAI's own windows (overlays, orb, main window)
             # are never "the window in front"; the one below them is.
             hwnd, title, own_in_front = foreground_for_reading()
+            title = never_read_label(hwnd) or title      # a never-read app's title is never kept
             s["foreground_hwnd"] = hwnd
             s["foreground_window"] = title or "Unknown"
             s["own_window_in_front"] = own_in_front
@@ -1325,6 +1327,8 @@ class LiveStateTracker:
             def _cb(h, _):
                 if win32gui.IsWindowVisible(h):
                     t = win32gui.GetWindowText(h).strip()
+                    if t and len(t) > 1:
+                        t = never_read_label(h) or t
                     if t and len(t) > 1 and t not in wins:
                         wins.append(t)
 
@@ -1481,7 +1485,8 @@ class StateWatcher:
         fw = snap.get("foreground_window", "")
         if fw and fw != prev["fw"]:
             self.bus.publish(events.WINDOW_FOCUSED,
-                             {"title": fw, "previous": prev["fw"]}, "StateWatcher")
+                             {"title": fw, "previous": prev["fw"],
+                              "hwnd": snap.get("foreground_hwnd") or 0}, "StateWatcher")
             prev["fw"] = fw
 
         windows = set(snap.get("all_windows", []))

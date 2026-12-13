@@ -604,14 +604,16 @@ def test_switch_says_found_but_refused_not_no_window(desk, capsys):
     assert "could not be brought to the front: Windows refused focus" in text
     assert "MistAI's own window" in text
     out = capsys.readouterr().out
-    assert "exists but refused focus" in out and "No window found" not in out
+    assert "a matching window (2 found) refused focus" in out
+    assert "no matching window" not in out and "firefox" not in out   # labels, no names
 
 
 def test_switch_with_no_window_says_so(desk, capsys):
     api, _ = desk()
     assert api.switch_to_app("calculator") is False
     assert api.last_result_text == "No window found for 'calculator'"
-    assert "No window found for process 'calculator'" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[SwitchApp] no matching window found" in out and "calculator" not in out
 
 
 def test_switch_flags_when_the_chosen_window_is_mistais_own_browser(desk, monkeypatch):

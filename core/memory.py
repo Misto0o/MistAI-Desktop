@@ -141,6 +141,56 @@ def _routine_phrase(text):
     return text
 
 
+# ------------------------------------------------------------
+# ROUTINE COMMAND PARSING
+# ------------------------------------------------------------
+
+# The routine action's parameter as the model really writes it. Forgiving of
+# harmless variations only: surrounding quotes/backticks, extra spaces, the
+# action name or "save" repeated ("routine save save x|..."), a ':' or '='
+# after the verb, segment labels ("name:", "triggers:", "steps:"), a trailing
+# empty segment, ',' as well as ';' between triggers, a literal "\n" between
+# steps, and a missing trigger segment (name|steps: the name is the trigger).
+# Every safety rule (caps, clashes, instruction-like wording) still runs on
+# the result in Api._routine_save; nothing here decides what is allowed.
+_ROUTINE_VERB_RX = re.compile(
+    r"^\s*(?:routine\b[\s:=\-]*)?(save|list|run)\b[\s:=\-]*((?:(?:save|routine)\b[\s:=\-]*)*)",
+    re.I)
+_ROUTINE_LABEL_RX = re.compile(r"^\s*(?:name|triggers?|phrases?|steps?|instructions?)\s*[:=]\s*",
+                               re.I)
+_ROUTINE_QUOTES = " \t\"'`“”‘’"
+
+
+def parse_routine_command(text):
+    """(verb, rest) for 'save' / 'list' / 'run', else (None, text). Leading
+    quotes, a repeated action name or verb and a ':' are dropped."""
+    text = str(text or "").strip().strip(_ROUTINE_QUOTES)
+    m = _ROUTINE_VERB_RX.match(text)
+    if not m:
+        return None, text
+    return m.group(1).lower(), text[m.end():].strip()
+
+
+def split_routine_save(rest):
+    """(name, triggers, steps, form) for a save's text after the verb, else
+    None. form is "full" (name|triggers|steps) or "short" (name|steps, the
+    name being the only trigger). Pipes inside the steps are kept."""
+    parts = [p.strip() for p in str(rest or "").split("|")]
+    while len(parts) > 2 and not parts[-1].strip(_ROUTINE_QUOTES + ".;,"):
+        parts.pop()                                    # "name|triggers|steps|"
+    parts = [_ROUTINE_LABEL_RX.sub("", p, count=1).strip(_ROUTINE_QUOTES) for p in parts]
+    if len(parts) < 2 or not parts[0]:
+        return None
+    if len(parts) == 2:
+        name, triggers, steps, form = parts[0], "", parts[1], "short"
+    else:
+        name, triggers, steps, form = parts[0], parts[1], "|".join(parts[2:]), "full"
+    triggers = re.sub(r"[;,]", ";", triggers)
+    if "\n" not in steps and "\\n" in steps:
+        steps = steps.replace("\\n", "\n")
+    return name, triggers, steps.strip(_ROUTINE_QUOTES), form
+
+
 def clean_routine(name, triggers, instructions):
     """(record, None) or (None, error label). ``triggers`` is a list or a
     ";"-separated string; ``instructions`` one step per line (list bullets

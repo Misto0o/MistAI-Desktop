@@ -41,7 +41,7 @@ import threading
 
 import pyautogui
 
-from .config import log_text, verbose_logs, vision_y_nudge
+from .config import log_text, verbose_logs, vision_y_nudge, mask_never_read, never_read
 
 
 # ============================================================
@@ -474,7 +474,7 @@ class ImprovedClickHandler:
                         break
                 except Exception:
                     continue
-            if not target_window:
+            if not target_window or never_read(getattr(target_window, "handle", 0)):
                 return None
 
             try:
@@ -537,7 +537,7 @@ class ImprovedClickHandler:
                         break
                 except Exception:
                     continue
-            if not target_window:
+            if not target_window or never_read(getattr(target_window, "handle", 0)):
                 return None
 
             try:
@@ -751,20 +751,20 @@ class ImprovedClickHandler:
                 try:
                     frame = cam.grab()  # RGB, or None if no new frame yet
                     if frame is not None:
-                        return cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                        return mask_never_read(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
                 except Exception as e:
                     print(f"[OCR] dxcam grab failed ({e}) -- falling back")
 
         try:
             shot = pyautogui.screenshot()
-            return cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+            return mask_never_read(cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR))
         except Exception as e:
             print(f"[OCR] Direct pyautogui capture failed ({e}) -- "
                  f"falling back to WindowWatch")
         try:
             cv_frame = self.screen.cv_frame
             if cv_frame is not None:
-                return cv_frame
+                return mask_never_read(cv_frame)
         except Exception as e:
             print(f"[OCR] WindowWatch.cv_frame also failed: {e}")
         return None
@@ -1224,8 +1224,8 @@ class EnhancedUIANavigator:
                         break
                 except Exception:
                     continue
-            if target is None:
-                return []
+            if target is None or never_read(getattr(target, "handle", 0)):
+                return []                       # a never-read app's tree is never walked
 
             try:
                 descendants = target.descendants(depth=depth)
@@ -1358,7 +1358,7 @@ class EnhancedUIANavigator:
         (None, ""). Walks the window by HANDLE, never cached: an owned dialog
         (a Save As box) is not among the top-level windows the title lookup
         searches, so that lookup finds nothing in it."""
-        if not self.available or not hwnd:
+        if not self.available or not hwnd or never_read(hwnd):
             return None, ""
         try:
             win = Desktop(backend="uia").window(handle=int(hwnd)).wrapper_object()
@@ -1686,12 +1686,17 @@ def _popup_windows(hwnd):
         return []
 
 
-def read_controls(hwnd, budget=CONTROL_READ_BUDGET_S):
+def read_controls(hwnd, budget=CONTROL_READ_BUDGET_S, guard_local=False):
     """{"rows", "elements", "ms", "timed_out", "error"} for the window: its
     popups' elements first (marked popup), then the window's own; elements
     inside an open menu or dialog of the window are marked popup too. Runs
     in a thread and gives up after ``budget`` seconds (UIA calls cannot be
-    interrupted; a late result is dropped). Never raises."""
+    interrupted; a late result is dropped). Never raises. A never-read app's
+    window is not read, except for the destructive guard (guard_local: its
+    names stay inside core/guard.py, never sent, stored or logged)."""
+    if never_read(hwnd) and not guard_local:                        # config NEVER-READ APPS: never walked
+        return {"rows": [], "elements": 0, "ms": 0.0, "timed_out": False,
+                "error": "never-read", "never_read": True}
     box = {}
     t0 = time.perf_counter()
     firefox = is_user_firefox(hwnd)
@@ -2275,6 +2280,15 @@ def element_text(element, dll):
     return None
 
 
+def _foreground_root():
+    try:
+        import win32gui
+
+        return win32gui.GetForegroundWindow()
+    except Exception:
+        return 0
+
+
 def read_focused_text(budget=TYPE_CHECK_BUDGET_S, uia=None):
     """{"type", "hwnd", "text"} of the focused Edit/Document (text None when
     it cannot be read), or {"why": label} (no-focus, password,
@@ -2304,6 +2318,9 @@ def read_focused_text(budget=TYPE_CHECK_BUDGET_S, uia=None):
                                             or win32gui.GetForegroundWindow(), 2)  # GA_ROOT
             except Exception:
                 pass
+            if never_read(hwnd or _foreground_root()):
+                box["r"] = {"why": "never-read", "type": ctype}
+                return
             text = element_text(f, dll)
             box["r"] = {"type": ctype, "hwnd": hwnd,
                         "text": None if text is None else str(text)}
@@ -2328,6 +2345,11 @@ def type_check_verdict(before, after, typed, replaced):
     text = after.get("text")
     if text is None:
         why = after.get("why") or "unreadable"
+        if why == "never-read":
+            return ("unconfirmed", why,
+                    f"TYPE CHECK: typed {n} chars into a window of an app on the user's "
+                    "never-read list; it is never read back, so it could not be confirmed "
+                    "that the text landed. Say so.")
         return ("unconfirmed", why,
                 f"TYPE CHECK: typed {n} chars, but the text field could not be read back "
                 f"({why.replace('-', ' ')}), so it could not be confirmed that the text landed.")
