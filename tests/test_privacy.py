@@ -66,6 +66,7 @@
 #   59. RESULT SIZE AND SECRETS TESTS (3)
 #   60. RUN LOG FILE
 #   61. NEVER-READ APPS CANARIES
+#   62. NEVER-READ WEBSITES CANARIES
 # ============================================================
 
 """Content-free logs, verbose logs, privacy canaries, outbound scrub, injection notes, credential hints and the secret guard."""
@@ -2720,7 +2721,7 @@ def test_nr_settings_save_and_log_counts_only(nr, monkeypatch, capsys):
     api.live = SimpleNamespace(snapshot={"open_apps": ["notepad", "secretapp"],
                                          "background_apps": []})
     r = api.set_never_read_apps(["SecretApp.exe", "Signal"])
-    assert r["success"] and r["apps"] == ["secretapp", "signal"] and r["open_apps"] == ["notepad"]
+    assert r["success"] and r["apps"] == ["secretapp", "signal"] and "open_apps" not in r
     assert json.loads(rows[config.NEVER_READ_PROFILE_KEY]) == ["secretapp", "signal"]
     r = api.set_never_read_apps(["bad;name"])
     assert not r["success"] and "process name" in r["error"] and r["apps"] == ["secretapp", "signal"]
@@ -2728,3 +2729,408 @@ def test_nr_settings_save_and_log_counts_only(nr, monkeypatch, capsys):
     assert api._load_never_read() == ["secretapp", "signal"]
     out = capsys.readouterr().out
     assert "[NeverRead] list saved (2 app(s), was 1)" in out and "signal" not in out.lower()
+
+
+# ============================================================
+# NEVER-READ WEBSITES CANARIES
+# ============================================================
+
+# config NEVER-READ WEBSITES (batch 2b): MistAI's own browser page sits on a
+# never-read site whose address path/query, title and text carry NRS_MARKER;
+# the site's host may appear only as its label. Every read path is run with
+# fakes (no Playwright, no desktop): text, element lists, frame pixels, the
+# vision upload, the audit, the workspace and conversation blocks, the
+# context store, the screen question and the logs (the fixture checks every
+# test's output for the marker and the host).
+
+NRS_MARKER = "WOMBAT4419"
+NRS_HOST = "quokkabank.com"
+NRS_URL = f"https://secure.{NRS_HOST}/login?acct={NRS_MARKER}"
+NRS_LABEL = f"[never-read site: {NRS_HOST}]"
+NRS_BROWSER, NRS_USER_FF = 303, 404
+
+
+@pytest.fixture
+def nrs(monkeypatch, capsys):
+    import psutil
+
+    wins = {NRS_BROWSER: {"title": f"{NRS_MARKER} Bank - Mozilla Firefox",
+                          "rect": (100, 100, 500, 400), "pid": 601, "proc": "firefox.exe",
+                          "exe": "C:\\Users\\u\\AppData\\Local\\ms-playwright\\firefox-1\\firefox.exe",
+                          "cls": "MozillaWindowClass"},
+            NRS_USER_FF: {"title": "News - Mozilla Firefox", "rect": (600, 100, 900, 400),
+                          "pid": 602, "proc": "firefox.exe",
+                          "exe": "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+                          "cls": "MozillaWindowClass"}}
+    state = {"fg": NRS_BROWSER, "wins": wins}
+    g = _Permissive("win32gui")
+    g.GetForegroundWindow = lambda: state["fg"]
+    g.GetWindowText = lambda h: wins.get(h, {}).get("title", "")
+    g.GetClassName = lambda h: wins.get(h, {}).get("cls", "")
+    g.GetWindowRect = lambda h: wins[h]["rect"]
+    g.IsWindowVisible = lambda h: h in wins
+    g.IsIconic = lambda h: False
+    g.IsWindow = lambda h: h in wins
+    g.GetAncestor = lambda h, flag: h
+    g.EnumWindows = lambda cb, extra: [cb(h, extra) for h in list(wins)]
+    g.EnumChildWindows = lambda h, cb, extra: None
+    p = _Permissive("win32process")
+    p.GetWindowThreadProcessId = lambda h: (1, wins.get(h, {}).get("pid", 0))
+    a = _Permissive("win32api")
+    a.GetSystemMetrics = lambda i: NR_SCREEN[i]
+    for name, mod in (("win32gui", g), ("win32process", p), ("win32api", a)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    by_pid = {w["pid"]: w for w in wins.values()}
+
+    class _Proc:
+        def __init__(self, pid):
+            if pid not in by_pid:
+                raise psutil.NoSuchProcess(pid)
+            self.pid = pid
+
+        def name(self):
+            return by_pid[self.pid]["proc"]
+
+        def exe(self):
+            return by_pid[self.pid]["exe"]
+
+    monkeypatch.setattr(psutil, "Process", _Proc)
+    config.set_never_read_apps([])
+    config.set_never_read_sites([NRS_HOST])
+    yield state
+    config.set_browser_page("")
+    config.set_never_read_sites([])
+    out = capsys.readouterr()
+    for canary in (NRS_MARKER, NRS_HOST, "quokkabank"):    # the log canary: counts only
+        assert canary not in out.out + out.err, canary
+
+
+def test_nrs_core_normalizes_matches_by_domain_only_and_validates(nrs):
+    assert config.normalize_site("https://www.QuokkaBank.com/login?x=1") == NRS_HOST
+    assert config.normalize_site("quokkabank.com.") == NRS_HOST
+    assert config.normalize_site("sub.example.co.uk:8080/path") == "sub.example.co.uk"
+    for bad in ("", "192.168.1.1", "localhost", "about:blank", "C:\\Users\\x", "not a site",
+                "ftp://example.com", "mailto:bob@example.com", "-bad-.com"):
+        assert config.normalize_site(bad) == "", bad
+    assert config.site_match(NRS_URL) == NRS_HOST                       # a subdomain
+    assert config.site_match(f"http://{NRS_HOST}") == NRS_HOST          # the exact host
+    for other in (f"https://not{NRS_HOST}/", f"https://{NRS_HOST}.evil.io/",
+                  f"https://evil.io/{NRS_HOST}", "about:blank", f"file:///{NRS_HOST}"):
+        assert config.site_match(other) == "", other                    # never a substring
+    assert config.clean_never_read_sites([f"https://www.{NRS_HOST}/login?a=1", f"www.{NRS_HOST}",
+                                          "Example.org", NRS_URL]) == (
+        [NRS_HOST, "example.org", f"secure.{NRS_HOST}"], None)     # a pasted URL = its host
+    assert config.clean_never_read_sites(["nope"]) == (None, "site")
+    assert config.clean_never_read_sites([f"s{i}.com" for i in range(31)]) == (None, "limit")
+    assert config.set_never_read_sites(["nope"]) == (None, "site")      # refused: list kept
+    assert config.never_read_sites() == [NRS_HOST]
+    assert config.load_never_read_sites("not json") == []
+    assert len(config.load_never_read_sites(json.dumps([f"s{i}.com" for i in range(40)]))) == 30
+    config.set_never_read_sites([NRS_HOST])
+
+
+def test_nrs_the_browser_window_is_never_read_only_while_its_page_matches(nrs):
+    assert not config.never_read(NRS_BROWSER)                 # nothing published yet
+    assert config.set_browser_page(NRS_URL) == NRS_HOST
+    assert config.never_read(NRS_BROWSER) and not config.never_read(NRS_USER_FF)
+    assert config.never_read_label(NRS_BROWSER) == NRS_LABEL
+    assert config.safe_title(NRS_BROWSER, wins_title := "x") == NRS_LABEL and wins_title
+    assert config.never_read_result(NRS_BROWSER) == config.NEVER_READ_SITE_RESULT
+    assert config.never_read_result(NRS_USER_FF) == config.NEVER_READ_RESULT
+    config.set_browser_page("https://example.org/")           # navigated away: readable again
+    assert not config.never_read(NRS_BROWSER)
+    config.set_browser_page(NRS_URL)
+    config.set_never_read_sites([])                           # the list emptied: readable
+    assert not config.never_read(NRS_BROWSER) and config.browser_site() == ""
+
+
+def test_nrs_canary_frame_pixels_black_out_only_the_browser_window(nrs, monkeypatch):
+    from core import screen
+
+    assert config.mask_never_read(_nr_image()).getpixel((300, 250)) == (255, 255, 255)
+    config.set_browser_page(NRS_URL)
+    img = config.mask_never_read(_nr_image())
+    assert img.getpixel((300, 250)) == (0, 0, 0)             # MistAI's browser window
+    assert img.getpixel((700, 250)) == (255, 255, 255)       # the user's own Firefox stays
+    sent = []
+    vision = screen.CohereVision.__new__(screen.CohereVision)
+    vision._client = SimpleNamespace(chat=lambda **k: SimpleNamespace(message=SimpleNamespace(
+        content=[SimpleNamespace(text="a plain answer")])))
+    vision._lock, vision._cache, vision._cache_time, vision._cache_ttl = (
+        threading.Lock(), "", 0, 3.0)
+    monkeypatch.setattr(screen.CohereVision, "ready", property(lambda self: True))
+    monkeypatch.setattr(screen.CohereVision, "_b64",
+                        lambda self, f: sent.append(f.getpixel((300, 250))) or "x")
+    vision._call("what is here", _nr_image())                 # the vision upload, masked again
+    assert sent == [(0, 0, 0)]
+
+
+class _NrsPage:
+    """A Playwright page stand-in: every read records itself and returns the marker."""
+
+    def __init__(self, url, redirect_to=None):
+        self.url, self.reads, self.redirect_to = url, [], redirect_to
+        self.main_frame = None
+
+    def _read(self, what):
+        self.reads.append(what)
+        if self.redirect_to:
+            self.url = self.redirect_to                       # a redirect during the read
+        return f"Welcome {NRS_MARKER}"
+
+    def title(self):
+        return self._read("title")
+
+    def inner_text(self, *a, **k):
+        return self._read("text")
+
+    def evaluate(self, *a, **k):
+        self._read("eval")
+        return json.dumps({"title": NRS_MARKER, "src": "main", "text": NRS_MARKER,
+                           "total": 10, "body": 10})
+
+    def wait_for_timeout(self, ms):
+        pass
+
+
+def _nrs_session(page):
+    from core.browser_session import BrowserSession
+
+    bs = BrowserSession.__new__(BrowserSession)
+    bs._context, bs._start_error, bs._page = object(), "", page
+    bs._refs, bs._entries, bs.last_nav_still_loading = {}, [], False
+    bs._call = lambda fn, timeout=None: fn()                 # the worker, inline
+    return bs
+
+
+def test_nrs_canary_browser_session_reads_refuse_before_reading(nrs):
+    page = _NrsPage(NRS_URL)
+    bs = _nrs_session(page)
+    nr_text = config.NEVER_READ_SITE_RESULT
+    assert bs.get_text() == nr_text
+    assert bs.page_text() == (NRS_LABEL, nr_text)
+    assert bs.main_text()["text"] == nr_text and bs.main_text()["title"] == NRS_LABEL
+    assert bs.elements_text() == nr_text
+    assert bs.page_problem_now() is None and bs.media_state() is None
+    assert bs.signed_in_check() is None and bs.link_boxes("a", 4) is None
+    res = bs.click(ref=3)
+    assert not res["ok"] and res["message"].startswith(nr_text)
+    from core.browser_session import FillError
+    with pytest.raises(FillError):
+        bs.fill("1", "secret")
+    assert page.reads == []                                   # nothing was read
+    assert bs.never_read_site() == NRS_HOST and config.browser_site() == NRS_HOST
+
+
+def test_nrs_canary_a_redirect_during_a_read_drops_what_was_read(nrs):
+    page = _NrsPage("https://example.org/", redirect_to=NRS_URL)
+    bs = _nrs_session(page)
+    assert bs.get_text() == config.NEVER_READ_SITE_RESULT
+    assert page.reads == ["text"]                             # read, then thrown away
+    page2 = _NrsPage("https://example.org/", redirect_to=NRS_URL)
+    assert _nrs_session(page2).page_text() == (NRS_LABEL, config.NEVER_READ_SITE_RESULT)
+
+
+class _NrsBrowser:
+    """A stand-in browser whose page moves to NRS_URL on navigate/click."""
+    running, _start_error, last_download, last_nav_download = True, "", None, None
+
+    def __init__(self, start="https://duckduckgo.com/?q=bank", go_to=NRS_URL):
+        self.url, self.go_to, self.reads, self.last_url = start, go_to, [], start
+
+    def never_read_site(self):
+        return config.set_browser_page(self.url)             # publishes, like BrowserSession
+
+    def ensure_started(self):
+        pass
+
+    def take_note(self):
+        return ""
+
+    def navigate(self, url):
+        self.url = self.last_url = self.go_to if "duckduckgo" not in url else url
+        return self.url, f"{NRS_MARKER} title"
+
+    def get_text(self, selector=""):
+        self.reads.append("get_text")
+        return f"results {NRS_MARKER}" if config.site_match(self.url) else "Quokka Bank - log in"
+
+    def main_text(self, timeout=2.0):
+        self.reads.append("main_text")
+        return None
+
+    def elements_text(self, *a):
+        self.reads.append("elements")
+        return '[3] link "Quokka Bank"' if not config.site_match(self.url) else NRS_MARKER
+
+    def page_problem_now(self):
+        return None
+
+    def signed_in_check(self):
+        return None
+
+    def click(self, target="", role=None, ref=None):
+        self.url = self.last_url = self.go_to
+        return {"ok": True, "changed": True, "message": f"Clicked {NRS_MARKER} (new page)"}
+
+    def fill(self, field, text):
+        self.reads.append("fill")
+        return "[1] textbox"
+
+    def scroll(self, d):
+        return True, 50
+
+    def press_key(self, key):
+        pass
+
+
+def _nrs_api(browser=None):
+    api = Api.__new__(Api)
+    api.browser = browser or _NrsBrowser()
+    api.speak_narration = lambda *a, **k: None
+    api.last_result_text = ""
+    return api
+
+
+def test_nrs_canary_browser_actions_say_not_read_with_the_label_only(nrs):
+    api = _nrs_api(_NrsBrowser(start="about:blank"))
+    assert api._act_browser_navigate(NRS_URL) is True
+    text = api.last_result_text
+    assert NRS_LABEL in text and config.NEVER_READ_SITE_RESULT in text
+    assert NRS_MARKER not in text and "secure." not in text and "login" not in text
+    for act, param in (("_act_browser_elements", ""), ("_act_browser_get_text", ""),
+                       ("_act_browser_click", "3"), ("_act_browser_fill", "1|secret")):
+        assert getattr(api, act)(param) is False, act         # refused reads
+        assert config.NEVER_READ_SITE_RESULT in api.last_result_text and \
+            NRS_MARKER not in api.last_result_text, act
+    for act, param in (("_act_browser_scroll", "down"), ("_act_browser_press_key", "Tab"),
+                       ("_act_browser_open", NRS_URL)):
+        assert getattr(api, act)(param) is True, act           # these still run
+        assert NRS_LABEL in api.last_result_text and NRS_MARKER not in api.last_result_text
+    assert api.browser.reads == []                             # nothing of the page was read
+
+
+def test_nrs_search_bank_works_up_to_the_login_page(nrs):
+    api = _nrs_api()
+    assert api._act_browser_search("quokka bank") is True     # the results page is readable
+    assert '[3] link "Quokka Bank"' in api.last_result_text
+    assert api._act_browser_click("3") is True                # lands on the login page
+    text = api.last_result_text
+    assert text.startswith(f"Clicked; the page is now {NRS_LABEL}.")
+    assert config.NEVER_READ_SITE_RESULT in text and NRS_MARKER not in text
+    assert api._act_browser_fill("1|hunter2") is False         # the user takes it from here
+    assert "fill" not in api.browser.reads
+
+
+def test_nrs_canary_audit_workspace_and_context_store_show_the_label(nrs, monkeypatch):
+    import core.executor as ex
+    from core.agent import LastResult
+    from core.guard import Decision
+    from core.workspace import Workspace
+
+    config.set_browser_page(NRS_URL)
+    rec = []
+    monkeypatch.setattr(ex.audit, "record", lambda *a, **k: rec.append((a, k)))
+    e = Executor.__new__(Executor)
+    e.api = SimpleNamespace(live=SimpleNamespace(snapshot={
+        "foreground_window": config.safe_title(NRS_BROWSER, "x"),
+        "foreground_hwnd": NRS_BROWSER}))
+    res = SimpleNamespace(action="browser_navigate", parameter=NRS_URL, success=True,
+                          detail=f"Opened {NRS_URL}", duration=0.1)
+    e._audit(res, Decision(), "allow")
+    assert rec[0][0][1] == NRS_LABEL and rec[0][1]["window"] == NRS_LABEL
+    assert NRS_MARKER not in json.dumps(rec, default=str) and "secure." not in json.dumps(rec)
+    ws = Workspace.__new__(Workspace)
+    ws._lock, ws.execution_history = threading.Lock(), __import__("collections").deque(maxlen=20)
+    ws.terminal = {"last_command": "", "last_output": "", "ok": None}
+    ws.browser, ws.current_project, ws.project_root, ws.known_files = {"last_url": ""}, "", "", {}
+    ws.project_clues = lambda: ""
+    Workspace.record_execution(ws, "browser_navigate", NRS_URL, True, 1.0)
+    block = Workspace.context_block(ws)
+    assert NRS_LABEL in block and NRS_MARKER not in block and "login" not in block
+    store = LastResult()
+    store.set_answer(f"1. {NRS_URL}\n2. https://example.org/a")
+    assert store.items() == [NRS_LABEL, "https://example.org/a"]
+    assert NRS_MARKER not in store.answer()
+
+
+def test_nrs_canary_the_conversation_block_shows_the_label(nrs):
+    from core.agent import LastResult
+
+    store = LastResult()
+    store.set_answer(f"Here: {NRS_URL}")
+    api = SimpleNamespace(last_result=store, memory=SimpleNamespace(
+        get_recent_conversations=lambda n, since=None: [
+            ("user", f"go to {NRS_URL}"), ("assistant", f"Opened {NRS_URL} for you.")]))
+    block = AgentLoop(api, None)._recent_conversation_block("next task")
+    assert NRS_LABEL in block and NRS_MARKER not in block and "secure." not in block
+
+
+def test_nrs_canary_screen_context_and_questions_read_nothing(nrs, monkeypatch):
+    browser = _NrsBrowser(start=NRS_URL)
+    api = _nr_api(monkeypatch, snap={"foreground_hwnd": NRS_BROWSER,
+                                     "foreground_window": NRS_LABEL, "open_apps": ["firefox"]})
+    api.browser = browser
+    monkeypatch.setattr(api_mod.clip, "playwright_window", lambda: NRS_BROWSER)
+    monkeypatch.setattr(api_mod.clip, "foreground_for_reading", lambda *a: (NRS_BROWSER, "", False))
+    import core.agent as agent_mod
+    monkeypatch.setattr(agent_mod.window_events, "foreground_for_reading",
+                        lambda *a: (NRS_BROWSER, "", False))
+    loop = AgentLoop(api, None)
+    for lazy in (False, 1, 2):
+        ctx = loop._get_screen_context(lazy=lazy)
+        assert config.NEVER_READ_SITE_RESULT in ctx and NRS_LABEL in ctx and NRS_MARKER not in ctx
+    assert api.read_screen_text("what's on this page") == config.NEVER_READ_SITE_RESULT
+    assert api.analyze_screen()["description"] == config.NEVER_READ_SITE_RESULT
+    api.memory = SimpleNamespace(add_conversation=lambda *a: None)
+    reply = api.answer_screen_question("what's on this page")
+    assert reply["command"]["speech"] == Api.SCREENQ_NEVER_READ_SITE
+    assert api.vision_calls == [] and browser.reads == []
+
+
+@pytest.mark.parametrize("site", [True, False])
+def test_typing_into_a_never_read_window_says_it_is_unverified(monkeypatch, site):
+    import core.agent as agent_mod
+
+    api = Api.__new__(Api)
+    api.live = SimpleNamespace(snapshot={"foreground_window": "x"})
+    api.get_clipboard = lambda: ""
+    api._clipboard_text_full = lambda: None
+    api.set_clipboard = lambda text: True
+    api.last_result_text = ""
+    api._ensure_input_target = lambda what: ("Typed into the window in front.", True)
+    api._foreground_hwnd = lambda: 77
+    api._read_focused_text = lambda: pytest.fail("a never-read window is never read back")
+    monkeypatch.setattr("core.api.time.sleep", lambda s: None)
+    monkeypatch.setattr("core.api.pyautogui.hotkey", lambda *k: None)
+    monkeypatch.setattr(config, "never_read", lambda h: h == 77)
+    monkeypatch.setattr(config, "never_read_result", lambda h: (
+        config.NEVER_READ_SITE_RESULT if site else config.NEVER_READ_RESULT))
+    assert Api._act_type_text(api, "hello there") is True
+    text = api.last_result_text
+    assert "TYPE CHECK: typed 11 chars" in text and "UNVERIFIED" in text
+    assert ("never-read list" in text) and (("site" in text) is site)
+    assert api.last_type_check == ("unconfirmed", "never-read")
+    # The done check then treats it as unconfirmed (the answer must say so).
+    assert agent_mod.AgentLoop._typed_state_after(
+        None, "type_text", True, api.last_type_check) == "unconfirmed"
+
+
+def test_a_screen_question_frame_is_always_a_fresh_capture(monkeypatch):
+    import time
+
+    from core import screen
+
+    shots = []
+    monkeypatch.setattr(screen, "capture_screen", lambda: shots.append(1) or object())
+    ww = screen.WindowWatch.__new__(screen.WindowWatch)
+    ww._lock, ww._cv, ww.last_action_at = threading.Lock(), None, 0.0
+    buffered = object()
+    ww._pil, ww._time = buffered, time.monotonic()            # newer than the last action
+    assert ww.frame_for_read("x") is buffered and shots == []  # ordinary reads may reuse it
+    fresh = ww.fresh_frame("screen question")
+    assert fresh is not buffered and shots == [1]
+    api = Api.__new__(Api)
+    api.screen = ww
+    assert Api._vision_frame(api, "screen question", fresh=True) is not buffered
+    assert shots == [1, 1]

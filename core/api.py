@@ -572,14 +572,43 @@ class BrowserActionsMixin:
             return "\n(The element list could not be read; call browser_elements.)"
         return self._browser_tip("\n" + text) if text else ""
 
+    # ------------------------------------------------------------
+    # NEVER-READ WEBSITES (config NEVER-READ WEBSITES)
+    # ------------------------------------------------------------
+    # While MistAI's browser page is on a never-read site, every browser
+    # result carries the site's label (host only) and NEVER_READ_SITE_RESULT
+    # instead of its address, title, text, element list or page problems;
+    # navigate/open/search/back/close/scroll/keys still run, click and fill
+    # are refused (finding their target reads the page).
+
+    def _never_read_page(self):
+        """The never-read site entry MistAI's browser page is on now ("" =
+        none or no list). Fresh from the browser's worker when it can say
+        (which also updates config's state), else by its last address."""
+        if not config.never_read_sites():
+            return ""
+        check = getattr(self.browser, "never_read_site", None)
+        if callable(check):
+            try:
+                return check() or ""
+            except Exception:
+                return config.browser_site()
+        return config.site_match(str(getattr(self.browser, "last_url", "") or ""))
+
+    @staticmethod
+    def _never_read_site_text(entry, lead):
+        """"<lead> [never-read site: host]. NOT READ: ..." for a result."""
+        return f"{lead} {config.never_read_site_label(entry)}. {config.NEVER_READ_SITE_RESULT}"
+
     def _downloads_dir(self):
         """The user's Downloads folder (registry shell folder, OneDrive-aware)."""
         return self._resolve_path_placeholders("{downloads}")
 
-    def _save_download_text(self):
+    def _save_download_text(self, named=True):
         """Save the download the last browser_click/browser_navigate started
         into Downloads (numbered, never overwriting) and say where. Only
-        these two actions call it: no other download is saved."""
+        these two actions call it: no other download is saved. named=False
+        (a never-read site's download) leaves the file name out."""
         try:
             path = self.browser.save_download(self._downloads_dir())
         except Exception as e:
@@ -590,6 +619,8 @@ class BrowserActionsMixin:
             print(f"[Browser] download not saved ({type(e).__name__})")
             return f" It could not be saved to the Downloads folder: {self._browser_error(e)}."
         print("[Browser] download saved to Downloads")
+        if not named:
+            return " Saved it to the Downloads folder."
         return f" Saved it to the Downloads folder as {os.path.basename(path)}."
 
     # ------------------------------------------------------------
@@ -692,11 +723,20 @@ class BrowserActionsMixin:
                 return False
             if param:
                 url, title = self.browser.navigate(param)
+                entry = self._never_read_page()
+                if entry:
+                    self.last_result_text = self._browser_note(
+                        self._never_read_site_text(entry, "Opened"))
+                    return True
                 self.last_result_text = self._browser_note(
                     f"Opened {url} ({title})") + self._elements_block()
             else:
                 self.last_result_text = self._browser_note("Browser ready")
-                if (getattr(self.browser, "last_url", "") or "about:blank") != "about:blank":
+                entry = self._never_read_page()
+                if entry:
+                    self.last_result_text = self._browser_note(
+                        self._never_read_site_text(entry, "Browser ready; the page is"))
+                elif (getattr(self.browser, "last_url", "") or "about:blank") != "about:blank":
                     self.last_result_text += self._elements_block()
             return True
         except Exception as e:
@@ -712,6 +752,16 @@ class BrowserActionsMixin:
             url, title = self._browser_retry("browser_navigate",
                                              lambda: self.browser.navigate(param))
             download = getattr(self.browser, "last_nav_download", None)
+            entry = self._never_read_page()
+            if entry:
+                # config NEVER-READ WEBSITES: no address, title, text or list.
+                self.last_result_text = self._browser_note(
+                    self._never_read_site_text(entry, "Navigated to"))
+                if download:
+                    self.last_result_text += (" That address was a file download."
+                                              + self._save_download_text(named=False))
+                self.speak_narration(f"Navigating to {entry}", major=True)
+                return True
             if download:
                 self.last_result_text = self._browser_note(
                     f"browser_navigate: that address is a file download ({str(download)[:80]}), "
@@ -776,6 +826,11 @@ class BrowserActionsMixin:
                 target = search_url(base, param)
                 url, title = self._browser_retry("browser_search",
                                                  lambda: self.browser.navigate(target))
+                entry = self._never_read_page()
+                if entry:
+                    self.last_result_text = self._browser_note(self._never_read_site_text(
+                        entry, f"Searched {name}; the results page is"))
+                    return True
                 text = self._page_text()
                 reason = blocked_page_reason(url, title, text) or (
                     "the results page was empty" if not text.strip() else None)
@@ -827,6 +882,12 @@ class BrowserActionsMixin:
             self.last_result_text = ("browser_elements: MistAI's browser is not open; use "
                                      "browser_navigate or browser_search first.")
             return False
+        entry = self._never_read_page()
+        if entry:
+            print("[Browser] browser_elements: never-read site, not read")
+            self.last_result_text = self._browser_note(
+                self._never_read_site_text(entry, "The page is"))
+            return False
         block = self._elements_block()
         if not block:
             self._browser_failed("browser_elements", "no page")
@@ -846,6 +907,13 @@ class BrowserActionsMixin:
                                      "(or the visible text to click)")
             return False
         m = self._BROWSER_REF_RX.match(str(param))
+        entry = self._never_read_page()
+        if entry:
+            print("[Browser] browser_click: never-read site, not clicked")
+            self.last_result_text = self._browser_note(self._never_read_site_text(
+                entry, "The page is")) + (" Finding what to click would mean reading the "
+                                          "page, so nothing was clicked.")
+            return False
 
         def _click():
             if m:
@@ -862,6 +930,15 @@ class BrowserActionsMixin:
             self.last_result_text = self._browser_note(
                 f"browser_click failed: {self._browser_error(e)}")
             return False
+        entry = self._never_read_page()
+        if entry and (not isinstance(res, dict) or res.get("ok")):
+            # The click led to a never-read site: no title, effect or list.
+            text = self._browser_note(self._never_read_site_text(
+                entry, "Clicked; the page is now"))
+            if getattr(self.browser, "last_download", None) is not None:
+                text += self._save_download_text(named=False)
+            self.last_result_text = text
+            return True
         if not isinstance(res, dict):       # a stand-in browser
             self.last_result_text = f"Clicked '{str(param).strip()}' in the browser"
             return True
@@ -900,6 +977,11 @@ class BrowserActionsMixin:
             return False
         text = (f"Scrolled {d}; the bottom of the screen is now at about {pct}% of the page."
                 if moved else f"The page did not scroll {d} (already there, or it does not scroll).")
+        entry = self._never_read_page()
+        if entry:
+            self.last_result_text = self._browser_note(
+                self._never_read_site_text(entry, text + " The page is"))
+            return True
         self.last_result_text = self._browser_note(text) + self._elements_block()
         return True
 
@@ -908,6 +990,13 @@ class BrowserActionsMixin:
             self.last_result_text = "browser_fill needs format: field label or number|text to type"
             return False
         field, text = param.split("|", 1)
+        entry = self._never_read_page()
+        if entry:
+            print("[Browser] browser_fill: never-read site, not filled")
+            self.last_result_text = self._browser_note(self._never_read_site_text(
+                entry, "The page is")) + (" Finding the field would mean reading the page, "
+                                          "so nothing was typed.")
+            return False
         try:
             done = self.browser.fill(field.strip(), text)
         except Exception as e:
@@ -963,6 +1052,10 @@ class BrowserActionsMixin:
         try:
             self.browser.press_key(param.strip())
             self.last_result_text = self._browser_note(f"Pressed '{param.strip()}' in the browser")
+            entry = self._never_read_page()
+            if entry:
+                self.last_result_text += ". " + self._never_read_site_text(entry, "The page is")
+                return True
             problem = self._page_problem()
             if problem:
                 print(f"[Browser] browser_press_key: page problem ({problem[0]})")
@@ -2772,6 +2865,12 @@ class InitiativeActionsMixin:
             saved = "[]"
         apps = config.load_never_read_apps(saved or "[]")
         print(f"[NeverRead] list loaded ({len(apps)} app(s))")
+        try:
+            saved_sites = self.memory.get_profile(config.NEVER_READ_SITES_PROFILE_KEY, "[]")
+        except Exception:
+            saved_sites = "[]"
+        sites = config.load_never_read_sites(saved_sites or "[]")
+        print(f"[NeverRead] site list loaded ({len(sites)} site(s))")
         return apps
 
     def _forget_read_state(self):
@@ -2793,16 +2892,8 @@ class InitiativeActionsMixin:
             forget()
 
     def get_never_read_apps(self):
-        """{"apps", "open_apps", "max"}: the list, and the apps open now (the
-        Open apps names not already listed) to tick in the popup."""
-        listed = config.never_read_apps()
-        keys = {config.normalize_process_name(a) for a in listed}
-        try:
-            open_now = [a for a in self.get_welcome_open_apps().get("apps", [])
-                        if config.normalize_process_name(a) not in keys]
-        except Exception:
-            open_now = []
-        return {"apps": listed, "open_apps": open_now, "max": config.NEVER_READ_MAX}
+        """{"apps", "max"}: the list (names are typed in the popup)."""
+        return {"apps": config.never_read_apps(), "max": config.NEVER_READ_MAX}
 
     def set_never_read_apps(self, names):
         """Replace the list (the popup's Save). Refused = nothing changes."""
@@ -2825,6 +2916,47 @@ class InitiativeActionsMixin:
         print(f"[NeverRead] list saved ({len(cleaned)} app(s), was {len(before)})")
         return dict(self.get_never_read_apps(), success=True)
 
+    # Settings > Privacy & Data "Never-read websites" (config NEVER-READ
+    # WEBSITES): hosts (a typed domain or a pasted URL, normalized to its
+    # host) for MistAI's own browser only. Logs counts only, never hosts.
+    NEVER_READ_SITE_ERRORS = {
+        "site": "Use a website's address, like example.com or a pasted link.",
+        "limit": "Up to 30 websites can be on the list.",
+        "storage": "Could not save the list.",
+    }
+
+    def get_never_read_sites(self):
+        """{"sites", "max"}: the never-read websites list."""
+        return {"sites": config.never_read_sites(), "max": config.NEVER_READ_SITES_MAX}
+
+    def normalize_never_read_site(self, text):
+        """{"site"} or {"error"}: one typed domain or pasted URL as its host
+        (the popup's Add; nothing is saved)."""
+        host = config.normalize_site(text)
+        return {"site": host} if host else {"error": self.NEVER_READ_SITE_ERRORS["site"]}
+
+    def set_never_read_sites(self, items):
+        """Replace the websites list (the popup's Save). Refused = nothing changes."""
+        if not isinstance(items, (list, tuple)):
+            items = []
+        before = config.never_read_sites()
+        cleaned, error = config.clean_never_read_sites(list(items))
+        if error:
+            print(f"[NeverRead] site list not saved ({error})")
+            return dict(self.get_never_read_sites(), success=False,
+                        error=self.NEVER_READ_SITE_ERRORS[error])
+        try:
+            self.memory.set_profile(config.NEVER_READ_SITES_PROFILE_KEY, json.dumps(cleaned))
+        except Exception as e:
+            print(f"[NeverRead] site list not saved ({type(e).__name__})")
+            return dict(self.get_never_read_sites(), success=False,
+                        error=self.NEVER_READ_SITE_ERRORS["storage"])
+        config.set_never_read_sites(cleaned)
+        self._refresh_site_state()
+        self._forget_read_state()
+        print(f"[NeverRead] site list saved ({len(cleaned)} site(s), was {len(before)})")
+        return dict(self.get_never_read_sites(), success=True)
+
     # ------------------------------------------------------------
     # SCREEN QUESTION
     # ------------------------------------------------------------
@@ -2842,6 +2974,7 @@ class InitiativeActionsMixin:
     # screen is changing). Answered in the chat, spoken like a chat reply
     # (voice mode, speech level). Logs labels, seconds and lengths only.
     SCREENQ_NEVER_READ = "That app is on your never-read list, so I didn't look."
+    SCREENQ_NEVER_READ_SITE = "That site is on your never-read list, so I didn't look."
     SCREENQ_BUSY = ("I'm in the middle of a task, so the screen is changing. Ask me again when "
                     "it's done.")
     SCREENQ_FAILED = "I couldn't read the screen just now. Try asking again in a moment."
@@ -2874,13 +3007,17 @@ class InitiativeActionsMixin:
         if lock is not None and lock.locked():
             print("[ScreenQ] refused (busy)")
             return self._screenq_reply(message, self.SCREENQ_BUSY, input_mode, ok=False)
+        self._refresh_site_state()
         try:
             hwnd = clip.foreground_for_reading()[0]
         except Exception:
             hwnd = 0
         if config.never_read(hwnd):
             print("[ScreenQ] refused (never-read)")
-            return self._screenq_reply(message, self.SCREENQ_NEVER_READ, input_mode)
+            site = config.never_read_result(hwnd) == config.NEVER_READ_SITE_RESULT
+            return self._screenq_reply(
+                message, self.SCREENQ_NEVER_READ_SITE if site else self.SCREENQ_NEVER_READ,
+                input_mode)
         title, text, kind = self._screenq_text(hwnd)
         others = self._screenq_other_titles(hwnd)
         from .screen import is_visual_question, text_is_sufficient
@@ -2974,7 +3111,7 @@ class InitiativeActionsMixin:
             print("[ScreenQ] vision not configured")
             return ""
         try:
-            frame = self._vision_frame("screen question")
+            frame = self._vision_frame("screen question", fresh=True)   # never a buffered frame
             if not frame:
                 return ""
             beside = (f"\nThe window's exact text (use it for exact wording): "
@@ -6871,7 +7008,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
         if config.never_read(hwnd):                 # config NEVER-READ APPS: never read
             print("[UIA] list: never-read app, not read")
-            return config.NEVER_READ_RESULT, {"rows": [], "elements": 0, "ms": 0.0,
+            return config.never_read_result(hwnd), {"rows": [], "elements": 0, "ms": 0.0,
                                               "timed_out": False, "error": "never-read",
                                               "never_read": True}, None
         if reader is not None:
@@ -6918,7 +7055,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return False
         text, got, _sig = self._read_control_list(*target)
         if got.get("never_read"):
-            self.last_result_text = config.NEVER_READ_RESULT
+            self.last_result_text = config.never_read_result(target[0])
             return False
         if not got["rows"] and got.get("error"):
             self.last_result_text = (
@@ -7556,9 +7693,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 report += (" No app was opened or switched to, so the text was appended; "
                            "nothing was cleared.")
         self.last_type_check = None
+        # A never-read app or site in front (config NEVER-READ APPS/WEBSITES):
+        # typing still works, but nothing is read before or after it.
+        self._refresh_site_state()
+        blind_hwnd = self._foreground_hwnd()
+        blind = bool(blind_hwnd) and config.never_read(blind_hwnd)
         # The field before typing (append mode only: a replace clears it),
         # for the read-back comparison after the paste.
-        before = self._read_focused_text() if not replace else {}
+        before = {} if (replace or blind) else self._read_focused_text()
         prev_clipboard = None
         clipboard_staged = False
         # One lock across read, stage, paste and restore: MistAI's own watcher
@@ -7614,7 +7756,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             else:
                 pyautogui.hotkey("ctrl", "v")
             time.sleep(0.15)
-            if before is not None:
+            if blind:
+                from .click_handler import never_read_type_sentence
+
+                self.last_type_check = ("unconfirmed", "never-read")
+                print("[TypeCheck] unconfirmed (never-read)")
+                report += " " + never_read_type_sentence(
+                    param, config.never_read_result(blind_hwnd) == config.NEVER_READ_SITE_RESULT)
+            elif before is not None:
                 check = self._type_check(before, param, replace)
                 if check:
                     report += " " + check
@@ -8769,17 +8918,34 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         # and logs the holder (self|other|unknown) when it is busy.
         return clip.set_text(text)
 
-    @staticmethod
-    def _never_read_in_front():
-        """True when the window in front for reading is a never-read app's."""
+    def _never_read_in_front(self):
+        """True when the window in front for reading is a never-read app's
+        (or MistAI's browser on a never-read site, checked fresh first)."""
         try:
+            self._refresh_site_state()
             return config.never_read(clip.foreground_for_reading()[0])
         except Exception:
             return False
 
-    def _vision_frame(self, label):
+    def _refresh_site_state(self):
+        """With a never-read websites list: ask MistAI's browser where its page
+        is now, so config's window checks are current before a read."""
+        if config.never_read_sites():
+            check = getattr(self, "_never_read_page", None)
+            if callable(check):
+                try:
+                    check()
+                except Exception:
+                    pass
+
+    def _vision_frame(self, label, fresh=False):
         """Frame for a vision read: captured after the last UI action
-        (WindowWatch.frame_for_read), falling back to .frame for stand-ins."""
+        (WindowWatch.frame_for_read), falling back to .frame for stand-ins.
+        fresh=True (screen questions): always a new capture, never a
+        buffered frame (WindowWatch.fresh_frame; .frame for stand-ins)."""
+        if fresh:
+            get = getattr(self.screen, "fresh_frame", None)
+            return get(label) if callable(get) else self.screen.frame
         get = getattr(self.screen, "frame_for_read", None)
         return get(label) if callable(get) else self.screen.frame
 
@@ -8790,8 +8956,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         description = None
         if self._never_read_in_front():
             print("[AnalyzeScreen] never-read app in front: not read, no capture")
-            description = config.NEVER_READ_RESULT
-            fw = config.never_read_label(clip.foreground_for_reading()[0]) or "never-read app"
+            front = clip.foreground_for_reading()[0]
+            description = config.never_read_result(front)
+            fw = config.never_read_label(front) or "never-read app"
         elif self.vision.ready:
             try:
                 frame = self._vision_frame("analyze_screen")
@@ -8947,6 +9114,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         if not got:
             return ""
         title, raw = got
+        if str(title).startswith("[never-read site"):
+            return config.NEVER_READ_SITE_RESULT
         text = " ".join(str(raw or "").split())
         if len(text) < 40:
             return ""
@@ -8968,6 +9137,16 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         from .screen import is_visual_question, text_is_sufficient
 
         trace = trace_reads_enabled()
+        self._refresh_site_state()
+        if config.browser_site():
+            try:
+                front = clip.foreground_for_reading()[0]
+            except Exception:
+                front = 0
+            if front and config.never_read(front):     # MistAI's browser on a never-read site
+                print("  [Read] never-read site: not read, no capture")
+                self.last_result_text = config.never_read_result(front)
+                return self.last_result_text
         page = self._browser_page_answer(query)
         if page:
             self.last_result_text = page[:_RESULT_MEMORY_CHARS]
@@ -8976,7 +9155,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         exact, title, native, kind, asked = self._exact_ui_text(query, include_browser=trace)
         if kind == "never-read":
             print("  [Read] never-read app: not read, no capture")
-            self.last_result_text = config.NEVER_READ_RESULT
+            self.last_result_text = config.never_read_result(
+                clip.foreground_for_reading()[0] if title.startswith("[never-read site")
+                else 0)
             return self.last_result_text
         if (native and kind in ("exact", "background") and uia_first_enabled()
                 and text_is_sufficient(exact, title) and not is_visual_question(query)):
@@ -9178,8 +9359,16 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
 
     def _act_browser_get_text(self, param):
+        entry = self._never_read_page()
+        if entry:
+            print("[Browser] browser_get_text: never-read site, not read")
+            self.last_result_text = self._never_read_site_text(entry, "The page is")
+            return False
         try:
             text = self.browser.get_text(param.strip() if param else "")
+            if str(text or "").startswith(config.NEVER_READ_SITE_RESULT):
+                self.last_result_text = config.NEVER_READ_SITE_RESULT
+                return False
             self.last_result_text = (text or "")[:_RESULT_MEMORY_CHARS]
             return True
         except Exception as e:

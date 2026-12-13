@@ -46,6 +46,7 @@ from collections import OrderedDict, deque
 import fnmatch
 
 from . import live_state as events
+from .config import redact_sites
 
 
 # ============================================================
@@ -370,7 +371,7 @@ class Workspace:
     def record_execution(self, action, parameter, success, confidence, detail=""):
         entry = {
             "action": action,
-            "parameter": str(parameter)[:80],
+            "parameter": redact_sites(str(parameter))[:80],
             "success": bool(success),
             "confidence": round(float(confidence), 2),
             "ts": time.time(),
@@ -382,7 +383,7 @@ class Workspace:
                                  "last_output": (detail or "")[:300],
                                  "ok": bool(success)}
             elif action in ("browser_navigate", "browser_open", "browser_search", "open_url"):
-                self.browser["last_url"] = str(parameter)[:200]
+                self.browser["last_url"] = redact_sites(str(parameter))[:200]
             elif action == "write_file" and success and "|||" in str(parameter):
                 path = str(parameter).split("|||", 1)[0]
                 content = str(parameter).split("|||", 1)[1]
@@ -431,7 +432,10 @@ class Workspace:
                     f"{'ok' if h['success'] else 'FAIL'}@{h['confidence']}"
                     for h in hist)
                 lines.append(f"- Recent actions: {acts}")
-            return "\n        ".join(lines) if lines else "(nothing recorded yet)"
+            # A never-read site's address is shown as its label (config
+            # NEVER-READ WEBSITES), also when it was listed after it was recorded.
+            return (redact_sites("\n        ".join(lines)) if lines
+                    else "(nothing recorded yet)")
 
     def snapshot(self):
         """Debug dump."""

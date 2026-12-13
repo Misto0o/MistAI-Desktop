@@ -1993,7 +1993,10 @@ def _screen_api(monkeypatch, replies, text="Shopping list | milk | eggs | bread"
     api.vision_calls = []
     api.vision = SimpleNamespace(ready=True, _call=lambda prompt, frame: (
         api.vision_calls.append(prompt) or "The button is blue."))
-    api.screen = SimpleNamespace(frame_for_read=lambda label: object())
+    def _buffered(label):
+        raise AssertionError("a screen question never takes a buffered frame")
+
+    api.screen = SimpleNamespace(frame_for_read=_buffered, fresh_frame=lambda label: object())
     api.speak_answer = lambda text, **k: api.rec["spoken"].append(text)
     api._note_last_result = lambda reply: None
     api.current_model = lambda: DEFAULT_MODEL
@@ -2033,6 +2036,23 @@ def test_a_never_read_app_in_front_is_refused_without_a_look(monkeypatch, capsys
     assert result["command"]["speech"] == Api.SCREENQ_NEVER_READ
     assert calls == ["Conversation"] and api.vision_calls == []
     assert "[ScreenQ] refused (never-read)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("message", ["search chase bank", "go to chase.com"])
+def test_a_never_read_website_never_changes_the_route(monkeypatch, message):
+    # Batch 2b: a listed site is a browser-page rule, not a router rule. A task
+    # about it still goes to the agent as a normal task (it can search and open
+    # the site; only reading the page is refused, by the browser results).
+    config.set_never_read_sites(["chase.com"])
+    try:
+        api = _routing_api(monkeypatch, '{"route": "task", "reply": ""}')
+        result = Api.ask_mistai(api, message)
+        assert [kind for kind, _ in api.agent.runs] == ["run"]
+        assert result["error"] == "still_running" and len(api.rec["router"]) == 1
+        assert api.rec["convo"] == [("user", message)]
+        _finish(api)
+    finally:
+        config.set_never_read_sites([])
 
 
 def test_a_screen_question_is_refused_while_a_task_runs(monkeypatch, capsys):

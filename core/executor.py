@@ -664,9 +664,10 @@ class Executor:
 
     def _audit(self, res, decision, outcome):
         try:
-            from .config import NEVER_READ_AUDIT, never_read, scrub_outbound
+            from .config import (NEVER_READ_AUDIT, never_read, never_read_label, redact_sites,
+                                 scrub_outbound)
 
-            args = str(res.parameter or "")
+            args = redact_sites(str(res.parameter or ""))
             if getattr(decision, "password", False):
                 args = f"<{len(args)} chars typed into a password field>"
             else:
@@ -677,13 +678,17 @@ class Executor:
                 try:
                     snap = self.api.live.snapshot
                     window = snap.get("foreground_window", "") or ""
-                    if never_read(snap.get("foreground_hwnd") or 0):
-                        window = NEVER_READ_AUDIT
+                    hwnd = snap.get("foreground_hwnd") or 0
+                    if never_read(hwnd):
+                        label = never_read_label(hwnd)
+                        window = label if label.startswith("[never-read site") else NEVER_READ_AUDIT
                 except Exception:
                     window = ""
             if window.startswith("[never-read app") or window == NEVER_READ_AUDIT:
                 window = NEVER_READ_AUDIT           # never a title or a control name
                 control = NEVER_READ_AUDIT if control else ""
+            elif window.startswith("[never-read site"):
+                control = window if control else ""     # the site's label, host only
             if outcome in ("allow", "approved"):
                 result = "ok" if res.success else "failed"
                 # It ran, but its own check could not confirm the effect (open_url).
@@ -694,7 +699,7 @@ class Executor:
             audit.record(
                 res.action, args, result, window=window,
                 control=control,
-                detail=scrub_outbound(res.detail or "")[0],
+                detail=redact_sites(scrub_outbound(res.detail or "")[0]),
                 guard={"decision": outcome, "reason": getattr(decision, "reason", ""),
                        "what": getattr(decision, "what", ""),
                        "protected": getattr(decision, "protected", "")},

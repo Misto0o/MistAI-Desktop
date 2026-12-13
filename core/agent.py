@@ -22,6 +22,8 @@ from .config import (
     NEVER_READ_RESULT,
     never_read,
     never_read_label,
+    never_read_result,
+    redact_sites,
     page_problem,
     page_problem_message,
     page_problem_stops,
@@ -1281,8 +1283,10 @@ class LastResult:
             items = answer_items(answer)
             if not items and listing:
                 items = (listing_items if listing[0] == "list" else path_items)(listing[1])
-            self._answer = answer[:LAST_ANSWER_MAX_CHARS]
-            self._items = items
+            # A never-read site's address is kept as its label only (config
+            # NEVER-READ WEBSITES).
+            self._answer = redact_sites(answer)[:LAST_ANSWER_MAX_CHARS]
+            self._items = [redact_sites(i) for i in items]
             self._at = self._clock()
 
     def _fresh(self):
@@ -2062,7 +2066,7 @@ class AgentLoop:
             got, label = check
             if got == "mismatch":
                 return "mismatch"
-            if got == "unconfirmed" and label in ("unreadable", "timeout"):
+            if got == "unconfirmed" and label in ("unreadable", "timeout", "never-read"):
                 return "unconfirmed"
             return None
         if success and action in PAGE_READ_ACTIONS:
@@ -4037,6 +4041,12 @@ class AgentLoop:
         """The context line when the window in front belongs to a never-read
         app: its label, Open apps and NEVER_READ_RESULT; nothing is read or
         captured. "" otherwise. Never raises."""
+        refresh = getattr(self.api, "_refresh_site_state", None)
+        if callable(refresh):
+            try:
+                refresh()                      # MistAI's browser page checked fresh
+            except Exception:
+                pass
         try:
             hwnd = window_events.foreground_for_reading()[0]
             if not never_read(hwnd):
@@ -4046,8 +4056,8 @@ class AgentLoop:
         except Exception:
             return ""
         print("  [Screen] never-read app in front: not read, no vision")
-        return (f"Window: {never_read_label(hwnd)} | Open apps: {apps} | {NEVER_READ_RESULT} "
-                "(No screenshot was taken.)")
+        return (f"Window: {never_read_label(hwnd)} | Open apps: {apps} | "
+                f"{never_read_result(hwnd)} (No screenshot was taken.)")
 
     def _uia_summary_within(self, budget):
         """_uia_summary(), or None if it takes longer than ``budget`` seconds."""
@@ -4143,6 +4153,9 @@ class AgentLoop:
             cap = CONVO_LAST_MIST_CHARS if i == newest_mist else max_chars
             lines.append(f"    {'User' if r == 'user' else 'Mist'}: "
                          + (m if len(m) <= cap else m[:cap] + "..."))
+        # A never-read site's address becomes its label (config NEVER-READ WEBSITES).
+        lines = [redact_sites(x) for x in lines]
+        items = redact_sites(items)
         while lines and (len(CONVO_HEADER) + sum(len(x) + 1 for x in lines) + len(items)
                          > CONVO_BLOCK_MAX):
             lines.pop(0)

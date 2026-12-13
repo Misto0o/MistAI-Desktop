@@ -37,6 +37,11 @@ Read [Limits](#limits) before trusting it with anything important.
 - **Never-read apps.** Settings > Privacy & Data > Never-read apps lists apps
   (by process name, up to 30; empty by default) whose windows Mist never
   reads or screenshots, for questions and tasks alike.
+- **Never-read websites.** Settings > Privacy & Data > Never-read websites
+  lists sites (a domain or a pasted link, up to 30; empty by default). While
+  Mist's own browser is on one of them (the site or a subdomain), Mist can
+  open it and move around, but never reads, lists or screenshots the page:
+  it says "I can open it but not see it; you take it from here."
 - **Follow-ups.** Mist keeps its last answer and the items it listed for 15
   minutes (in memory only), so "make it shorter" or "open the second one"
   work.
@@ -76,8 +81,12 @@ Read [Limits](#limits) before trusting it with anything important.
 - **It can be wrong.** Vision can misread the screen, clicks can land on the
   wrong control, and the model can misunderstand. The safety gates below
   catch the irreversible cases; they don't make every step correct.
-- **Never-read apps are whole apps.** A website can only be kept out by
-  listing the whole browser. Mist can still type into a never-read app when
+- **Never-read apps are whole apps; never-read websites are Mist's browser
+  only.** A website is checked by its address only in Mist's own browser;
+  your own browser (Firefox, Chrome, Edge) can only be kept out by listing
+  the whole browser as an app. On a never-read site Mist won't click links
+  or fill forms (finding them would mean reading the page). Mist can still
+  type into a never-read app or site when
   you ask, but can't check what happened (it says so), and clicks there work
   by coordinates only. The safety check for delete/discard dialogs still
   reads their button names on this PC; they are never sent, saved or logged.
@@ -119,9 +128,11 @@ Read [Limits](#limits) before trusting it with anything important.
   screen, Mist reads the window's text or sends a screenshot to its vision
   service (Cohere). Apps on your never-read list are blacked out of every
   screenshot and are never read, by questions or by tasks. Mist can still
-  type into them when you ask it to, but cannot check what happened. A
-  website inside a browser can only be excluded by listing the whole
-  browser.
+  type into them when you ask it to, but cannot check what happened. Sites
+  on your never-read websites list are blacked out and never read while
+  Mist's own browser shows them; their addresses appear in prompts, the
+  audit trail and follow-ups only as "[never-read site: <host>]". A website
+  in your own browser can only be excluded by listing the whole browser.
 
 ## Setup
 

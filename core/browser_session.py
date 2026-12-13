@@ -92,7 +92,13 @@ try:
 except ImportError:
     COOKIE_IMPORT_AVAILABLE = False
 
-from .config import SPARSE_PAGE_CHARS, verbose_logs
+from .config import (SPARSE_PAGE_CHARS, verbose_logs, NEVER_READ_SITE_RESULT, browser_site,
+                     never_read_site_label, never_read_sites, set_browser_page, site_match)
+
+# config NEVER-READ WEBSITES: while the worker waits for work it re-reads the
+# page address this often (only with a never-read websites list), so a page
+# the user navigated to by hand is known within about a second.
+IDLE_URL_POLL_S = 1.0
 
 
 # ============================================================
@@ -1643,6 +1649,65 @@ class BrowserSession:
             page.on("request", lambda r: self._request_started(page, r))
             page.on("requestfinished", self._request_done)
             page.on("requestfailed", self._request_done)
+            page.on("framenavigated", lambda fr: self._on_frame_nav(page, fr))
+        except Exception:
+            pass
+
+    # -- Never-read websites (config NEVER-READ WEBSITES) -------------------
+    def _on_frame_nav(self, page, frame):
+        """Worker thread: a main-frame navigation (a redirect included) of the
+        current page publishes its new address at once."""
+        try:
+            if page is self._page and frame.parent_frame is None:
+                set_browser_page(frame.url or "")
+        except Exception:
+            pass
+
+    def _nr(self, page=None):
+        """Worker thread: the never-read site entry the page is on now (its
+        address read fresh and published), else "". Unknown = the last
+        published state."""
+        page = page if page is not None else self._page
+        try:
+            url = (page.url or "") if page is not None else ""
+        except Exception:
+            return browser_site()
+        set_browser_page(url)
+        return site_match(url)
+
+    def _guarded(self, read, refusal):
+        """Worker thread: read() unless the page is on a never-read site,
+        checked before and again after the read (a redirect meanwhile); then
+        refusal(entry) instead, and nothing read is returned."""
+        entry = self._nr()
+        if entry:
+            return refusal(entry)
+        got = read()
+        entry = self._nr()
+        return refusal(entry) if entry else got
+
+    def never_read_site(self):
+        """The never-read site entry MistAI's browser page is on now ("" =
+        none, no list, or no browser; never starts it). A failed check gives
+        the last published state."""
+        if not never_read_sites() or not self.running:
+            return ""
+        try:
+            return self._call(self._nr, timeout=3)
+        except Exception:
+            return browser_site()
+
+    def _idle_url_check(self, gen):
+        """Worker thread, while idle with a never-read websites list: let
+        Playwright deliver pending events, then publish the page address."""
+        if not never_read_sites() or gen != self._gen or self._page is None:
+            return
+        try:
+            self._page.wait_for_timeout(1)
+        except Exception:
+            pass
+        try:
+            self._nr()
         except Exception:
             pass
 
@@ -1688,6 +1753,7 @@ class BrowserSession:
             self.closed_reason = reason
             self._closed_at = time.monotonic()
             print(f"[Browser] the browser went away ({reason}; not closed by MistAI)")
+            set_browser_page("")
 
     # Firefox preferences of MistAI's browser. None of them hides that the
     # browser is automated (no navigator.webdriver or user-agent changes):
@@ -1764,7 +1830,11 @@ class BrowserSession:
                           f"{self._phase_s.get(slow, 0.0):.2f}s")
 
                 while True:
-                    item = q.get()
+                    try:
+                        item = q.get(timeout=IDLE_URL_POLL_S)
+                    except queue.Empty:
+                        self._idle_url_check(gen)
+                        continue
                     if item is None:  # shutdown sentinel
                         break
                     fn, result_q = item
@@ -1828,7 +1898,13 @@ class BrowserSession:
 
         def run():
             self._ensure_page()
-            return fn()
+            try:
+                return fn()
+            finally:
+                try:
+                    self._nr()               # config NEVER-READ WEBSITES: after every action
+                except Exception:
+                    pass
 
         self._req_q.put((run, result_q))
         try:
@@ -1982,8 +2058,9 @@ class BrowserSession:
             if name is not None:
                 print("[Browser] navigation started a download")
                 self.last_nav_download = name
-                self.last_url = page.url
-                return page.url, ""
+                entry = self._nr(page)
+                self.last_url = never_read_site_label(entry) if entry else page.url
+                return self.last_url, ""
             if stopped:
                 print(f"[Browser] navigation still loading after {NAV_TIMEOUT_MS // 1000}s "
                       "-- stopped the pending load")
@@ -1995,6 +2072,10 @@ class BrowserSession:
             self.last_nav_still_loading = stopped or still_loading(verdict)
             print(f"[Browser] page ready in {time.monotonic() - t0:.2f}s "
                   f"({'stopped' if stopped else verdict})")
+            entry = self._nr(page)
+            if entry:                             # config NEVER-READ WEBSITES: no address or title
+                self.last_url = never_read_site_label(entry)
+                return self.last_url, ""
             self.last_url = page.url
             try:
                 title = page.title()
@@ -2010,7 +2091,9 @@ class BrowserSession:
         """Real DOM text of the page (or a CSS selector)."""
 
         def _do():
-            return self._page.inner_text(selector or "body", timeout=TEXT_TIMEOUT_MS)
+            return self._guarded(
+                lambda: self._page.inner_text(selector or "body", timeout=TEXT_TIMEOUT_MS),
+                lambda _e: NEVER_READ_SITE_RESULT)
 
         return self._call(_do)
 
@@ -2030,8 +2113,10 @@ class BrowserSession:
             url = self._page.url or ""
             if not url or url == "about:blank":
                 return None
-            return self._page.title(), self._page.inner_text(
-                "body", timeout=int(timeout * 1000))
+            return self._guarded(
+                lambda: (self._page.title(), self._page.inner_text(
+                    "body", timeout=int(timeout * 1000))),
+                lambda e: (never_read_site_label(e), NEVER_READ_SITE_RESULT))
 
         return self._call(_do, timeout=timeout + 0.5)
 
@@ -2077,7 +2162,11 @@ class BrowserSession:
             url = self._page.url or ""
             if not url or url == "about:blank":
                 return None
-            return json.loads(self._page.evaluate(self._MAIN_TEXT_JS, self.MAIN_TEXT_MAX))
+            return self._guarded(
+                lambda: json.loads(self._page.evaluate(self._MAIN_TEXT_JS, self.MAIN_TEXT_MAX)),
+                lambda e: {"title": never_read_site_label(e), "src": "body",
+                           "text": NEVER_READ_SITE_RESULT, "total": len(NEVER_READ_SITE_RESULT),
+                           "body": len(NEVER_READ_SITE_RESULT), "never_read": True})
 
         return self._call(_do, timeout=timeout + 0.5)
 
@@ -2116,7 +2205,7 @@ class BrowserSession:
         def _do():
             page = self._page
             url = page.url or ""
-            if not url or url == "about:blank":
+            if not url or url == "about:blank" or self._nr(page):
                 return None
             got = _read(page, url)
             t0 = time.monotonic()
@@ -2127,7 +2216,7 @@ class BrowserSession:
             if got and got[0] == "incomplete":
                 print(f"[Browser] page still showing placeholders after "
                       f"{time.monotonic() - t0:.1f}s")
-            return got
+            return None if self._nr(page) else got
 
         try:
             got = self._call(_do, timeout=timeout + self.INCOMPLETE_WAIT_S + 1.0)
@@ -2155,13 +2244,15 @@ class BrowserSession:
 
         def _do():
             page = self._page
-            if not (page.url or "") or page.url == "about:blank":
+            if not (page.url or "") or page.url == "about:blank" or self._nr(page):
                 return None
             a = page.evaluate(_MEDIA_JS)
             if not a or not a.get("videos"):
                 return {"videos": 0}
             page.wait_for_timeout(int(gap * 1000))
             b = page.evaluate(_MEDIA_JS) or a
+            if self._nr(page):
+                return None
             adv = round(float(b.get("t") or 0) - float(a.get("t") or 0), 2)
             return {"videos": int(b.get("videos") or 0), "paused": bool(b.get("paused")),
                     "ended": bool(b.get("ended")), "rs": int(b.get("rs") or 0),
@@ -2194,6 +2285,8 @@ class BrowserSession:
 
         def _do():
             page = self._page
+            if self._nr(page):
+                return None
             host = (urlsplit(page.url or "").hostname or "").lower()
             if not any(host == h or host.endswith("." + h) for h in self.SIGNED_IN_HOSTS):
                 return None
@@ -2405,6 +2498,9 @@ class BrowserSession:
             page = self._page
             if (page.url or "about:blank") == "about:blank":
                 return ""
+            if self._nr(page):
+                self._refs, self._entries = {}, []
+                return NEVER_READ_SITE_RESULT
             loading = self.last_nav_still_loading if still_loading is None else still_loading
             groups, unreadable, _ = self._collect()
             sparse = self._is_sparse(page, groups)
@@ -2434,6 +2530,9 @@ class BrowserSession:
                 kind, message = self._empty_diagnosis(page, unreadable, loading, listed)
                 if kind != "small":
                     text += "\n" + message
+            if self._nr(page):                      # it moved to a never-read site meanwhile
+                self._refs, self._entries = {}, []
+                return NEVER_READ_SITE_RESULT
             return text
 
         return self._call(_do, timeout=ELEMENTS_TIMEOUT + EMPTY_WAIT_S)
@@ -2675,6 +2774,19 @@ class BrowserSession:
         that could not be reopened."""
 
         def _do():
+            if self._nr():
+                return {"ok": False, "changed": False, "never_read": True,
+                        "message": NEVER_READ_SITE_RESULT + " (Finding what to click would "
+                        "mean reading the page, so nothing was clicked.)"}
+            res = _click()
+            entry = self._nr()
+            if entry and isinstance(res, dict):      # the click led to a never-read site
+                return {"ok": bool(res.get("ok")), "changed": True, "never_read": True,
+                        "message": (f"Clicked; the page is now {never_read_site_label(entry)}. "
+                                    + NEVER_READ_SITE_RESULT)}
+            return res
+
+        def _click():
             if ref is not None:
                 got = self._locate_ref(int(ref))
                 if isinstance(got, str):
@@ -2718,6 +2830,9 @@ class BrowserSession:
         (FillError) naming the closest fields of the list; no 6 s waits."""
 
         def _do():
+            if self._nr():
+                raise FillError(NEVER_READ_SITE_RESULT + " (Finding the field would mean "
+                                "reading the page, so nothing was typed.)")
             key = str(field).strip().lstrip("[#").rstrip("]").strip()
             entries = None
             if key.isdigit():
@@ -2851,7 +2966,8 @@ class BrowserSession:
             return None
 
         def _do():
-            return self._page.evaluate(self._LINK_BOXES_JS, [selector, n])
+            return self._guarded(lambda: self._page.evaluate(self._LINK_BOXES_JS, [selector, n]),
+                                 lambda _e: None)
 
         return self._call(_do, timeout=2)
 
@@ -2956,3 +3072,4 @@ class BrowserSession:
             self._dead = False
             self._closed_at = 0.0
             self._reset_page_state()
+            set_browser_page("")

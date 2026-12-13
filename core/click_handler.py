@@ -2335,6 +2335,17 @@ def read_focused_text(budget=TYPE_CHECK_BUDGET_S, uia=None):
     return box.get("r") or {"why": "timeout"}
 
 
+def never_read_type_sentence(typed, site=False):
+    """The TYPE CHECK sentence for text typed into a never-read app's window
+    or MistAI's browser on a never-read site: typed, but never read back, so
+    unverified (the final answer must say so)."""
+    n = len(_norm_typed(typed))
+    where = ("MistAI's browser, on a site on the user's never-read list" if site
+             else "a window of an app on the user's never-read list")
+    return (f"TYPE CHECK: typed {n} chars into {where}; it cannot be read back, so it is "
+            "UNVERIFIED that the text landed. Say it is unverified.")
+
+
 def type_check_verdict(before, after, typed, replaced):
     """(state, label, sentence) for text typed into a field.
     before/after: read_focused_text results; typed: the text sent;
@@ -2346,10 +2357,7 @@ def type_check_verdict(before, after, typed, replaced):
     if text is None:
         why = after.get("why") or "unreadable"
         if why == "never-read":
-            return ("unconfirmed", why,
-                    f"TYPE CHECK: typed {n} chars into a window of an app on the user's "
-                    "never-read list; it is never read back, so it could not be confirmed "
-                    "that the text landed. Say so.")
+            return ("unconfirmed", why, never_read_type_sentence(typed))
         return ("unconfirmed", why,
                 f"TYPE CHECK: typed {n} chars, but the text field could not be read back "
                 f"({why.replace('-', ' ')}), so it could not be confirmed that the text landed.")

@@ -40,6 +40,7 @@
 #   33. RESOLVE VIDEO (NO CLICK)
 #   34. GOOGLE SIGN-IN GUIDANCE
 #   35. BROWSER RECOVERY, FAILURE CATEGORIES AND SPARSE PAGES
+#   36. NEVER-READ WEBSITES (LIVE FIXTURE)
 # ============================================================
 
 """browser_search engines and fallback, search/process matching and timing."""
@@ -1973,6 +1974,8 @@ def test_live_a_fresh_profile_keeps_site_storage_working(live):
 FIXTURE_PAGES = {
     "/links.html": "<title>Links</title><main><a href='/a.html'>Alpha page</a> "
                    "<a href='/b.html'>Beta page</a></main>",
+    "/go-other.html": "<title>Hop</title><main>Moving on</main><script>setTimeout(()=>"
+                      "{location.href='{other}/a.html'},300)</script>",
     "/a.html": "<title>Alpha</title><main><h1>Alpha</h1><a href='/links.html'>Back to links</a></main>",
     "/b.html": "<title>Beta</title><main><h1>Beta</h1><p>Beta body text for reading.</p></main>",
     "/dupes.html": "<title>Dupes</title><main><a href='/a.html'>Read more</a> "
@@ -3456,4 +3459,41 @@ def test_an_empty_list_on_a_tiny_page_waits_one_short_retry():
         session, waits = _br_session(text_len=text_len)
         session.elements_text()
         assert waits == [_br_bs.EMPTY_WAIT_S]
+
+
+# ============================================================
+# NEVER-READ WEBSITES (LIVE FIXTURE)
+# ============================================================
+
+# config NEVER-READ WEBSITES with Playwright's headless Firefox and the local
+# fixture site: "localhost" (the fixture's other host) is put on the list
+# directly (the Settings list refuses localhost), so 127.0.0.1 stays readable.
+
+def test_live_never_read_site_is_published_on_navigation_and_while_idle(live, monkeypatch):
+    import time
+
+    import core.config as cfg
+
+    monkeypatch.setitem(cfg._never_read_state, "sites", ("localhost",))
+    other = live.base.replace("127.0.0.1", "localhost")
+    try:
+        live.navigate(live.base + "/a.html")
+        assert cfg.browser_site() == "" and "Alpha" in live.get_text()
+        url, title = live.navigate(other + "/a.html")
+        assert url == "[never-read site: localhost]" and title == ""
+        assert cfg.browser_site() == "localhost" and live.never_read_site() == "localhost"
+        assert live.get_text() == cfg.NEVER_READ_SITE_RESULT
+        assert live.elements_text() == cfg.NEVER_READ_SITE_RESULT
+        live.navigate(live.base + "/links.html")
+        assert cfg.browser_site() == ""
+        # The page moves itself (a script redirect) while MistAI's worker is idle:
+        # the idle poll publishes it within about a second, with no call made.
+        live.navigate(live.base + "/go-other.html")
+        deadline = time.monotonic() + 5
+        while cfg.browser_site() != "localhost" and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert cfg.browser_site() == "localhost"
+    finally:
+        live.navigate(live.base + "/links.html")
+        cfg.set_browser_page("")
 

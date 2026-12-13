@@ -164,6 +164,20 @@ class WindowWatch:
               f"{age}, older than the last action")
         return fresh
 
+    def fresh_frame(self, label="screen question"):
+        """Always a new (masked) capture, never the buffered frame: screen
+        questions ask about the screen as it is now (a log once showed a
+        "buffered frame 136.76s old" there). None if the capture fails."""
+        t0 = time.monotonic()
+        try:
+            fresh = self._capture()
+        except Exception as e:
+            print(f"[Frame] {label}: fresh capture failed ({type(e).__name__})")
+            return None
+        print(f"[Frame] {label}: fresh capture ({(time.monotonic() - t0) * 1000:.0f}ms), "
+              "never buffered")
+        return fresh
+
     @property
     def cv_frame(self):
         """A fresh capture as an OpenCV BGR array (the OCR's last fallback)."""

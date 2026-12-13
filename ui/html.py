@@ -216,8 +216,8 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .facts-input{min-height:180px;resize:vertical;line-height:1.5;margin-bottom:8px}
 #neverReadModal{z-index:1001}
 #neverReadModal .modal-content{max-width:480px}
-.neverread-open{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:.78em;margin:0 0 10px}
-.neverread-open label{display:flex;align-items:center;gap:6px;cursor:pointer}
+#neverReadSitesModal{z-index:1001}
+#neverReadSitesModal .modal-content{max-width:480px}
 .neverread-add{display:flex;gap:10px;margin:0 0 8px}
 
 /* Shared states: one keyboard focus ring for everything focusable, the app
@@ -506,6 +506,10 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
             <div class="set-text"><span class="set-name">Never-read apps</span><span class="set-hint">Mist never reads or screenshots these apps' windows.</span><span class="card-note" id="neverread-note" role="status"></span></div>
             <button class="btn-cancel set-btn" id="btn-neverread-edit">Edit list</button>
           </div>
+          <div class="set-row" data-label="Never-read websites sites domains privacy browser">
+            <div class="set-text"><span class="set-name">Never-read websites</span><span class="set-hint">Mist's own browser won't read these sites; your browser can't be checked.</span><span class="card-note" id="neverreadsites-note" role="status"></span></div>
+            <button class="btn-cancel set-btn" id="btn-neverreadsites-edit">Edit list</button>
+          </div>
           <h3 class="set-group">Logs</h3>
           <div class="set-row" data-label="Save run logs">
             <div class="set-text"><span class="set-name">Save run logs</span><span class="set-hint">Keeps the last 10 runs' console on this PC to share.</span><span class="card-note" id="runlog-note" role="status"></span></div>
@@ -563,21 +567,38 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
   </div>
 </div>
 
-<!-- NEVER-READ APPS POPUP (over Settings): the list (Remove per entry), the
-     apps open now to tick, and a name box; Save sends the whole list to
-     Api.set_never_read_apps; Esc or Cancel closes without saving. -->
+<!-- NEVER-READ APPS POPUP (over Settings): the list (Remove per entry) and
+     a name box; Save sends the whole list to Api.set_never_read_apps; Esc or
+     Cancel closes without saving. -->
 <div class="modal" id="neverReadModal">
   <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="neverread-title">
     <div class="modal-title" id="neverread-title">NEVER-READ APPS</div>
-    <span class="set-help">Mist never reads or screenshots these apps' windows, for questions or tasks. It can still type into them when you ask, but can't check the result. A website can only be kept out by listing the whole browser.</span>
+    <span class="set-help">Mist never reads or screenshots these apps' windows, for questions or tasks. It can still type into them when you ask, but can't check the result. Your own browser's pages can only be kept out by listing the whole browser; Mist's own browser has a separate Never-read websites list.</span>
     <ul class="set-list" id="neverread-list" aria-label="Never-read apps"></ul>
-    <span class="set-help" id="neverread-open-label">Open now (tick to add):</span>
-    <div class="neverread-open" id="neverread-open" role="group" aria-labelledby="neverread-open-label"></div>
     <div class="neverread-add"><input class="modal-input set-input" id="neverread-input" maxlength="60" placeholder="App name, e.g. signal" aria-label="App name to add" autocomplete="off"/><button class="btn-cancel set-btn" id="btn-neverread-add">Add</button></div>
+    <span class="set-help" id="neverread-hint">Blocking an app Mist works in (an editor, File Explorer, a terminal) means Mist can't see it at all.</span>
     <div class="card-note" id="neverread-popup-note" role="status"></div>
     <div class="modal-buttons">
       <button class="btn-save" id="btn-neverread-save">Save</button>
       <button class="btn-cancel" id="btn-neverread-cancel">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- NEVER-READ WEBSITES POPUP (over Settings): the list (Remove per entry)
+     and a box for a domain or a pasted link (Api.normalize_never_read_site
+     turns it into its host); Save sends the whole list to
+     Api.set_never_read_sites; Esc or Cancel closes without saving. -->
+<div class="modal" id="neverReadSitesModal">
+  <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="neverreadsites-title">
+    <div class="modal-title" id="neverreadsites-title">NEVER-READ WEBSITES</div>
+    <span class="set-help">Mist can open these sites in its own browser but never reads, lists or screenshots them, and subdomains count too; you take it from there. Only Mist's own browser is checked by address: your own browser (Firefox, Chrome, Edge) can't be checked by URL, so to keep it out, list the whole browser under Never-read apps.</span>
+    <ul class="set-list" id="neverreadsites-list" aria-label="Never-read websites"></ul>
+    <div class="neverread-add"><input class="modal-input set-input" id="neverreadsites-input" maxlength="300" placeholder="example.com, or paste a link" aria-label="Website to add" autocomplete="off"/><button class="btn-cancel set-btn" id="btn-neverreadsites-add">Add</button></div>
+    <div class="card-note" id="neverreadsites-popup-note" role="status"></div>
+    <div class="modal-buttons">
+      <button class="btn-save" id="btn-neverreadsites-save">Save</button>
+      <button class="btn-cancel" id="btn-neverreadsites-cancel">Cancel</button>
     </div>
   </div>
 </div>
@@ -1042,8 +1063,8 @@ function trapSettingsTab(e){
 // the Talk shortcut takes every key first); Enter in the key field saves it.
 window.addEventListener('keydown',e=>{
   if(talkCapturing){captureTalkKey(e);return;}
-  if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else closeAPIModal();}
-  else if(e.key==='Tab'&&apiModal.classList.contains('open')&&!factsOpen()&&!neverReadOpen())trapSettingsTab(e);
+  if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else if(neverReadSitesOpen())closeNeverReadSites();else closeAPIModal();}
+  else if(e.key==='Tab'&&apiModal.classList.contains('open')&&!factsOpen()&&!neverReadOpen()&&!neverReadSitesOpen())trapSettingsTab(e);
   else if(e.key==='Enter'&&e.target&&e.target.id==='apiKeyInput')saveAPIKey();
   else keyClick(e);
 });
@@ -1637,17 +1658,16 @@ btnFactsSave.onclick=async()=>{
 };
 
 // PRIVACY & DATA > NEVER-READ APPS (config NEVER-READ APPS): a popup over
-// Settings. It edits a draft of the list (Remove per entry, the apps open now
-// as checkboxes, a name box); Save sends the whole draft to
+// Settings. It edits a draft of the list (Remove per entry, a name box); Save sends the whole draft to
 // Api.set_never_read_apps, which validates it (process names, 30 at most)
 // and saves it; a refusal keeps the popup open with the reason. Esc or Cancel
 // closes without saving; Tab stays inside; focus returns to "Edit list".
 const neverReadModal=document.getElementById('neverReadModal'),neverReadList=document.getElementById('neverread-list');
-const neverReadOpenBox=document.getElementById('neverread-open'),neverReadInput=document.getElementById('neverread-input');
+const neverReadInput=document.getElementById('neverread-input');
 const neverReadNote=document.getElementById('neverread-note'),neverReadPopupNote=document.getElementById('neverread-popup-note');
 const btnNeverReadEdit=document.getElementById('btn-neverread-edit'),btnNeverReadAdd=document.getElementById('btn-neverread-add');
 const btnNeverReadSave=document.getElementById('btn-neverread-save'),btnNeverReadCancel=document.getElementById('btn-neverread-cancel');
-let neverReadDraft=[],neverReadOpenApps=[],neverReadMax=30,neverReadSaving=false;
+let neverReadDraft=[],neverReadMax=30,neverReadSaving=false;
 function neverReadOpen(){return !!neverReadModal&&neverReadModal.classList.contains('open');}
 function neverReadKey(name){return String(name||'').toLowerCase().replace(/\\.exe$/,'').replace(/[^a-z0-9+]/g,'');}
 function neverReadHas(name){const k=neverReadKey(name);return neverReadDraft.some(a=>neverReadKey(a)===k);}
@@ -1659,6 +1679,8 @@ function showNeverReadCount(apps){
 async function loadNeverRead(){
   try{const r=await pywebview.api.get_never_read_apps();showNeverReadCount(r&&r.apps);}
   catch(e){console.error('[neverread] could not load:',(e&&e.name)||'error');}
+  try{const r=await pywebview.api.get_never_read_sites();showNeverReadSitesCount(r&&r.sites);}
+  catch(e){console.error('[neverreadsites] could not load:',(e&&e.name)||'error');}
 }
 function renderNeverRead(){
   neverReadList.textContent='';
@@ -1671,18 +1693,6 @@ function renderNeverRead(){
     li.appendChild(label);li.appendChild(del);neverReadList.appendChild(li);
   }
   if(!neverReadDraft.length){const li=document.createElement('li');li.textContent='No apps yet.';neverReadList.appendChild(li);}
-  neverReadOpenBox.textContent='';
-  for(const name of neverReadOpenApps){
-    const lab=document.createElement('label');
-    const box=document.createElement('input');box.type='checkbox';box.checked=neverReadHas(name);
-    box.onchange=()=>{
-      if(box.checked&&!neverReadHas(name))neverReadDraft.push(String(name));
-      if(!box.checked)neverReadDraft=neverReadDraft.filter(a=>neverReadKey(a)!==neverReadKey(name));
-      renderNeverRead();
-    };
-    lab.appendChild(box);lab.appendChild(document.createTextNode(String(name)));neverReadOpenBox.appendChild(lab);
-  }
-  if(!neverReadOpenApps.length)neverReadOpenBox.textContent='No other apps are open.';
 }
 function neverReadMessage(text,error){neverReadPopupNote.textContent=text||'';neverReadPopupNote.className=error?'card-note error':'card-note';}
 async function openNeverRead(){
@@ -1691,7 +1701,6 @@ async function openNeverRead(){
   try{r=await pywebview.api.get_never_read_apps();}
   catch(e){console.error('[neverread] could not load:',(e&&e.name)||'error');}
   neverReadDraft=(r&&Array.isArray(r.apps))?r.apps.map(String):[];
-  neverReadOpenApps=(r&&Array.isArray(r.open_apps))?r.open_apps.map(String):[];
   neverReadMax=(r&&Number(r.max))||30;
   neverReadInput.value='';neverReadMessage('',false);
   renderNeverRead();
@@ -1736,6 +1745,91 @@ btnNeverReadSave.onclick=async()=>{
     console.error('[neverread] save failed:',(e&&e.name)||'error');
     neverReadMessage('Could not save the list.',true);
   }finally{neverReadSaving=false;btnNeverReadSave.disabled=false;}
+};
+// NEVER-READ WEBSITES POPUP: the same shape as the apps popup. Add turns a
+// typed domain or a pasted link into its host (Api.normalize_never_read_site,
+// nothing saved); Save sends the whole draft to Api.set_never_read_sites
+// (validated, 30 at most); a refusal keeps the popup open with the reason.
+const neverReadSitesModal=document.getElementById('neverReadSitesModal'),neverReadSitesList=document.getElementById('neverreadsites-list');
+const neverReadSitesInput=document.getElementById('neverreadsites-input'),neverReadSitesNote=document.getElementById('neverreadsites-note');
+const neverReadSitesPopupNote=document.getElementById('neverreadsites-popup-note');
+const btnNeverReadSitesEdit=document.getElementById('btn-neverreadsites-edit'),btnNeverReadSitesAdd=document.getElementById('btn-neverreadsites-add');
+const btnNeverReadSitesSave=document.getElementById('btn-neverreadsites-save'),btnNeverReadSitesCancel=document.getElementById('btn-neverreadsites-cancel');
+let neverReadSitesDraft=[],neverReadSitesMax=30,neverReadSitesSaving=false;
+function neverReadSitesOpen(){return !!neverReadSitesModal&&neverReadSitesModal.classList.contains('open');}
+function showNeverReadSitesCount(sites){
+  const n=Array.isArray(sites)?sites.length:0;
+  neverReadSitesNote.textContent=n?(n+(n===1?' site is':' sites are')+' on the list.'):'The list is empty.';
+  neverReadSitesNote.className='card-note';
+}
+function neverReadSitesMessage(text,error){neverReadSitesPopupNote.textContent=text||'';neverReadSitesPopupNote.className=error?'card-note error':'card-note';}
+function renderNeverReadSites(){
+  neverReadSitesList.textContent='';
+  for(const host of neverReadSitesDraft){
+    const li=document.createElement('li');
+    const label=document.createElement('span');label.textContent=String(host);
+    const del=document.createElement('button');
+    del.className='link-btn';del.textContent='Remove';del.title='Take this website off the list';
+    del.onclick=()=>{neverReadSitesDraft=neverReadSitesDraft.filter(h=>h!==host);renderNeverReadSites();};
+    li.appendChild(label);li.appendChild(del);neverReadSitesList.appendChild(li);
+  }
+  if(!neverReadSitesDraft.length){const li=document.createElement('li');li.textContent='No websites yet.';neverReadSitesList.appendChild(li);}
+}
+async function openNeverReadSites(){
+  if(!ready)return;
+  let r=null;
+  try{r=await pywebview.api.get_never_read_sites();}
+  catch(e){console.error('[neverreadsites] could not load:',(e&&e.name)||'error');}
+  neverReadSitesDraft=(r&&Array.isArray(r.sites))?r.sites.map(String):[];
+  neverReadSitesMax=(r&&Number(r.max))||30;
+  neverReadSitesInput.value='';neverReadSitesMessage('',false);
+  renderNeverReadSites();
+  neverReadSitesModal.classList.add('open');
+  neverReadSitesInput.focus();
+}
+function closeNeverReadSites(){
+  if(!neverReadSitesOpen())return;
+  neverReadSitesModal.classList.remove('open');
+  neverReadSitesDraft=[];neverReadSitesInput.value='';
+  btnNeverReadSitesEdit.focus();
+}
+async function addNeverReadSite(){
+  const text=neverReadSitesInput.value.trim();
+  if(!text)return;
+  let r=null;
+  try{r=await pywebview.api.normalize_never_read_site(text);}
+  catch(e){console.error('[neverreadsites] could not check:',(e&&e.name)||'error');}
+  const host=r&&r.site?String(r.site):'';
+  if(!host){neverReadSitesMessage(String((r&&r.error)||'Use a website address, like example.com.'),true);return;}
+  if(neverReadSitesDraft.includes(host)){neverReadSitesMessage('That website is already on the list.',false);}
+  else if(neverReadSitesDraft.length>=neverReadSitesMax){neverReadSitesMessage('Up to '+neverReadSitesMax+' websites can be on the list.',true);return;}
+  else{neverReadSitesDraft.push(host);neverReadSitesMessage('',false);}
+  neverReadSitesInput.value='';renderNeverReadSites();neverReadSitesInput.focus();
+}
+neverReadSitesModal.addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&e.target===neverReadSitesInput){e.preventDefault();addNeverReadSite();return;}
+  if(e.key!=='Tab')return;
+  const items=Array.from(neverReadSitesModal.querySelectorAll('button,input')).filter(el=>!el.disabled&&el.offsetParent!==null);
+  if(!items.length)return;
+  const i=items.indexOf(document.activeElement);
+  e.preventDefault();
+  const next=e.shiftKey?(i<=0?items.length-1:i-1):(i<0||i>=items.length-1?0:i+1);
+  items[next].focus();
+});
+btnNeverReadSitesEdit.onclick=openNeverReadSites;
+btnNeverReadSitesAdd.onclick=addNeverReadSite;
+btnNeverReadSitesCancel.onclick=closeNeverReadSites;
+btnNeverReadSitesSave.onclick=async()=>{
+  if(!ready||neverReadSitesSaving)return;
+  neverReadSitesSaving=true;btnNeverReadSitesSave.disabled=true;
+  try{
+    const r=await pywebview.api.set_never_read_sites(neverReadSitesDraft);
+    if(r&&r.success){showNeverReadSitesCount(r.sites);closeNeverReadSites();}
+    else neverReadSitesMessage(String((r&&r.error)||'Could not save the list.'),true);
+  }catch(e){
+    console.error('[neverreadsites] save failed:',(e&&e.name)||'error');
+    neverReadSitesMessage('Could not save the list.',true);
+  }finally{neverReadSitesSaving=false;btnNeverReadSitesSave.disabled=false;}
 };
 
 btnSend.onclick=send;

@@ -146,6 +146,23 @@ snapshot, prompt, workspace, results, audit). The agent sees `NOT READ: ...`
 as a result string; the destructive guard still reads dialog names locally
 and redacts its question, observation and audit line.
 
+**Never-read websites** (`core/config.py` NEVER-READ WEBSITES): a second list
+(`user_profile` `never_read_sites`, hosts; a pasted URL is normalized to its
+host) checked by domain only (exact host or a subdomain, never a substring
+or a title) against the exact address of MistAI's Playwright page.
+`BrowserSession` publishes that address (`config.set_browser_page`) after
+every action, on every main-frame navigation (redirects) and once a second
+while idle; while it matches, MistAI's browser windows count as never-read
+in `never_read(hwnd)`, so every window path above covers them, labelled
+`[never-read site: <host>]`. The browser's own reads (`get_text`,
+`page_text`, `main_text`, `elements_text`, page problems, media, signed-in
+check, link boxes, click, fill) check the page address again on the worker
+before and after reading. Navigation, tabs, back, scroll, keys and close
+still work; the result says `NOT READ: this site is on your never-read
+list...`. `redact_sites` turns such addresses into the label in the
+workspace block, the conversation block, the context store and the audit.
+The user's own browsers are not checked by address.
+
 ## Tests and harnesses
 
 - `python -m pytest -q`: unit and integration tests; Windows calls, sleeps,

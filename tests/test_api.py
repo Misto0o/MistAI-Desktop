@@ -464,7 +464,7 @@ def test_the_add_facts_button_sits_in_about_me_and_opens_a_popup():
     assert "innerHTML" not in save and "console.log" not in save
     # A failure logs only the error's name, never the typed text.
     assert "console.error('[facts] save failed:',(e&&e.name)||'error');" in save
-    assert "if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else closeAPIModal();}" in js
+    assert "if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else if(neverReadSitesOpen())closeNeverReadSites();else closeAPIModal();}" in js
 
 
 # ============================================================
@@ -992,7 +992,7 @@ def test_settings_is_a_labelled_dialog_that_escape_closes_and_returns_focus():
     assert "setSearch.focus();" in _fn("openAPIModal")         # focus moves into the modal
     assert "document.getElementById('btn-settings-close').onclick=closeAPIModal;" in _script()
     assert "trapSettingsTab(e)" in _script()
-    assert "if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else closeAPIModal();}" in _script()
+    assert "if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else if(neverReadSitesOpen())closeNeverReadSites();else closeAPIModal();}" in _script()
 
 
 def test_the_api_key_is_a_password_field_cleared_after_saving():
@@ -1052,10 +1052,17 @@ WELCOME_LIST_IDS = (
 SETTINGS_CATEGORIES = ("general", "assistant", "voice", "welcome", "browser", "privacy", "about")
 # Privacy & Data > Never-read apps (batch 2): the row in the modal, the popup after it.
 NEVER_READ_ROW_IDS = ("btn-neverread-edit", "neverread-note")
+# The "Open now (tick to add)" checklist was removed (batch 2b, 4b): its two ids are gone.
 NEVER_READ_POPUP_IDS = (
-    "neverReadModal", "neverread-title", "neverread-list", "neverread-open-label",
-    "neverread-open", "neverread-input", "btn-neverread-add", "neverread-popup-note",
+    "neverReadModal", "neverread-title", "neverread-list", "neverread-input",
+    "btn-neverread-add", "neverread-hint", "neverread-popup-note",
     "btn-neverread-save", "btn-neverread-cancel")
+# Privacy & Data > Never-read websites (batch 2b): the row, then its own popup.
+NEVER_READ_SITES_ROW_IDS = ("btn-neverreadsites-edit", "neverreadsites-note")
+NEVER_READ_SITES_POPUP_IDS = (
+    "neverReadSitesModal", "neverreadsites-title", "neverreadsites-list",
+    "neverreadsites-input", "btn-neverreadsites-add", "neverreadsites-popup-note",
+    "btn-neverreadsites-save", "btn-neverreadsites-cancel")
 
 
 def _modal_html():
@@ -1094,13 +1101,46 @@ def test_never_read_ids_appear_once_and_the_row_sits_in_privacy():
     assert "Mist never reads or screenshots these apps' windows." in row
     assert ">Edit list</button>" in row
     assert "whole browser" in popup and "can't check the result" in popup
+    assert "A website can only be kept out by listing the whole browser" not in HTML
+    assert ("Your own browser's pages can only be kept out by listing the whole browser; "
+            "Mist's own browser has a separate Never-read websites list.") in popup
+    hint = popup.split('id="neverread-hint">', 1)[1].split("</span>", 1)[0]
+    assert hint == ("Blocking an app Mist works in (an editor, File Explorer, a terminal) "
+                    "means Mist can't see it at all.")
+    assert popup.index('id="neverread-input"') < popup.index('id="neverread-hint"')
+    for gone in ("neverread-open", "neverread-open-label", "Open now (tick to add)"):
+        assert gone not in HTML, gone
     js = _script()
+    assert "open_apps" not in _fn("openNeverRead") and "neverReadOpenApps" not in js
     assert "runStep('neverread',loadNeverRead)" in js
     save = js.split("btnNeverReadSave.onclick=", 1)[1].split("};", 1)[0]
     assert "pywebview.api.set_never_read_apps(neverReadDraft)" in save
     assert "else if(neverReadOpen())closeNeverRead();" in js       # Esc closes the popup first
     assert "closeNeverRead();" in _fn("closeAPIModal")
     assert {"get_never_read_apps", "set_never_read_apps"} <= set(dir(Api))
+
+
+def test_never_read_sites_row_and_popup_ids_appear_once():
+    modal = _modal_html()
+    privacy = modal[modal.index('id="pane-privacy"'):modal.index('id="pane-about"')]
+    for el in NEVER_READ_SITES_ROW_IDS:
+        assert HTML.count(f'id="{el}"') == 1 and privacy.count(f'id="{el}"') == 1, el
+    popup = HTML.split("<!-- NEVER-READ WEBSITES POPUP", 1)[1].split("<script>", 1)[0]
+    for el in NEVER_READ_SITES_POPUP_IDS:
+        assert HTML.count(f'id="{el}"') == 1 and popup.count(f'id="{el}"') == 1, el
+    row = privacy.split('data-label="Never-read websites', 1)[1].split("<h3", 1)[0]
+    assert '<span class="set-name">Never-read websites</span>' in row
+    hint = row.split('<span class="set-hint">', 1)[1].split("</span>", 1)[0]
+    assert "your browser can't be checked" in hint and len(hint) <= 80
+    assert "can't be checked by URL" in popup and "Never-read apps" in popup
+    js = _script()
+    save = js.split("btnNeverReadSitesSave.onclick=", 1)[1].split("};", 1)[0]
+    assert "pywebview.api.set_never_read_sites(neverReadSitesDraft)" in save
+    assert "pywebview.api.normalize_never_read_site(text)" in js
+    assert "pywebview.api.get_never_read_sites()" in _fn("loadNeverRead")
+    assert "else if(neverReadSitesOpen())closeNeverReadSites();" in js
+    assert {"get_never_read_sites", "set_never_read_sites",
+            "normalize_never_read_site"} <= set(dir(Api))
 
 
 def test_settings_modal_has_seven_categories_rail_search_and_a_close():

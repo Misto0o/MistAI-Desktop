@@ -83,6 +83,7 @@
 #   75. COMTYPES CACHE
 #   76. DESTRUCTIVE GUARD AND AUDIT TRAIL
 #   77. NEVER-READ APPS
+#   78. NEVER-READ WEBSITES
 # ============================================================
 
 """
@@ -2423,7 +2424,16 @@ _NEVER_READ_NAME_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .+_\-]*$")
 _GA_ROOT = 2
 
 _never_read_lock = threading.Lock()
-_never_read_state = {"apps": (), "cache": {}, "masked": 0}
+_never_read_state = {"apps": (), "cache": {}, "masked": 0,
+                     # NEVER-READ WEBSITES: the list, MistAI's browser page's
+                     # matched entry ("" = none) and that page's address (memory only).
+                     "sites": (), "site": "", "browser_url": ""}
+
+
+def _never_read_active():
+    """Anything to check: never-read apps listed, or MistAI's browser is on a
+    never-read site now."""
+    return bool(_never_read_state["apps"] or _never_read_state["site"])
 
 
 def _never_read_name(raw):
@@ -2527,11 +2537,16 @@ def _is_mistai_browser_pid(pid):
 
 
 def _never_read_match(hwnd):
-    """The list entry a top-level window belongs to, else ""."""
+    """The list entry a top-level window belongs to, else "". MistAI's own
+    browser is never matched as an app; while its page is on a never-read
+    site (NEVER-READ WEBSITES) its windows match as "site:<entry>"."""
     apps = _never_read_state["apps"]
+    site = _never_read_state["site"]
     for pid, proc in _window_process_names(hwnd).items():
         if is_self_process(proc, pid):
             continue
+        if site and _is_mistai_browser_pid(pid):
+            return "site:" + site
         for app in apps:
             if process_matches(app, proc) and not _is_mistai_browser_pid(pid):
                 return app
@@ -2541,7 +2556,7 @@ def _never_read_match(hwnd):
 def _never_read_lookup(hwnd):
     """(matched entry or "") for hwnd's top-level window, cached
     NEVER_READ_CACHE_S. A failed lookup counts as never-read (fail closed)."""
-    if not _never_read_state["apps"] or not hwnd:
+    if not _never_read_active() or not hwnd:
         return ""
     try:
         import win32gui
@@ -2575,7 +2590,17 @@ def never_read_label(hwnd):
     """What prompts, results and logs show instead of such a window's
     title: the app's entry from the user's own list, never the title."""
     match = _never_read_lookup(hwnd)
+    if match.startswith("site:"):
+        return never_read_site_label(match[5:])
     return f"[never-read app: {match}]" if match else ""
+
+
+def never_read_result(hwnd=None):
+    """The NOT READ result for a refused read of hwnd: the site wording when
+    it is MistAI's browser on a never-read site, else the app wording."""
+    if hwnd and _never_read_lookup(hwnd).startswith("site:"):
+        return NEVER_READ_SITE_RESULT
+    return NEVER_READ_RESULT
 
 
 def safe_title(hwnd, title):
@@ -2587,7 +2612,7 @@ def never_read_windows():
     """[(hwnd, rect)] of the visible, not minimized top-level windows of
     never-read apps; [] with an empty list; None when they could not be
     enumerated (the caller fails closed)."""
-    if not _never_read_state["apps"]:
+    if not _never_read_active():
         return []
     try:
         import win32gui
@@ -2634,7 +2659,7 @@ def mask_never_read(img, rects=None, screen_size=None):
     the capture and the screen metrics differ. With a non-empty list and no
     rects (enumeration failed) the whole frame is blacked out. Never
     raises; over-masking (a window on top of a masked one) is accepted."""
-    if img is None or not _never_read_state["apps"]:
+    if img is None or not _never_read_active():
         return img
     try:
         rects = never_read_rects() if rects is None else rects
@@ -2667,3 +2692,190 @@ def mask_never_read(img, rects=None, screen_size=None):
             pass
         print(f"[NeverRead] mask failed ({type(e).__name__}) -- whole frame blacked out")
     return img
+
+
+# ============================================================
+# NEVER-READ WEBSITES
+# ============================================================
+# Settings > Privacy & Data "Never-read websites" (user_profile row
+# NEVER_READ_SITES_PROFILE_KEY, a JSON list of hosts; default empty, at most
+# NEVER_READ_SITES_MAX). Matched by domain only: the exact host or a
+# subdomain of it (host == entry or host ends with "." + entry; never a
+# substring, never a title), against the exact address of MistAI's own
+# Playwright browser page. The user's own browsers cannot be checked by
+# address (only by listing the whole browser as a never-read app).
+# BrowserSession publishes its current page's address (set_browser_page)
+# after every action, navigation event (redirects included) and once a
+# second while idle; while it matches, MistAI's browser windows count as
+# never-read through never_read(hwnd) (label "[never-read site: <entry>]"),
+# so every hwnd read path (captures, UIA, titles, audit) treats them like a
+# never-read app's, and the browser's own reads check the page address
+# again on its worker before and after reading. Navigation, tabs, back and
+# close still work; reads say NEVER_READ_SITE_RESULT. redact_sites() turns
+# such an address in any text into the label (host only). Logs: counts and
+# fixed labels only, never hosts or addresses.
+NEVER_READ_SITES_PROFILE_KEY = "never_read_sites"
+NEVER_READ_SITES_MAX = 30
+NEVER_READ_SITE_RESULT = ("NOT READ: this site is on your never-read list. I can open it but "
+                          "not see it; you take it from here.")
+_SITE_HOST_RX = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                           r"(?=[a-z0-9-]*[a-z])[a-z0-9-]{2,63}$")
+_SITE_IN_TEXT_RX = re.compile(
+    r"(?:\b[a-z][a-z0-9+.\-]*://)?(?<![\w.@-])(?:[a-z0-9-]+\.)+[a-z0-9-]{2,63}\b"
+    r"(?::\d{1,5})?(?:[/?#](?:[^\s\"'<>()\[\]]*[^\s\"'<>()\[\].,;:!?])?)?", re.I)
+
+
+def normalize_site(raw):
+    """A typed domain or a pasted URL as a list entry: its host, lower case,
+    "www." and a trailing dot dropped; "" when it is not a domain name
+    (an IP address, localhost, a file path, an empty or bad value)."""
+    text = " ".join(str(raw or "").split()).strip(" \"'`<>").lower()
+    if not text or " " in text:
+        return ""
+    if "://" not in text:
+        if ":" in text.split("/", 1)[0] and not re.match(r"^[^:/]+:\d+(?:/|$)", text):
+            return ""                        # about:blank, mailto:..., a drive path
+        text = "http://" + text
+    try:
+        parts = urllib.parse.urlsplit(text)
+        if parts.scheme not in ("http", "https"):
+            return ""
+        host = (parts.hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    if len(host) > 253 or not _SITE_HOST_RX.match(host):
+        return ""
+    return host
+
+
+def clean_never_read_sites(items):
+    """(list, None) or (None, error label): "site" (not a domain or URL),
+    "limit" (over NEVER_READ_SITES_MAX). Repeats are dropped; order kept."""
+    if isinstance(items, str):
+        items = [items]
+    out = []
+    for raw in items or []:
+        host = normalize_site(raw)
+        if not host:
+            return None, "site"
+        if host not in out:
+            out.append(host)
+    if len(out) > NEVER_READ_SITES_MAX:
+        return None, "limit"
+    return out, None
+
+
+def site_match(url):
+    """The list entry an address (or a bare host) is on, else "". Domain
+    only: exact host or a subdomain; http(s) only; never a substring."""
+    sites = _never_read_state["sites"]
+    if not sites or not url:
+        return ""
+    text = str(url).strip()
+    try:
+        if "://" in text:
+            parts = urllib.parse.urlsplit(text)
+            if parts.scheme.lower() not in ("http", "https"):
+                return ""
+            host = (parts.hostname or "").rstrip(".").lower()
+        else:
+            host = normalize_site(text)
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    for entry in sites:
+        if host == entry or host.endswith("." + entry):
+            return entry
+    return ""
+
+
+def never_read_site_label(entry):
+    """What prompts, results, the audit and last-result items show instead of
+    a never-read site's address or title: its host only."""
+    return f"[never-read site: {entry}]"
+
+
+def never_read_sites():
+    """The current never-read websites list (a copy)."""
+    return list(_never_read_state["sites"])
+
+
+def _set_site_state(sites=None, url=None):
+    """Under no lock held: update the list and/or the browser page address and
+    recompute the match; the window cache is cleared when it changed."""
+    with _never_read_lock:
+        if sites is not None:
+            _never_read_state["sites"] = tuple(sites)
+        if url is not None:
+            _never_read_state["browser_url"] = str(url or "")
+        prev = _never_read_state["site"]
+    match = site_match(_never_read_state["browser_url"])
+    with _never_read_lock:
+        _never_read_state["site"] = match
+        if match != prev:
+            _never_read_state["cache"] = {}
+            _never_read_state["masked"] = -1
+    if bool(match) != bool(prev):
+        print("[NeverRead] MistAI's browser " + ("is on a never-read site" if match
+                                                  else "left the never-read site"))
+    return match
+
+
+def set_never_read_sites(items):
+    """Validate and use a new websites list (the caller saves it). (list,
+    None) or (None, error label); a refused list leaves the current one."""
+    cleaned, error = clean_never_read_sites(items)
+    if error:
+        return None, error
+    _set_site_state(sites=cleaned)
+    return cleaned, None
+
+
+def load_never_read_sites(saved):
+    """Use the saved row (JSON list text, or a list); bad entries skipped and
+    the cap applied, so a damaged row never blocks start-up."""
+    try:
+        items = json.loads(saved) if isinstance(saved, str) else list(saved or [])
+    except Exception:
+        items = []
+    hosts = []
+    for x in items if isinstance(items, list) else []:
+        h = normalize_site(x) if isinstance(x, str) else ""
+        if h and h not in hosts:
+            hosts.append(h)
+    _set_site_state(sites=hosts[:NEVER_READ_SITES_MAX])
+    return never_read_sites()
+
+
+def set_browser_page(url):
+    """MistAI's browser's current page address (BrowserSession, after every
+    action and navigation event; "" when it closed). Returns the matched
+    entry or ""."""
+    return _set_site_state(url=url or "")
+
+
+def browser_site():
+    """The entry MistAI's browser page is on now ("" = none), as last
+    published."""
+    return _never_read_state["site"]
+
+
+def redact_sites(text):
+    """``text`` with every address or host on a never-read site replaced by
+    its label (host only: no path or query). Unchanged with an empty list."""
+    if not text or not _never_read_state["sites"]:
+        return text
+
+    def _sub(m):
+        entry = site_match(m.group(0)) if "://" in m.group(0) else site_match(
+            normalize_site(m.group(0)))
+        return never_read_site_label(entry) if entry else m.group(0)
+
+    try:
+        return _SITE_IN_TEXT_RX.sub(_sub, str(text))
+    except Exception:
+        return str(text)
+
