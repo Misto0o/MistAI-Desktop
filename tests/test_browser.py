@@ -677,8 +677,6 @@ def test_repeated_run_command_is_refused_with_search_advice(monkeypatch):
     sent, calls = [], []
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None,
-        captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": []}),
         api_manager=SimpleNamespace(
@@ -799,8 +797,6 @@ def test_step_phase_and_planning_times_are_printed(monkeypatch, capsys):
     )
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None,
-        captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": []}),
         api_manager=SimpleNamespace(
@@ -947,8 +943,6 @@ def _gated_run(monkeypatch, script, gating, on_exec=None, screen=None):
 
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None,
-        captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot=snap),
         api_manager=SimpleNamespace(

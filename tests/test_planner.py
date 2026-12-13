@@ -326,8 +326,6 @@ def test_stop_during_continue_prompt_pauses_instead_of_finishing_as_partial():
             self.bus = _Bus()
             self.task_store = _Store()
             self.workspace = SimpleNamespace(record_task_output=lambda *_args: None)
-            self.caption_window = None
-            self.captions_enabled = False
             self.spoken = []
 
         def speak(self, text):
@@ -383,8 +381,6 @@ def test_phase_hints_match_only_the_phase_goal_not_the_framed_prompt():
             context_block=lambda: "discord_notes.txt",
             record_task_output=lambda *_args: None,
         ),
-        caption_window=None,
-        captions_enabled=False,
         speak=lambda _text: None,
     )
 
@@ -449,8 +445,6 @@ def _final_speech_api():
             record_task_output=lambda *_args: None,
             phase_evidence=lambda _since: "",
         ),
-        caption_window=None,
-        captions_enabled=False,
         spoken=[],
     )
     api.speak = lambda text: api.spoken.append(text)
@@ -1288,7 +1282,6 @@ def test_hotkey_429_on_nova_is_answered_by_flux(monkeypatch):
 def _agent_chain_api(spoken):
     return SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {"Authorization": "Bearer mistai_secret1"},
@@ -1681,16 +1674,17 @@ def test_every_silent_end_gets_a_short_sentence(result, want):
 
 
 def _end_api():
-    spoken, captions = [], []
-    return SimpleNamespace(speak=spoken.append, captions_enabled=True,
-                           caption_window=SimpleNamespace(
-                               show_error=lambda m, s: captions.append(m))), spoken, captions
+    """A stand-in api: what was spoken. (There is no caption window any more:
+    the sentence is the result's speech, shown in the chat; Subtitles follow
+    speak() only.) The third value stays empty."""
+    spoken = []
+    return SimpleNamespace(speak=spoken.append), spoken, []
 
 
 def test_a_silent_end_is_shown_and_spoken_in_voice_mode_only(capsys):
     api, spoken, captions = _end_api()
     out = planner.ensure_visible_end(api, {"success": False, "error": "Stopped by user"}, "voice")
-    assert out["speech"] == "Stopped." and spoken == ["Stopped."] and captions == ["Stopped."]
+    assert out["speech"] == "Stopped." and spoken == ["Stopped."]
     assert out["error"] == "Stopped by user"                      # the error is kept
     api, spoken, captions = _end_api()
     out = planner.ensure_visible_end(api, {"success": False, "error": "Hit max steps (15)"}, "text")

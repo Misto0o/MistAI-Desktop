@@ -96,7 +96,7 @@ header{
 #chat{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:6px;scroll-behavior:smooth;min-height:0}
 #chat::-webkit-scrollbar{width:3px}
 #chat::-webkit-scrollbar-thumb{background:rgba(0,217,255,0.15);border-radius:3px}
-.msg{max-width:92%;padding:8px 12px;border-radius:8px;font-size:.82em;line-height:1.5;animation:fadeUp .2s ease}
+.msg{max-width:min(560px,92%);box-sizing:border-box;overflow-wrap:anywhere;padding:8px 12px;border-radius:8px;font-size:.82em;line-height:1.5;animation:fadeUp .2s ease}
 @keyframes fadeUp{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
 .msg.user{background:linear-gradient(135deg,#0e3a52,#0a2540);border:1px solid rgba(0,217,255,0.25);align-self:flex-end;border-radius:10px 10px 2px 10px}
 .msg.assistant{background:var(--surface2);border:1px solid var(--border);align-self:flex-start;border-radius:2px 10px 10px 10px}
@@ -116,16 +116,20 @@ header{
 .hint-chip{background:var(--surface2);border:1px solid var(--border);padding:6px 10px;border-radius:14px;font-size:.7em;color:var(--muted2);cursor:pointer;transition:all .2s;pointer-events:auto;font-family:'DM Mono',monospace}
 .hint-chip:hover{border-color:var(--accent);color:var(--accent);box-shadow:0 0 10px rgba(0,217,255,0.2)}
 
-.step-progress{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:4px 0;font-size:.72em;font-family:'DM Mono',monospace;color:var(--muted2);align-self:stretch;display:flex;align-items:center;gap:10px}
-.step-ring{width:30px;height:30px;flex-shrink:0;position:relative}
-.step-ring svg{transform:rotate(-90deg)}
-.step-ring circle{fill:none;stroke-width:3}
-.step-ring .bg{stroke:rgba(0,217,255,0.1)}
-.step-ring .fg{stroke:var(--accent);stroke-linecap:round;transition:stroke-dashoffset .3s ease;filter:drop-shadow(0 0 3px var(--accent))}
-.step-ring .n{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:.7em;color:var(--accent);font-weight:600}
-.step-text{flex:1;min-width:0}
-.step-header{color:var(--accent2);margin-bottom:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.step-param{color:var(--muted2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.92em}
+/* One block per task (.msg.assistant.turn): a live status line while it runs,
+   then a "N steps" chip that opens the step list, and the answer. */
+.msg.turn{display:flex;flex-direction:column;gap:6px;width:min(560px,92%);box-sizing:border-box}
+.turn-status{display:flex;align-items:center;gap:8px;font-size:.9em;color:var(--accent2);font-family:'DM Mono',monospace}
+.turn-spin{width:10px;height:10px;flex-shrink:0;border-radius:50%;border:2px solid rgba(0,217,255,.2);border-top-color:var(--accent);animation:turnSpin .9s linear infinite}
+@keyframes turnSpin{to{transform:rotate(360deg)}}
+.turn-chip{align-self:flex-start;background:rgba(0,217,255,.06);border:1px solid var(--border);color:var(--muted2);border-radius:12px;padding:2px 10px;font-size:.82em;font-family:'DM Mono',monospace;cursor:pointer}
+.turn-chip::after{content:' \\25B8'}
+.turn-chip.open::after{content:' \\25BE'}
+.turn-chip:hover,.turn-chip:focus-visible{border-color:var(--accent);color:var(--accent)}
+.turn-steps{margin:0;padding:0 0 0 20px;font-size:.86em;color:var(--muted2);font-family:'DM Mono',monospace}
+.turn-answer{white-space:pre-wrap;overflow-wrap:anywhere}
+.turn-answer.failed{color:var(--amber)}
+.turn-recap{white-space:pre-line;font-size:.9em;color:var(--accent2);border-top:1px solid var(--border);padding-top:6px}
 
 .convo-input{padding:10px 14px;border-top:1px solid var(--border);display:flex;gap:8px;flex-shrink:0}
 #inp{flex:1;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;font-size:.82em;font-family:'DM Sans',sans-serif;transition:border-color .2s, box-shadow .2s;pointer-events:auto;min-width:0}
@@ -234,7 +238,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
 .sw:hover{border-color:rgba(0,217,255,0.35)}
 .sr-only{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 @media (prefers-reduced-motion: reduce){
-  .msg,.modal-content{animation:none !important}
+  .msg,.modal-content,.turn-spin{animation:none !important}
   #chat{scroll-behavior:auto}
   *,*::before,*::after{transition:none !important}
   button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{transform:none}
@@ -288,8 +292,8 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         <div class="ctrl-label" id="ptt-label">Talk</div>
       </div>
       <div class="control-item">
-        <button class="ctrl-btn" id="ctrl-caption" title="Toggle on-screen captions" aria-label="Captions">&#128172;</button>
-        <div class="ctrl-label">Captions</div>
+        <button class="ctrl-btn" id="ctrl-caption" title="Subtitles: show what Mist says (needs the floating orb)" aria-label="Subtitles">&#128172;</button>
+        <div class="ctrl-label">Subtitles</div>
       </div>
     </div>
   </div>
@@ -352,10 +356,6 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
             <select id="sel-gender" class="set-select"><option value="none">Neutral</option><option value="male">Sir</option><option value="female">Ma'am</option></select>
           </div>
           <h3 class="set-group">On screen</h3>
-          <div class="set-row" data-label="Captions">
-            <div class="set-text"><span class="set-name">Captions</span><span class="set-hint">Shows what Mist says and does on screen.</span></div>
-            <div class="sw" id="sw-cap"></div>
-          </div>
           <div class="set-row" data-label="Floating orb">
             <div class="set-text"><span class="set-name">Floating orb</span><span class="set-hint">Always-on-top orb that follows and points at Mist's work.</span></div>
             <div class="sw" id="sw-orb"></div>
@@ -363,6 +363,10 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
           <div class="set-row" id="row-orb_panels" data-label="Task panels" data-dep="orb">
             <div class="set-text"><span class="set-name">Task panels</span><span class="set-hint">Steps and answer panels near the orb. Needs the floating orb.</span></div>
             <div class="sw" id="sw-orb_panels"></div>
+          </div>
+          <div class="set-row" id="row-subtitles" data-label="Subtitles captions what Mist says" data-dep="orb">
+            <div class="set-text"><span class="set-name">Subtitles</span><span class="set-hint">Shows the words Mist says, near the orb. Needs the floating orb.</span></div>
+            <div class="sw" id="sw-cap"></div>
           </div>
           <h3 class="set-group">Messages</h3>
           <div class="set-row" data-label="Ask before sending messages">
@@ -620,7 +624,6 @@ const apiModal=document.getElementById('apiModal');
 const mistStatus=document.getElementById('mist-status'),mistStatusText=document.getElementById('mist-status-text');
 const btnPtt=document.getElementById('btn-ptt'),ctrlCaption=document.getElementById('ctrl-caption');
 const pttLabel=document.getElementById('ptt-label');
-let stepEl=null;
 
 // Settings switches are divs styled as switches: give them the switch role,
 // keyboard focus and Space/Enter, and keep aria-checked in step with 'on'.
@@ -637,7 +640,7 @@ function makeSwitch(sw,label){
 }
 // SETTINGS SWITCH REGISTRY: every switch in the Settings modal, with the
 // label it is announced by (tests check each id appears exactly once).
-const SETTING_SWITCHES=[['sw-wake','Listen for Welcome home'],['sw-cap','Captions'],
+const SETTING_SWITCHES=[['sw-wake','Listen for Welcome home'],['sw-cap','Subtitles'],
   ['sw-orb','Floating orb'],['sw-orb_panels','Task panels'],['sw-send','Ask before sending'],
   ['sw-signins',"Use my browser's sign-ins"],['sw-prestart','Start browser early'],
   ['sw-runlog','Save run logs'],['sw-wh','Welcome home'],
@@ -683,6 +686,7 @@ window.addEventListener('pywebviewready',()=>{
   runStep('stats',updateStats);
   runStep('status',checkStatus);
   runStep('orb',loadOrbSetting);
+  runStep('subtitles',loadSubtitles);
   runStep('wake',loadWakeState);
   runStep('talk',loadTalkShortcut);
 });
@@ -846,13 +850,26 @@ btnPtt.onclick=async()=>{
   }
 };
 
-async function toggleCaptions(){
-  capOn=!capOn;
+// SUBTITLES (Api.get_subtitles / set_subtitles; saved, default off): the
+// Settings switch #sw-cap and the left-column button #ctrl-caption show one
+// value. They show in the floating orb's subtitle panel, so they need the orb.
+function showSubtitles(on){
+  capOn=!!on;
   setSw(swCap,capOn);ctrlCaption.classList.toggle('active',capOn);
-  if(ready)try{
-    await pywebview.api.toggle_captions(capOn);
-    addMsg(capOn?'Captions on':'Captions off','system');
-  }catch(e){console.error('Caption toggle error:',e);addMsg('Caption error: '+e,'error');}
+}
+async function loadSubtitles(){
+  if(typeof pywebview.api.get_subtitles!=='function')return;
+  const r=await pywebview.api.get_subtitles();
+  showSubtitles(!!(r&&r.on));
+}
+async function toggleCaptions(){
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_subtitles(!capOn);
+    showSubtitles(!!(r&&r.on));
+    if(!(r&&r.success)){addMsg((r&&r.error)||'Could not save this setting','error');return;}
+    addMsg(capOn?(r.orb?'Subtitles on':'Subtitles on. They show once the floating orb is on.'):'Subtitles off','system');
+  }catch(e){console.error('Subtitles toggle error:',(e&&e.name)||'error');addMsg('Could not change subtitles','error');}
 }
 swCap.onclick=toggleCaptions;
 ctrlCaption.onclick=toggleCaptions;
@@ -866,7 +883,7 @@ let orbOn=false;
 // "Task panels" only acts while the floating orb is on: dim it then.
 const ORB_OPTIONS=['orb_panels'];
 function showOrbDependents(){
-  for(const name of ORB_OPTIONS){
+  for(const name of [...ORB_OPTIONS,'subtitles']){
     const row=document.getElementById('row-'+name);
     if(row)row.classList.toggle('inactive',!orbOn);
   }
@@ -1840,6 +1857,7 @@ function fillAndSend(el){
 }
 
 function clearChat(){
+  turn=null;
   chat.innerHTML='';
   const e=document.createElement('div');
   e.className='empty';e.id='empty';
@@ -1882,7 +1900,6 @@ async function send() {
   setBusy(true);
   sendInFlight = true;
   addMsg(msg, 'user');
-  stepEl = null;
 
   try {
     // No client-side timeout: the backend now waits for the agent to REALLY
@@ -1892,10 +1909,9 @@ async function send() {
     // model + gender are resolved on the Python side (Api.current_model()
     // and the saved profile) -- the UI passes null.
     const res = await pywebview.api.ask_mistai(msg, null, null);
-    stepEl = null;
     showResult(res);
   } catch(e) {
-    addMsg('Error: ' + e, 'error');
+    showResult({success: false, error: String(e)});
   } finally {
     sendInFlight = false;
     // Only go idle if the backend agrees nothing is running.
@@ -1904,26 +1920,34 @@ async function send() {
   }
 }
 
-// The end of a turn in the chat, typed (send) or voice (handleVoiceReply).
+// The end of a turn in the chat, typed (send) or voice (handleVoiceReply):
+// the task's block gets its "N steps" chip and its answer (ONE BLOCK PER TASK).
 function showResult(res) {
+  const t = (turn && !turn.done) ? turn : null;
+  const speech = res.command ? String(res.command.speech || '') : '';
   if (res.success) {
-    if (res.command && res.command.speech) {
-      addMsg(res.command.speech, 'assistant');
-    }
-    if (res.recap) addMsg(String(res.recap), 'memory');
-    if (res.steps) addMsg(`Completed in ${res.steps} step${res.steps !== 1 ? 's' : ''}`, 'memory');
+    if (speech.trim() || res.recap || res.steps || t)
+      finishTurn(t || newTurn(), {steps: res.steps, answer: speech,
+                                  recap: res.recap ? String(res.recap) : ''});
     updateStats();
   } else if (res.error === 'busy') {
-    addMsg(res.command && res.command.speech ? res.command.speech : 'Mist is still working on a previous task.', 'system');
+    addMsg(speech ? speech : 'Mist is still working on a previous task.', 'system');
+    return;                       // the running task keeps its own block
   } else if (res.error === 'still_running') {
+    // Its block keeps its live line and is closed when the task ends (syncBusy).
+    if (t) t.background = true;
     addMsg('Still working on this in the background — the status will update when it finishes.', 'system');
-  } else if (res.command && String(res.command.speech || '').trim()) {
+    return;
+  } else if (speech.trim()) {
     // What Mist said (e.g. "I couldn't read the answer.", or an API error,
-    // whose speech is the error text): shown once, not as "Error: ...".
-    addMsg(String(res.command.speech), 'assistant');
+    // whose speech is the error text): shown once, in the task's block.
+    finishTurn(t || newTurn(), {steps: res.steps, answer: speech, failed: true});
+  } else if (t) {
+    finishTurn(t, {steps: res.steps, answer: 'Error: ' + (res.error || 'Unknown'), failed: true});
   } else {
     addMsg('Error: ' + (res.error || 'Unknown'), 'error');
   }
+  turn = null;
 }
 
 function setBusy(b){
@@ -1965,6 +1989,7 @@ async function syncBusy(){
       if(!busy && inp.dataset.answering!=="true") setBusy(true);
     }else{
       stopping=false;
+      if(turn&&turn.background&&!turn.done){finishTurn(turn,{steps:stepCount(turn)});turn=null;}
       if(busy && !sendInFlight) setBusy(false);
       if(inp.dataset.answering==="true"){inp.dataset.answering="false";inp.placeholder="Tell MistAI what to do...";}
     }
@@ -1980,57 +2005,107 @@ function addMsg(text,type){
   return d;
 }
 
-function handleAgentStep(n,action,param,speech){
-  if(!stepEl){
-    stepEl=document.createElement('div');
-    stepEl.className='step-progress';
-    const e=document.getElementById('empty');if(e)e.remove();
-    chat.appendChild(stepEl);
-    // Static markup only. Action/parameter text is assigned with textContent
-    // below because both can originate from a model response.
-    stepEl.innerHTML=
-      '<div class="step-ring">'+
-        '<svg width="30" height="30" viewBox="0 0 30 30">'+
-          '<circle class="bg" cx="15" cy="15" r="13"></circle>'+
-          '<circle class="fg" cx="15" cy="15" r="13"></circle>'+
-        '</svg>'+
-        '<div class="n"></div>'+
-      '</div>'+
-      '<div class="step-text">'+
-        '<div class="step-header"></div>'+
-        '<div class="step-param"></div>'+
-      '</div>';
+// ONE BLOCK PER TASK. A task's steps, live status and answer are one Mist
+// message (.msg.assistant.turn). While it runs: a status line with the step's
+// friendly label (handleAgentStep's fifth argument, from Python's
+// chat_step_label: the orb's step names; never the parameter or speech) and
+// its number. When it ends (showResult): a "N steps" chip that opens the
+// step list, and the answer. A question shows on its own, in its question
+// bubble (showConfirmPrompt / showAskUserPrompt); the block then moves below
+// it, so the live line stays last. All text is textContent.
+let turn=null;
+function newTurn(){
+  const e=document.getElementById('empty');if(e)e.remove();
+  const block=document.createElement('div');
+  block.className='msg assistant turn';
+  chat.appendChild(block);
+  turn={block,status:null,statusText:null,steps:[],done:false,background:false,recap:''};
+  return turn;
+}
+function turnLast(t){
+  const kids=chat.children;
+  if(kids[kids.length-1]!==t.block){t.block.remove();chat.appendChild(t.block);}
+}
+function stepCount(t){
+  let n=0;for(const s of t.steps)n+=s.count;return n;
+}
+function handleAgentStep(n,action,param,speech,label){
+  if(String(action||'')==='done')return;            // the answer ends the turn
+  const t=(turn&&!turn.done)?turn:newTurn();
+  const text=String(label||'').trim()||'Working';
+  const last=t.steps[t.steps.length-1];
+  if(last&&last.label===text)last.count++;else t.steps.push({label:text,count:1});
+  if(!t.status){
+    t.status=document.createElement('div');t.status.className='turn-status';
+    t.status.setAttribute('aria-live','off');
+    const spin=document.createElement('span');spin.className='turn-spin';spin.setAttribute('aria-hidden','true');
+    t.statusText=document.createElement('span');t.statusText.className='turn-status-text';
+    t.status.appendChild(spin);t.status.appendChild(t.statusText);
+    t.block.appendChild(t.status);
   }
-  const stepNumber=Math.max(0,Number.parseInt(n,10)||0);
-  const pct=Math.min(stepNumber*15,95);
-  const r=13,c=2*Math.PI*r,offset=c-(pct/100)*c;
-  const fg=stepEl.querySelector('.fg');
-  fg.setAttribute('stroke-dasharray',String(c));
-  fg.setAttribute('stroke-dashoffset',String(offset));
-  stepEl.querySelector('.n').textContent=String(stepNumber);
-  stepEl.querySelector('.step-header').textContent=String(action||'');
-  stepEl.querySelector('.step-param').textContent=param?String(param).substring(0,50):'';
+  const k=Math.max(0,Number.parseInt(n,10)||0);
+  t.statusText.textContent=text+(k?' \u00b7 step '+k:'');
+  turnLast(t);
+  chat.scrollTop=chat.scrollHeight;
+}
+function finishTurn(t,res){
+  t.done=true;
+  if(t.status){t.status.remove();t.status=null;}
+  const n=Math.max(0,Number(res.steps)||0);
+  if(n>0){
+    const chip=document.createElement('button');
+    chip.className='turn-chip';chip.type='button';
+    chip.textContent=n+' step'+(n!==1?'s':'');
+    chip.setAttribute('aria-expanded','false');
+    const list=document.createElement('ol');list.className='turn-steps';list.hidden=true;
+    for(const s of t.steps){
+      const li=document.createElement('li');
+      li.textContent=s.label+(s.count>1?' \u00d7'+s.count:'');
+      list.appendChild(li);
+    }
+    if(!t.steps.length){const li=document.createElement('li');li.textContent='No step details.';list.appendChild(li);}
+    chip.onclick=()=>{
+      list.hidden=!list.hidden;
+      chip.classList.toggle('open',!list.hidden);
+      chip.setAttribute('aria-expanded',list.hidden?'false':'true');
+    };
+    t.block.appendChild(chip);t.block.appendChild(list);
+  }
+  if(String(res.answer||'').trim()){
+    const a=document.createElement('div');
+    a.className='turn-answer'+(res.failed?' failed':'');a.textContent=String(res.answer);
+    t.block.appendChild(a);
+  }
+  const recap=res.recap||t.recap;
+  if(recap){
+    const r=document.createElement('div');r.className='turn-recap';r.textContent=String(recap);
+    t.block.appendChild(r);
+  }
+  turnLast(t);
   chat.scrollTop=chat.scrollHeight;
 }
 
 // A voice turn (push-to-talk), sent by Api._voice_ask. The
-// bubble shows exactly what Mist HEARD (textContent; the mic is CSS), and a
-// new turn gets its own step card.
+// bubble shows exactly what Mist HEARD (textContent; the mic is CSS); the
+// task's steps then open its own block.
 function handleVoiceTurn(text){
-  stepEl=null;
   addMsg(String(text||''),'user').classList.add('voice');
 }
 function handleVoiceReply(success,speech,steps,error){
-  stepEl=null;
   showResult({success:!!success,command:{speech:String(speech||'')},
               steps:Number(steps)||0,error:String(error||'')});
 }
-// Welcome home from the wake loop or a double clap (Mist's line, then the
-// recap), or the recap alone after a push-to-talk turn (its line is the reply).
+// Welcome home from the wake loop or a double clap (Mist's line and the
+// recap, one block), or the recap alone during a push-to-talk turn: kept for
+// that turn's block, under its reply (handleVoiceReply follows).
 function handleGreeting(speech,recap){
-  stepEl=null;
-  if(speech)addMsg(String(speech),'assistant');
-  if(recap)addMsg(String(recap),'memory');
+  if(speech){
+    finishTurn(newTurn(),{answer:String(speech),recap:recap?String(recap):''});
+    turn=null;
+  }else if(recap){
+    const t=(turn&&!turn.done)?turn:newTurn();
+    t.recap=String(recap);
+  }
 }
 function handleVoiceResult(text){
   inp.value=String(text||'');
@@ -2516,6 +2591,9 @@ li.run{opacity:.75}
 .panel.waiting{border-color:rgba(255,206,112,.55)}
 .panel.error{border-color:rgba(255,150,140,.55)}
 .panel.note{border-color:rgba(140,236,180,.45)}
+/* Subtitles: the words Mist is saying; display-only, large and centred. */
+.panel.subtitle{padding:10px 14px;display:flex;align-items:center;justify-content:center}
+.subtitle #body{font-size:15px;line-height:1.35;text-align:center;max-height:100%;overflow:hidden}
 .status .glyph{position:absolute;left:12px;top:10px;width:18px;height:18px;border-radius:50%;
   font-size:11px;font-weight:700;line-height:18px;text-align:center;color:#161c26}
 .waiting .glyph{background:rgba(255,214,140,.95)}
@@ -2555,6 +2633,12 @@ window.addEventListener('pywebviewready',()=>{
         const h=document.createElement('div');h.className='hint';h.textContent=String(s.hint);
         body.appendChild(h);
       }
+    }else if(s.kind==='subtitle'){
+      // Display-only like the status panels: the spoken line as text.
+      if(close.parentNode)close.parentNode.removeChild(close);
+      if(stop&&stop.parentNode)stop.parentNode.removeChild(stop);
+      panel.className='panel subtitle';
+      body.textContent=String(s.text||'');
     }else if(s.kind==='steps'){
       const ul=document.createElement('ul');
       for(const st of (s.steps||[])){

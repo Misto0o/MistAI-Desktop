@@ -66,7 +66,13 @@ Read [Limits](#limits) before trusting it with anything important.
   shows whether Mist is listening, thinking or speaking, and can be held to
   talk. It flies next to the window Mist is working in and points at what it
   is about to click; "Task panels" shows the steps and the answer in a spot
-  chosen for each task, out of the way. Both are off by default.
+  chosen for each task, out of the way; "Subtitles" shows the words Mist
+  says, following "How much Mist speaks" (nothing at Quiet). All are off by
+  default.
+- **One message per task in the chat.** While a task runs, its message shows
+  a live status line ("Typing · step 3"); when it ends, a "N steps" chip
+  (click it for the step list) and the answer. Questions show once, in their
+  own bubble. Mist still minimizes itself while it works.
 
 ## Limits
 
@@ -151,8 +157,8 @@ python assistant.py
 Settings (the gear) is one window with seven categories (General,
 Assistant, Voice & Listening, Welcome Home, Browser, Privacy & Data, About &
 Advanced) and a
-search box. It holds every setting: captions, the floating orb and task
-panels, "Ask before sending" (on by default), facts about you, listening,
+search box. It holds every setting: the floating orb, task panels and
+subtitles, "Ask before sending" (on by default), facts about you, listening,
 claps, Welcome home's phrase, open list and recap, how much Mist speaks (Quiet / Brief / Normal / Full; full answers
 always appear on screen), the Talk shortcut, browser sign-ins (Mist's own
 browser; sign-ins can be copied from Firefox, or made once inside Mist's

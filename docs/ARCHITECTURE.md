@@ -11,6 +11,16 @@ pywebview as the page's `js_api`, so every public `Api` method is callable
 from `ui/html.py`'s JavaScript. Python talks back to the page with
 `Api._notify_js("handleX(...)")`.
 
+The conversation panel shows one message per task: Python's `_on_step` sends
+`handleAgentStep(n, action, "", "", label)` with a friendly step label
+(`floating_orb.chat_step_label`, the orb's step names; never the parameter,
+and never the `done` step), the page keeps one block per task (live status
+line, then a "N steps" chip and the answer from `showResult`), and
+questions stay in their own bubble. Subtitles (Settings, default off, needs
+the floating orb) are the orb's `subtitle` panel kind: `Api._show_subtitle`,
+called only from `speak()` and `speak_narration()`, sends exactly the words
+said after the speech level's cut (nothing at Quiet, never a question).
+
 Long work never runs on the UI thread: the agent runs on its own thread
 (`AgentLoop.run_project`), the Welcome home listener, push-to-talk and the Talk shortcut have
 theirs, the event bus (`core/live_state.py`) has one dispatch thread,
@@ -91,7 +101,7 @@ answered "I'm still working on ..." instead of queued.
 | settings and pure helpers | `core/config.py` (also the backend URL/key choice) |
 | voice | `core/tts.py` (speech, voice-turn timing, wake recalibration) |
 | files and projects | `core/workspace.py` (workspace state, `find_file` search) |
-| overlays | `core/caption.py` (caption window, click indicator) |
+| overlays | `core/caption.py` (shared Tk root, splash, click indicator) |
 | floating orb and panels | `core/floating_orb.py` (window, geometry, spring motion, panels) |
 | Welcome home | `core/greeting.py` (pure: settings, phrase matching, work notes, the open list's validation, the recap and briefing text, the clap detector, the trigger gate); `core/api.py` `WelcomeHomeActionsMixin` (the routine and its openers) |
 

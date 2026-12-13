@@ -65,6 +65,7 @@
 #   58. REPLY COUNTER AND USER-WAIT TIMING
 #   59. CONTEXT STORE (LAST RESULT)
 #   59. CONTEXT STORE (LAST RESULT)
+#   60. SUBTITLES: NO REASONING
 # ============================================================
 
 """The agent loop: safety gates, repeats and the done check, loop cycles, batched steps, network failures, prompt rules, size and action playbook."""
@@ -136,7 +137,6 @@ def _input_repeat_and_done_check_run(monkeypatch, replies, results=None, foregro
 
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
@@ -1343,8 +1343,6 @@ class _Tools:
 class _FakeApi:
     def __init__(self, answers=()):
         self.task_memory = SimpleNamespace(get_hints_for_task=lambda _task: [])
-        self.caption_window = None
-        self.captions_enabled = False
         self._stop_requested = threading.Event()
         self.live = SimpleNamespace(
             snapshot={
@@ -1772,7 +1770,7 @@ def _loop_cycles_run(monkeypatch, replies):
 
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
                                     get_api_url=lambda: "https://example.invalid/a",
@@ -1930,7 +1928,6 @@ def _batched_steps_run(monkeypatch, tmp_path, replies, answers=(), fail=(), ente
 
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1),
                                        "foreground_window": "Notepad"}),
@@ -2431,7 +2428,6 @@ def _loop(monkeypatch, outcomes, mode="voice"):
     json_dumps = json.dumps
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {}, get_api_url=lambda: URL,
@@ -2805,8 +2801,6 @@ def test_not_visible_on_screen_sends_the_agent_to_another_source(monkeypatch):
     calls, sent = [], []
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None,
-        captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": ["code"], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(
@@ -2854,8 +2848,6 @@ def test_open_apps_are_printed_once_per_phase(monkeypatch, capsys):
     replies = iter([json.dumps({"action": "done", "speech": "ok"})])
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None,
-        captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": ["code", "firefox"]}),
         tools=SimpleNamespace(specs=SPECS),
@@ -3267,7 +3259,7 @@ def test_bad_parameter_observation_carries_the_action_entry(monkeypatch):
     sent, ran = [], []
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {}, get_api_url=lambda: "https://example.invalid/a",
                                     get_fallback_url=lambda: "https://example.invalid/b"),
@@ -3432,7 +3424,7 @@ def _skip_verified_read_run(monkeypatch, script, results=None, in_front=True, ga
 
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot=snap),
         api_manager=SimpleNamespace(get_headers=lambda: {}, get_api_url=lambda: "u",
                                     get_fallback_url=lambda: "f"),
@@ -4189,7 +4181,7 @@ def test_api_failure_ends_with_the_error_and_a_summary(monkeypatch):
     result, _api, _sent = _tp_run(monkeypatch, ["x"] * 10, status=503)
     assert result["error"] == MODEL_SERVICE_DOWN_SPEECH
     assert result["summary"].startswith("No steps ran yet.")
-    api = SimpleNamespace(caption_window=None, captions_enabled=False, spoken=[],
+    api = SimpleNamespace(spoken=[],
                           speak=lambda t: api.spoken.append(t))
     out = _tp_planner.ensure_visible_end(api, result, "voice")
     assert out["speech"] == f"{result['speech']} {result['summary']}"
@@ -4203,7 +4195,7 @@ def test_stop_ends_with_what_was_done(monkeypatch):
     result, _api, _sent = _tp_run(monkeypatch, [_tp_click(1), _tp_click(2)], on_run=stop_after)
     assert result["error"] == "Stopped by user"
     assert result["summary"].startswith("I did 1 step: 1 click.")
-    api = SimpleNamespace(caption_window=None, captions_enabled=False, spoken=[],
+    api = SimpleNamespace(spoken=[],
                           speak=lambda t: api.spoken.append(t), kept=[],
                           _remember_unfinished=lambda s: api.kept.append(s))
     out = _tp_planner.ensure_visible_end(api, result, "text")
@@ -4632,3 +4624,26 @@ def test_the_loop_notes_listings_and_ask_mistai_keeps_the_answer():
     assert "store.note_listing(executed_action, success, result_text)" in loop_src
     src = inspect.getsource(Api.ask_mistai)
     assert src.count("self._note_last_result(") == 2           # chat reply + task speech
+
+
+# ============================================================
+# SUBTITLES: NO REASONING
+# ============================================================
+
+
+def test_the_models_reasoning_and_the_task_text_never_reach_speech_or_subtitles(monkeypatch):
+    """The old caption window showed the model's thinking, the task text and
+    every step. Subtitles follow speech only (Api._show_subtitle, called by
+    speak / speak_narration; tests/test_api.py SUBTITLES pins that), so
+    nothing but the answer may be spoken here."""
+    thought, task = "WOMBAT_REASONING_5512", "press QUOKKA_TASK_8817 then three"
+    shown, narrated = [], []
+    out, api, calls, obs, spoken = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "press_key", "parameter": "3", "thinking": thought, "speech": ""},
+        {"action": "done", "speech": "It shows 23.", "thinking": thought},
+    ], task=task, extra={"_orb": SimpleNamespace(show_subtitle=shown.append),
+                         "speak_narration": lambda *a, **k: narrated.append(a)})
+    assert out["success"] and calls == [("press_key", "3")]
+    said = json.dumps([spoken, narrated, shown])
+    assert thought not in said and "QUOKKA" not in said and "press_key" not in said
+    assert spoken == ["It shows 23."]

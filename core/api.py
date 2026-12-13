@@ -134,14 +134,13 @@ from .config import (
 )
 from .browser_session import NAV_TIMEOUT_MS
 from . import browser_signins
-from .caption import CaptionWindow
 from .click_handler import CoordinateValidator, ImprovedClickHandler, EnhancedUIANavigator
 from . import planner as conversation, workspace as file_search, live_state as clip
 from .live_state import EventBus, LiveStateTracker, window_belongs_to, FileWatcher, StateWatcher
 from .executor import Executor
 from . import greeting
 from . import config
-from .floating_orb import signal_scope, waiting_scope
+from .floating_orb import chat_step_label, signal_scope, waiting_scope
 from .memory import Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS
 from .screen import WindowWatch, CohereVision
 from .tools import ToolRegistry, command_timeout, RUN_COMMAND_MAX_TIMEOUT_S
@@ -2216,17 +2215,12 @@ class WelcomeHomeActionsMixin:
     def _welcome_show(self, chat, recap, source):
         """The routine on screen: wake/clap triggers add Mist's line and the
         recap to the chat (typed/voice turns show the line themselves); the
-        recap also goes to the caption and the orb's note panel."""
+        recap also goes to the orb's note panel."""
         if source in ("wake", "clap"):
             self._notify_js(f'handleGreeting("{esc(chat)}","{esc(recap)}")')
         elif source == "voice" and recap:
             self._notify_js(f'handleGreeting("","{esc(recap)}")')
         if recap:
-            if getattr(self, "captions_enabled", False) and getattr(self, "caption_window", None):
-                try:
-                    self.caption_window.show_status(recap, 8)
-                except Exception:
-                    pass
             orb = getattr(self, "_orb", None)
             if orb is not None:
                 try:
@@ -3476,8 +3470,6 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self._ptt_waiting = threading.Event()
         # Set by a second press during a push-to-talk listen: ends it early.
         self._ptt_stop = threading.Event()
-        self.captions_enabled = False
-        self.caption_window = None
         self._window = None
         stats = self.memory.get_stats()
         print(
@@ -3532,10 +3524,6 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         otherwise indistinguishable from MistAI silently ignoring the user.
         """
         self.last_tts_error = str(message or "Speech engine failed")
-        if getattr(self, "captions_enabled", False) and getattr(
-            self, "caption_window", None
-        ):
-            self.caption_window.show_error(self.last_tts_error, 8)
         self._notify_js(f'handleTtsError("{esc(self.last_tts_error)}")')
 
     def speak(self, text, interrupt=False):
@@ -3547,11 +3535,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         if not text:
             return
         self._last_spoke_at = time.monotonic()  # the heartbeat counts from here
-        if self.captions_enabled and self.caption_window:
-            self.caption_window.show_speech(text, 8)
         if not interrupt:
             self._cut_narration()
         said = text if self.speech_level() == "full" else (speakable(text) or text)
+        self._show_subtitle(said)
         self.tts.say(said, interrupt=interrupt)
 
     speak_now = speak
@@ -3590,8 +3577,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self.speak(said)             # a stand-in engine with no narration channel
             return said
         self._last_spoke_at = now
-        if getattr(self, "captions_enabled", False) and getattr(self, "caption_window", None):
-            self.caption_window.show_speech(said, 8)
+        self._show_subtitle(said)
         say(said)
         return said
 
@@ -3854,24 +3840,62 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         except Exception as e:
             print(f"[Window] Restore after the task skipped: {type(e).__name__}")
 
-    def toggle_captions(self, enabled):
-        self.captions_enabled = enabled
-        if enabled and not self.caption_window:
-            self.caption_window = CaptionWindow()
-        elif not enabled and self.caption_window:
-            self.caption_window.destroy()
-            self.caption_window = None
-        return {"success": True}
+    # -- Subtitles (Settings > General; user_profile "subtitles", default off) --
+    # Shown only while the floating orb is shown, in its "subtitle" panel
+    # (floating_orb.py SUBTITLES; excluded from capture like every panel):
+    # exactly the words Mist says (speak / speak_narration, after the speech
+    # level's cut), nothing at Quiet, never a question (an open confirmation
+    # or ask_user shows in the question bubble and the waiting panel), never
+    # the model's reasoning, the task text or step details. Never logged.
+    SUBTITLES_KEY = "subtitles"
 
-    def show_caption(self, text, kind="system"):
-        if self.captions_enabled and self.caption_window and kind != "user":
-            if kind == "error":
-                self.caption_window.show_error(text, 5)
-            elif kind == "assistant":
-                self.caption_window.show_speech(text, 8)
-            else:
-                self.caption_window.show_status(text, 4)
-        return {"success": True}
+    def subtitles_on(self):
+        """The saved Subtitles setting (off unless turned on), cached."""
+        cached = self.__dict__.get("_subtitles")
+        if cached is None:
+            try:
+                cached = str(self.memory.get_profile(self.SUBTITLES_KEY, "0")) == "1"
+            except Exception:
+                cached = False
+            self.__dict__["_subtitles"] = cached
+        return cached
+
+    def get_subtitles(self):
+        """{on, orb}: the setting, and whether the floating orb it needs is on."""
+        return {"on": self.subtitles_on(), "orb": bool(self.get_floating_orb())}
+
+    def set_subtitles(self, on):
+        on = bool(on)
+        try:
+            self.memory.set_profile(self.SUBTITLES_KEY, "1" if on else "0")
+        except Exception as e:
+            print(f"[Subtitles] setting not saved ({type(e).__name__})")
+            return {"success": False, "on": self.subtitles_on(), "orb": bool(self.get_floating_orb()),
+                    "error": "Could not save this setting"}
+        self.__dict__["_subtitles"] = on
+        print(f"[Subtitles] setting {'on' if on else 'off'}")
+        return {"success": True, "on": on, "orb": bool(self.get_floating_orb())}
+
+    def toggle_captions(self, enabled):
+        """The old Captions toggle (kept for the page): the Subtitles setting."""
+        return self.set_subtitles(enabled)
+
+    def _show_subtitle(self, said):
+        """One spoken line to the orb's subtitle panel (see above). Never raises."""
+        if not said or self.__dict__.get("_question_open", 0) > 0:
+            return
+        try:
+            if not self.subtitles_on() or self.speech_level() == "quiet":
+                return
+        except Exception:
+            return
+        orb = getattr(self, "_orb", None)
+        if orb is None:
+            return
+        try:
+            orb.show_subtitle(said)
+        except Exception as e:
+            print(f"[Subtitles] panel failed ({type(e).__name__})")
 
     # -- Wake word --------------------------------------------------------------
 
@@ -4738,9 +4762,6 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     def get_proactive_status(self):
         return {"enabled": False}
 
-    def get_captions_status(self):
-        return {"enabled": self.captions_enabled}
-
     def set_user_gender(self, gender):
         """Save the gender address. Anything outside GENDER_CHOICES is refused
         and changes nothing (not the saved value, not the voice)."""
@@ -5458,7 +5479,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             "pending_reminders": s["pending_reminders"],
             "wake_word_active": self.wake_word_active,
             "proactive_mode": False,
-            "captions_enabled": self.captions_enabled,
+            "subtitles": self.subtitles_on(),
             "active_window": snap["foreground_window"],
             "api_ready": self.api_manager.has_key,
             "enhanced_utils": self.enhanced_available,
@@ -5816,8 +5837,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     return
                 if input_mode == "voice":
                     self._voice_mark("first_step", end=True)  # later steps: no-op
+                if action == "done":
+                    return          # the answer itself ends the turn (showResult)
+                # The chat's live status line and step list show a friendly
+                # label only (chat_step_label): never the parameter or speech.
                 self._notify_js(
-                    f'handleAgentStep({n},"{esc(action)}","{esc(str(param))}","{esc(speech)}")'
+                    f'handleAgentStep({n},"{esc(action)}","","","{esc(chat_step_label(self, action))}")'
                 )
 
             def _on_done(result):

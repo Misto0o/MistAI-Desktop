@@ -156,7 +156,6 @@ def _log_privacy_run(monkeypatch, replies, answers=(), mode="voice", confirm=("q
     listen = lambda timeout=10: answers.pop(0) if answers else None   # noqa: E731
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
@@ -344,7 +343,6 @@ def _verbose_logs_run(monkeypatch, replies, run=None, answers=(), snapshot=None)
     listen = lambda timeout=10: answers.pop(0) if answers else None   # noqa: E731
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot=snapshot or {"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
@@ -1034,7 +1032,6 @@ def _api(monkeypatch):
     api.uia_nav = SimpleNamespace(invalidate_cache=lambda: None)
     api._stop_requested = threading.Event()
     api._agent_lock, api._agent_state_lock = threading.Lock(), threading.Lock()
-    api.caption_window, api.captions_enabled = None, False
     api.last_result_text = ""
     api._last_opened_app = None
     api._window = None
@@ -1316,7 +1313,7 @@ def _outbound_scrub_run(monkeypatch, *, task=f"why does {TOKEN} fail?", answer=f
     rec = SimpleNamespace(requests=[])
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
                                     get_api_url=lambda: "https://example.invalid/a",
@@ -1458,7 +1455,7 @@ def _injection_flags_run(monkeypatch, action, detail=PAGE):
     rec = SimpleNamespace(requests=[])
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
                                     get_api_url=lambda: "https://example.invalid/a",
@@ -1766,8 +1763,6 @@ def _loop_with_outputs(monkeypatch, steps):
     details = {(a, p): d for a, p, d in steps}
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None,
-        captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(
             snapshot={"foreground_window": "x", "open_apps": [], "screen_resolution": (1, 1)}

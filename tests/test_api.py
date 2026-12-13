@@ -61,6 +61,7 @@
 #   54. LISTENING STATE TESTS
 #   55. ROUTINES TESTS
 #   56. DAILY BRIEFING TESTS
+#   57. SUBTITLES
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -223,7 +224,8 @@ function makeEl(tag) {
     },
     textContent: '', value: '', className: '', disabled: false, placeholder: '',
     scrollTop: 0, scrollHeight: 0, onclick: null, onchange: null, onkeypress: null,
-    appendChild(c) { this.children.push(c); return c; }, remove() {},
+    appendChild(c) { c.parent = this; this.children.push(c); return c; },
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(x => x !== this); this.parent = null; },
     focus() { globalThis.document.activeElement = this; },
     setAttribute() {}, addEventListener(t, fn) { (this.handlers = this.handlers || {})[t] = fn; },
     querySelector() { return makeEl('x'); },
@@ -277,6 +279,10 @@ globalThis.pywebview = {api: {
 %PAGE%
 
 const settle = () => new Promise(r => realSetTimeout(r, 30));
+// What a message shows: its own text, then its visible children's, " | "
+// between parts (a task block: status line | steps chip | answer).
+const deepText = (el) => el.hidden ? '' :
+  [el.textContent, ...el.children.map(deepText)].filter(Boolean).join(' | ');
 let out_actions = [];
 (async () => {
   for (const fn of listeners['pywebviewready'] || []) fn();
@@ -314,7 +320,7 @@ let out_actions = [];
                       wake: document.getElementById('sw-wake').classList.list,
                       wakeCalls: calls.filter(c => c.endsWith('wake_word_detection')),
                       chat: document.getElementById('chat').children.map(m =>
-                        [m.className, m.textContent, m.classList.contains('voice')]),
+                        [m.className, deepText(m), m.classList.contains('voice')]),
                       facts: [document.getElementById('facts-note').textContent,
                               document.getElementById('facts-note').className],
                       popup: {open: document.getElementById('factsModal').classList.contains('open'),
@@ -360,7 +366,7 @@ def _run_page(tmp_path, **config):
     script = tmp_path / "page.js"
     script.write_text(_HARNESS.replace("%CONFIG%", json.dumps(cfg))
                       .replace("%PAGE%", _script()), encoding="utf-8")
-    out = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=30)
+    out = subprocess.run(["node", str(script)], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -1005,7 +1011,7 @@ def test_the_api_key_is_a_password_field_cleared_after_saving():
 def test_icon_only_controls_have_names_and_live_regions_exist():
     for frag in ('id="btn-send" title="Send" aria-label="Send"',
                  'id="btn-stop" title="Stop the current task" aria-label="Stop"',
-                 'id="btn-settings"', 'aria-label="Captions"',
+                 'id="btn-settings"', 'aria-label="Subtitles"',
                  '<div id="chat" role="log" aria-live="polite"',
                  'id="mist-status" role="status" aria-live="polite"'):
         assert frag in HTML, frag
@@ -1018,7 +1024,7 @@ def test_focus_ring_contrast_and_reduced_motion_for_the_rest_of_the_page():
     assert ":focus-visible{outline:none;box-shadow:var(--focus)}" in css
     assert "--muted:#6b8796;" in css and "#4c6472" not in css.split("*/", 1)[1]
     second = css.split("@media (prefers-reduced-motion: reduce){")[2]
-    for rule in (".msg,.modal-content{animation:none !important}",
+    for rule in (".msg,.modal-content,.turn-spin{animation:none !important}",
                  "#chat{scroll-behavior:auto}", "transition:none !important"):
         assert rule in second, rule
     assert ".btn-save,.btn-cancel{font-family:'DM Mono',monospace" in css
@@ -3988,3 +3994,145 @@ def test_the_page_has_the_notice_card_and_the_briefing_switch():
     assert modal.index('id="pane-assistant"') < modal.index('id="sw-briefing"') < modal.index(
         'id="pane-voice"')
     assert "function handleNotice(kind,text)" in HTML and "runStep('briefing',loadBriefing)" in HTML
+
+
+# ============================================================
+# SUBTITLES
+# ============================================================
+# Settings > General "Subtitles" (user_profile "subtitles", default off,
+# saved; needs the floating orb): Api._show_subtitle sends exactly the words
+# Mist says (speak / speak_narration, after the speech level's cut) to the
+# orb's subtitle panel. Nothing at Quiet, never a question, never the model's
+# reasoning, the task text or step details. The old Tk caption window and its
+# call sites are gone; toggle_captions is the setting's old name.
+
+class _SubMemory:
+    def __init__(self, **profile):
+        self.profile = dict(profile)
+
+    def get_profile(self, key, default=None):
+        return self.profile.get(key, default)
+
+    def set_profile(self, key, value):
+        self.profile[key] = value
+
+
+class _SubTts:
+    def __init__(self):
+        self.said, self.narrated = [], []
+
+    def say(self, text, interrupt=False):
+        self.said.append(text)
+
+    def say_narration(self, text):
+        self.narrated.append(text)
+
+    def cut_narration(self):
+        return 0
+
+
+def _sub_api(level="brief", on="1", orb=True):
+    api = Api.__new__(Api)
+    api.memory = _SubMemory(subtitles=on, speech_level=level)
+    api.tts = _SubTts()
+    api.subtitles = []
+    api._orb = SimpleNamespace(show_subtitle=api.subtitles.append) if orb else None
+    return api
+
+
+SUB_ANSWER = ("Your report is saved as report.txt in Documents. It has three sections. "
+              "The first covers sales, the second covers costs, and the third lists next steps. "
+              "See https://example.com/reports/q3?id=12345 for the shared copy.")
+
+
+@pytest.mark.parametrize("level", ["quiet", "brief", "normal", "full"])
+def test_a_subtitle_is_exactly_what_mist_says_at_each_speech_level(level):
+    api = _sub_api(level)
+    said = api.speak_answer(SUB_ANSWER)
+    narrated = api.speak_narration("Navigating to https://example.com/reports/q3", major=True)
+    spoken = api.tts.said + api.tts.narrated
+    assert api.subtitles == spoken                       # the trimmed text, never the full answer
+    if level == "quiet":
+        assert said == "" and narrated == "" and api.subtitles == []     # Quiet shows nothing
+    if level in ("brief", "normal"):
+        assert SUB_ANSWER not in api.subtitles and "https://" not in " ".join(api.subtitles)
+    if level == "full":
+        assert api.subtitles[0] == SUB_ANSWER
+
+
+def test_quiet_shows_nothing_even_for_lines_that_are_always_spoken():
+    api = _sub_api("quiet")
+    api.speak("I couldn't reach my server.")              # errors speak at every level
+    assert api.tts.said == ["I couldn't reach my server."] and api.subtitles == []
+
+
+def test_subtitles_are_off_by_default_and_need_the_setting():
+    api = _sub_api("full", on=None)
+    api.memory.profile.pop("subtitles")
+    assert api.get_subtitles()["on"] is False
+    api.speak("Hello.")
+    assert api.tts.said == ["Hello."] and api.subtitles == []
+    _sub_api("full", orb=False).speak("No orb, no panel, no error.")
+
+
+def test_the_subtitles_setting_is_saved_and_read_back_after_a_restart(monkeypatch, tmp_path):
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "memory.db"))
+    monkeypatch.setattr(Api, "get_floating_orb", lambda self: False)
+    first = Api.__new__(Api)
+    first.memory = Memory()
+    assert first.get_subtitles() == {"on": False, "orb": False}       # default off
+    assert first.set_subtitles(True) == {"success": True, "on": True, "orb": False}
+    first.memory.conn.close()
+    again = Api.__new__(Api)                               # a new launch reads the saved row
+    again.memory = Memory()
+    assert again.get_subtitles()["on"] is True
+    assert again.toggle_captions(False)["on"] is False     # the old name sets the same row
+    again.memory.conn.close()
+    third = Api.__new__(Api)
+    third.memory = Memory()
+    assert third.subtitles_on() is False
+    third.memory.conn.close()
+
+
+def test_a_question_is_never_a_subtitle():
+    from core.floating_orb import waiting_scope
+    api = _sub_api("full")
+    api.orb_option = lambda name: False
+    api.bus = SimpleNamespace(publish=lambda *a, **k: None)
+    with waiting_scope(api, "confirm", "voice", "Delete report.txt?"):
+        api.speak("Delete report.txt?")
+    api.speak("Deleted.")
+    assert api.tts.said == ["Delete report.txt?", "Deleted."]
+    assert api.subtitles == ["Deleted."]
+
+
+def test_only_spoken_lines_reach_subtitles_and_the_caption_window_is_gone():
+    import core.caption as caption
+    assert not hasattr(caption, "CaptionWindow")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    calls = {}
+    for name in ("agent.py", "planner.py", "api.py", "executor.py", "floating_orb.py"):
+        src = open(os.path.join(root, "core", name), encoding="utf-8").read()
+        assert "caption_window" not in src and "captions_enabled" not in src, name
+        calls[name] = (src.count("show_subtitle("), src.count("_show_subtitle("))
+    # Only Api._show_subtitle calls the panel, and only speak / speak_narration call it.
+    assert calls["api.py"] == (4, 3) and calls["floating_orb.py"] == (1, 0)
+    for name in ("show_caption", "get_captions_status"):
+        assert not hasattr(Api, name)
+    assert callable(Api.toggle_captions) and callable(Api.get_subtitles) and callable(Api.set_subtitles)
+
+
+def test_the_subtitles_row_and_button_keep_their_ids():
+    general = HTML.split('id="pane-general"', 1)[1].split('id="pane-voice"', 1)[0]
+    row = general.split('id="row-subtitles"', 1)[1].split("</div>\n          </div>", 1)[0]
+    assert 'data-dep="orb"' in general.split('id="row-subtitles"', 1)[1][:80]
+    assert '<span class="set-name">Subtitles</span>' in row and "Needs the floating orb." in row
+    assert 'id="sw-cap"' in row
+    assert HTML.count('id="sw-cap"') == HTML.count('id="ctrl-caption"') == 1
+    assert HTML.count('id="row-subtitles"') == 1
+    assert 'aria-label="Subtitles"' in HTML
+    for gone in ('aria-label="Captions"', ">Captions<", "'Captions on'", "'Captions off'",
+                 "toggle_captions("):                     # the page uses set_subtitles now
+        assert gone not in HTML, gone
+    js = HTML.split("<script>", 1)[1]
+    assert "pywebview.api.set_subtitles(!capOn)" in js and "runStep('subtitles',loadSubtitles);" in js

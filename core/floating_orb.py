@@ -947,6 +947,28 @@ class signal_scope:
         return False
 
 
+class _question_scope(signal_scope):
+    """signal_scope for "waiting" that also counts the open question on the
+    api (``_question_open``), so a spoken question never becomes a subtitle
+    (Api._show_subtitle): it shows in the question bubble and the waiting
+    panel only."""
+
+    def _count(self, step):
+        try:
+            d = vars(self._api)
+            d["_question_open"] = max(0, int(d.get("_question_open", 0) or 0) + step)
+        except Exception:
+            pass
+
+    def __enter__(self):
+        self._count(1)
+        return super().__enter__()
+
+    def __exit__(self, *exc):
+        self._count(-1)
+        return super().__exit__(*exc)
+
+
 def waiting_scope(api, kind, input_mode, question):
     """The waiting signal for an open confirmation (kind "confirm") or
     ask_user question ("ask"); the question only when Task panels is on."""
@@ -957,7 +979,7 @@ def waiting_scope(api, kind, input_mode, question):
             data["question"] = str(question or "")[:QUESTION_CHARS]
     except Exception:
         pass
-    return signal_scope(api, "waiting", **data)
+    return _question_scope(api, "waiting", **data)
 
 
 def task_outcome(result):
@@ -2107,6 +2129,7 @@ class FloatingOrb:
         self._fs = FullscreenWatch(self._fullscreen_facts)
         self.fs_hidden = False             # hidden because a fullscreen app is in front
         self._note_req = None              # a Welcome home recap waiting for the next tick
+        self._subtitle_req = None          # a spoken line waiting for the next tick (Subtitles)
 
     TICK_S = 0.25
     GRAB_MAX_S = 30.0         # a grab whose release never arrived expires
@@ -2734,6 +2757,14 @@ class FloatingOrb:
             self._note_req = str(text)[:NOTE_MAX_CHARS]
             self._kick.set()
 
+    def show_subtitle(self, text):
+        """Show a spoken line in the "subtitle" panel (Api._show_subtitle
+        decides whether). Applied on the next tick; nothing while the orb is
+        hidden (fullscreen included). Never logged."""
+        if self.visible and text:
+            self._subtitle_req = str(text)[:SUBTITLE_MAX_CHARS]
+            self._kick.set()
+
     def _sync_panels(self, busy):
         """Task panels (Settings "Task panels"): created on first use, placed
         beside the orb away from the target, hidden when the option is off
@@ -2743,20 +2774,24 @@ class FloatingOrb:
         except Exception:
             on = False
         note, self._note_req = self._note_req, None
+        sub = self.__dict__.pop("_subtitle_req", None)
         only = None
         model = getattr(self.panels, "model", None)
         if not on:
-            showing = model is not None and model.visible("note", busy)
-            if not (note or showing):
+            showing = model is not None and (model.visible("note", busy)
+                                             or model.visible("subtitle", busy))
+            if not (note or sub or showing):
                 if self.panels is not None:
                     self.panels.hide_all()
                 return
-            only = NOTE_KINDS
+            only = NOTE_KINDS + SUBTITLE_KINDS
         if self.panels is None:
 
             self.panels = OrbPanels(self._api, self._win)
         if note and getattr(self.panels, "model", None) is not None:
             self.panels.model.set_note(note)
+        if sub and getattr(self.panels, "model", None) is not None:
+            self.panels.model.set_subtitle(sub)
         if self._cur_target:                          # the target's monitor
             t = self._cur_target
             rect, work, scale, maximized = t["rect"], t["work"], t["scale"], t["inside"]
@@ -3020,12 +3055,20 @@ STATUS_KINDS = ("waiting", "error")
 # NOTE_S, kept apart from the task panels' state (a task starting or an answer
 # expiring does not clear it).
 NOTE_KINDS = ("note",)
-ALL_KINDS = STATUS_KINDS + NOTE_KINDS + KINDS
+# SUBTITLES (Settings "Subtitles", Api._show_subtitle): the words Mist is
+# saying, display-only (no buttons), held SUBTITLE_S after the speech ends;
+# kept apart from the task panels' state like the note. Shown with Task panels
+# off too (then only the note and the subtitle show).
+SUBTITLE_KINDS = ("subtitle",)
+ALL_KINDS = STATUS_KINDS + NOTE_KINDS + SUBTITLE_KINDS + KINDS
 SIZES = {"steps": (240, 176), "answer": (280, 140),
-         "waiting": (280, 92), "error": (260, 76), "note": (300, 96)}   # logical px
+         "waiting": (280, 92), "error": (260, 76), "note": (300, 96),
+         "subtitle": (340, 72)}   # logical px
 ANSWER_S = 8.0
 NOTE_S = 20.0
 NOTE_MAX_CHARS = 400
+SUBTITLE_S = 4.0
+SUBTITLE_MAX_CHARS = 300
 MAX_STEPS = 8
 CORNER = 12                  # logical px
 PANEL_BACKGROUND = "#161c26"  # = the page's panel colour, so nothing else shows
@@ -3058,6 +3101,23 @@ def label_for(action, categories=()):
     return "Working"
 
 
+# The chat's step labels (Api._on_step -> handleAgentStep's fifth argument):
+# the orb's labels, plus fixed ones for the loop's own step kinds. A question
+# is "Asked you" (its text shows only in the question bubble).
+CHAT_STEP_LABELS = {"confirm": "Asked you", "ask_user": "Asked you",
+                    "refused": "Skipped a step", "invalid_action": "Skipped a step",
+                    "workspace_required": "Skipped a step",
+                    "inspection_required": "Skipped a step"}
+
+
+def chat_step_label(api, action):
+    """The friendly label of one step for the conversation panel."""
+    fixed = CHAT_STEP_LABELS.get(str(action))
+    if fixed:
+        return fixed
+    return label_for(action, tool_categories(api, action))
+
+
 # ============================================================
 # TOOL CATEGORY LOOKUP
 # ============================================================
@@ -3083,6 +3143,8 @@ class PanelModel:
         self.note = ""                # Welcome home's recap (NOTE_KINDS); not reset by tasks
         self.note_at = None
         self.note_closed = False
+        self.subtitle = ""            # the line Mist is saying (SUBTITLE_KINDS); not reset by tasks
+        self.subtitle_at = None
         self.reset()
 
     def set_note(self, text):
@@ -3090,6 +3152,11 @@ class PanelModel:
             self.note = str(text or "")[:NOTE_MAX_CHARS]
             self.note_at = self._clock()
             self.note_closed = False
+
+    def set_subtitle(self, text):
+        with self._lock:
+            self.subtitle = str(text or "")[:SUBTITLE_MAX_CHARS]
+            self.subtitle_at = self._clock()
 
     def reset(self):
         with self._lock:
@@ -3139,6 +3206,7 @@ class PanelModel:
             if data.get("on"):
                 self.waiting = {"text": str(data.get("question", "")),
                                 "hint": WAIT_HINTS.get((data.get("kind"), data.get("mode")), "")}
+                self.subtitle, self.subtitle_at = "", None   # a question is never a subtitle
             else:
                 self.waiting = None
         elif sig == "finished":
@@ -3163,6 +3231,8 @@ class PanelModel:
             self.spoken_until = self._clock()
         if speaking and self.error_at is not None:
             self.error_at = self._clock()
+        if speaking and self.subtitle_at is not None:
+            self.subtitle_at = self._clock()   # held SUBTITLE_S after the speech ends
 
     def expired(self):
         if self.answer_at is None:
@@ -3179,6 +3249,9 @@ class PanelModel:
         if kind == "note":
             return (bool(self.note) and not self.note_closed
                     and self._clock() - self.note_at <= NOTE_S)
+        if kind == "subtitle":
+            return (bool(self.subtitle) and self.subtitle_at is not None
+                    and self._clock() - self.subtitle_at <= SUBTITLE_S)
         if self.ended or kind in self.closed or self.expired():
             return False
         if kind == "answer":
@@ -3197,6 +3270,8 @@ class PanelModel:
                 return {"kind": kind, "text": self.error}
             if kind == "note":
                 return {"kind": kind, "text": self.note}
+            if kind == "subtitle":
+                return {"kind": kind, "text": self.subtitle}
             return {"kind": kind, "text": self.answer}
 
     def close(self, kind):
@@ -3240,8 +3315,8 @@ class PanelBridge:
         return {"ok": True}
 
     def dismiss(self):
-        """The task panels' close button; the status panels have none."""
-        if self._kind in STATUS_KINDS:
+        """The task panels' close button; the status and subtitle panels have none."""
+        if self._kind in STATUS_KINDS + SUBTITLE_KINDS:
             return {"ok": False}
         self._panels.model.close(self._kind)
         return {"ok": True}

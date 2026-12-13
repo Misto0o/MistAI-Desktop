@@ -2520,10 +2520,6 @@ class AgentLoop:
 
         self._phase_task = task  # a task about looks keeps vision for browser pages
         print(f"\n[AgentLoop] Task: {log_text(task)}")
-        if self.api.caption_window and self.api.captions_enabled:
-            self.api.caption_window.show_status(
-                f"\U0001f916 Starting: {task[:60]}...", 3
-            )
 
         while steps_taken < self.MAX_STEPS:
             if self.api._stop_requested.is_set():
@@ -2736,8 +2732,6 @@ class AgentLoop:
                                        else MODEL_SERVICE_DOWN_SPEECH)
                         print(f"[AgentLoop] all models failed -- told the user "
                               f"({'key rejected' if message == KEY_REJECTED_SPEECH else 'service down' if message == MODEL_SERVICE_DOWN_SPEECH else 'backend message'})")
-                        if self.api.caption_window and self.api.captions_enabled:
-                            self.api.caption_window.show_error(message, 5)
                         if input_mode == "voice":
                             self.api.speak(message)
                         return {"success": False, "error": message, "speech": message}
@@ -2753,8 +2747,6 @@ class AgentLoop:
                     print(f"[AgentLoop] Network error: {type(e).__name__} after {elapsed:.1f}s")
                     PROVIDERS.failed("AgentLoop", current, exc=e)
                     self._publish_step("failed")    # the orb goes home, panels close
-                    if self.api.caption_window and self.api.captions_enabled:
-                        self.api.caption_window.show_error(NETWORK_FAILURE_SPEECH, 5)
                     if input_mode == "voice":
                         self.api.speak(NETWORK_FAILURE_SPEECH)
                     return {"success": False, "error": NETWORK_FAILURE_SPEECH,
@@ -2769,8 +2761,6 @@ class AgentLoop:
 
                 cmd = self._parse_cmd(raw)
                 if not cmd:
-                    if self.api.caption_window and self.api.captions_enabled:
-                        self.api.caption_window.show_error("Could not parse response", 5)
                     return {"success": False, "error": "Could not parse LLM response"}
 
                 if cmd.get("action") == "parse_retry":
@@ -2820,8 +2810,6 @@ class AgentLoop:
             speech = cmd.get("speech", "")
             thinking = cmd.get("thinking", "")
 
-            if thinking and self.api.caption_window and self.api.captions_enabled:
-                self.api.caption_window.show_thinking(thinking, 6)
             if thinking:
                 print(f"  [Think] {log_text(thinking, unit='words')}")
             # A done's speech is the answer: log its length, never its text.
@@ -3139,8 +3127,6 @@ class AgentLoop:
                     continue
                 print("  [DoneCheck] zero-action done again; not reported as done")
                 self.api.speak(ZERO_ACTION_SPEECH)
-                if self.api.caption_window and self.api.captions_enabled:
-                    self.api.caption_window.show_speech(ZERO_ACTION_SPEECH, 6)
                 self._print_step_times(steps_taken, step_times)
                 return {"success": False, "error": "no action taken",
                         "speech": ZERO_ACTION_SPEECH, "steps": steps_taken}
@@ -3164,8 +3150,6 @@ class AgentLoop:
             if missing:
                 print("  [DoneCheck] file still missing; not reported as done")
                 self.api.speak(FILE_NOT_SAVED_SPEECH)
-                if self.api.caption_window and self.api.captions_enabled:
-                    self.api.caption_window.show_speech(FILE_NOT_SAVED_SPEECH, 6)
                 self._print_step_times(steps_taken, step_times)
                 return {"success": False, "error": "file not saved",
                         "speech": FILE_NOT_SAVED_SPEECH, "steps": steps_taken}
@@ -3364,8 +3348,6 @@ class AgentLoop:
                     # there is still no answer: say so, never finish silently.
                     print("  [DoneCheck] Still no answer; finishing with an honest line")
                     self.api.speak(NO_ANSWER_SPEECH)
-                    if self.api.caption_window and self.api.captions_enabled:
-                        self.api.caption_window.show_speech(NO_ANSWER_SPEECH, 6)
                     self._print_step_times(steps_taken, step_times)
                     return {"success": False, "error": "no answer",
                             "speech": NO_ANSWER_SPEECH, "steps": steps_taken}
@@ -3404,13 +3386,9 @@ class AgentLoop:
                 if speech:
                     self._publish_step("done", speech)
                     self._speak_done(speech, said_by_model, param)
-                    if self.api.caption_window and self.api.captions_enabled:
-                        self.api.caption_window.show_speech(speech, 6)
                 self._print_step_times(steps_taken, step_times)
                 return {"success": True, "speech": speech, "steps": steps_taken}
 
-            if self.api.caption_window and self.api.captions_enabled:
-                self.api.caption_window.show_action(action, str(param)[:50], 4)
 
             self._publish_step(action)
             # A key that usually opens a dialog: the window in front before it,
@@ -3769,8 +3747,6 @@ class AgentLoop:
             if loop_verdict == "stop":
                 print("  [Loop] the same steps repeated again after a warning; the phase ends")
                 self.api.speak(LOOP_SPEECH)
-                if self.api.caption_window and self.api.captions_enabled:
-                    self.api.caption_window.show_speech(LOOP_SPEECH, 6)
                 self._print_step_times(steps_taken, step_times)
                 return {"success": False, "error": "loop", "speech": LOOP_SPEECH,
                         "steps": steps_taken}
@@ -3801,10 +3777,6 @@ class AgentLoop:
                 )
                 self._shrink_old_reads(history, full_reads)
 
-        if self.api.caption_window and self.api.captions_enabled:
-            self.api.caption_window.show_error(
-                f"Max steps ({self.MAX_STEPS}) reached", 5
-            )
         return {"success": False, "error": f"Hit max steps ({self.MAX_STEPS})"}
 
     # The UIA walk of a big window (VS Code) took 7-8s in a real run.

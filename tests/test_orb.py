@@ -88,6 +88,7 @@
 #   81. ORB BEHAVIOR SETTINGS TESTS
 #   82. WELCOME HOME NOTE PANEL
 #   83. WELCOME HOME NOTE PANEL TESTS
+#   84. SUBTITLES PANEL
 # ============================================================
 
 """The floating orb: window, states, layout geometry, motion and panels."""
@@ -3569,7 +3570,8 @@ def test_the_status_panels_cannot_be_dismissed_and_kinds_stay_put():
     assert op.PanelBridge(panels, "error").dismiss() == {"ok": False}
     assert op.PanelBridge(panels, "steps").dismiss() == {"ok": True}
     assert op.KINDS == ("steps", "answer")
-    assert op.ALL_KINDS == ("waiting", "error", "note", "steps", "answer")
+    assert op.ALL_KINDS == ("waiting", "error", "note", "subtitle", "steps", "answer")
+    assert op.PanelBridge(panels, "subtitle").dismiss() == {"ok": False}   # display-only
     assert op.PanelBridge(panels, "note").dismiss() == {"ok": True}   # Welcome home's recap
 
 
@@ -4824,7 +4826,7 @@ def test_the_sidebar_has_no_switches_and_general_holds_the_on_screen_ones():
     assert 'class="sw"' not in side and '<div class="card-title">System</div>' not in HTML
     general = HTML.split('id="pane-general"', 1)[1].split('id="pane-voice"', 1)[0]
     labels = re.findall('<span class="set-name">([^<]+)</span>', general)
-    assert labels[:3] == ["Captions", "Floating orb", "Task panels"]
+    assert labels[:3] == ["Floating orb", "Task panels", "Subtitles"]   # Subtitles need the orb
     for gone in ("Orb follows the task", "Orb points before clicking", "Idle drift",
                  "Reset panel positions", "Panels: top right", 'id="sel-panel_anchor"',
                  'id="btn-panel_reset"', "sw-orb_flight", "sw-orb_pointer", "sw-orb_idle_drift"):
@@ -5021,9 +5023,10 @@ def test_floating_orb_routes_a_note_even_with_task_panels_off():
     orb._cur_target = {"rect": (0, 0, 10, 10), "work": ORB_PANELS_WORK, "scale": 1.0,
                        "inside": False}
     orb._sync_panels(False)
-    assert orb.panels.model.note == "Last time: P." and calls == [op.NOTE_KINDS]
+    only = op.NOTE_KINDS + op.SUBTITLE_KINDS                   # the note (and a subtitle) only
+    assert orb.panels.model.note == "Last time: P." and calls == [only]
     orb._sync_panels(False)                                    # still showing: still only the note
-    assert calls[-1] == op.NOTE_KINDS
+    assert calls[-1] == only
     orb.panels.model.close("note")
     orb._sync_panels(False)
     assert calls[-1] == "hide_all"
@@ -5043,3 +5046,95 @@ def test_panel_page_draws_the_note_as_text_with_its_close_button():
     assert "panel.className='panel'+(s.kind==='note'?' note':'');" in PANEL_HTML
     assert "body.textContent=String(s.text||'');" in PANEL_HTML
     assert "note" not in op.STATUS_KINDS                       # status kinds lose the close button
+
+
+# ============================================================
+# SUBTITLES PANEL
+# ============================================================
+# Settings "Subtitles" (Api._show_subtitle): the words Mist says, in a
+# display-only orb panel kind that is hardened like every panel (excluded
+# from capture, never activated, in handles() so OCR masks it), held
+# SUBTITLE_S after the speech ends, cleared by an open question, and kept
+# apart from the task panels' state like the Welcome home note.
+
+def test_the_subtitle_panel_is_excluded_from_capture(monkeypatch):
+    monkeypatch.delenv("MISTAI_ORB_DEBUG_CAPTURE", raising=False)
+    panels, bus, wv, win, clock = _panels(monkeypatch)
+    panels.model.set_subtitle("Opening Notepad.")
+    panels.update(ORB, None, ORB_PANELS_WORK, 1.0, busy=False,
+                  only=op.NOTE_KINDS + op.SUBTITLE_KINDS)
+    assert len(wv.created) == 1 and panels.shown == {"subtitle": True}
+    kw = wv.created[0].kw
+    assert kw["js_api"]._kind == "subtitle"
+    assert kw["focus"] is False and kw["on_top"] and kw["frameless"]     # never steals focus
+    _show_all(wv)
+    hwnd = panels.hwnds["subtitle"]
+    assert ("affinity", hwnd, fo.WDA_EXCLUDEFROMCAPTURE) in win.calls     # the flag is applied
+    assert ("exstyle", hwnd, fo.WS_EX_TOOLWINDOW | fo.WS_EX_NOACTIVATE) in win.calls
+    assert hwnd in panels.handles()                       # OCR mask + input refusal cover it
+    assert panels.model.state("subtitle") == {"kind": "subtitle", "text": "Opening Notepad."}
+
+
+def test_a_subtitle_is_held_after_the_speech_and_a_question_clears_it():
+    clock = _OrbPanelsClock()
+    model = op.PanelModel(clock)
+    assert not model.visible("subtitle", False)
+    model.set_subtitle("x" * 500)
+    assert len(model.subtitle) == op.SUBTITLE_MAX_CHARS
+    clock.t += op.SUBTITLE_S - 0.1
+    model.mark_speaking(True)                             # still speaking: held from now
+    clock.t += op.SUBTITLE_S - 0.1
+    assert model.visible("subtitle", True)
+    clock.t += 0.2
+    assert not model.visible("subtitle", True)            # gone SUBTITLE_S after the speech
+    model.set_subtitle("Done.")
+    model.reset()                                         # a task starting keeps it
+    assert model.visible("subtitle", True)
+    model.on_event(events.Event(events.ORB_SIGNAL, {"signal": "waiting", "on": True,
+                                                    "kind": "ask", "mode": "voice"}, ""))
+    assert not model.visible("subtitle", True) and model.subtitle == ""
+
+
+def test_the_subtitle_page_is_display_only_text():
+    body = PANEL_HTML.split("}else if(s.kind==='subtitle'){", 1)[1].split("}else if", 1)[0]
+    assert "body.textContent=String(s.text||'');" in body and "innerHTML" not in body
+    assert "close.parentNode.removeChild(close)" in body                # no close button
+    assert "stop.parentNode.removeChild(stop)" in body                  # no Stop talking
+
+
+def test_floating_orb_routes_a_subtitle_even_with_task_panels_off():
+    api = SimpleNamespace(orb_option=lambda n: False, bus=_Bus())
+    orb = fo.FloatingOrb(api, webview=_OrbPanelsWebview(), html="<p>")
+    orb.show_subtitle("ignored while hidden")
+    assert orb._subtitle_req is None
+    orb.visible = True
+    orb.show_subtitle("Opening Notepad.")
+    calls = []
+
+    class _Panels:
+        def __init__(self):
+            self.model = op.PanelModel(_OrbPanelsClock())
+
+        def update(self, *a, **k):
+            calls.append(k.get("only"))
+
+        def hide_all(self):
+            calls.append("hide_all")
+
+    orb.panels = _Panels()
+    orb._cur_target = {"rect": (0, 0, 10, 10), "work": ORB_PANELS_WORK, "scale": 1.0,
+                       "inside": False}
+    orb._sync_panels(False)
+    assert orb.panels.model.subtitle == "Opening Notepad."
+    assert calls == [op.NOTE_KINDS + op.SUBTITLE_KINDS]
+
+
+def test_chat_step_labels_are_the_orbs_and_never_a_parameter():
+    api = SimpleNamespace(tools=SimpleNamespace(get=lambda a: SimpleNamespace(
+        categories={"type_text": ("type",), "open_app": ("app",)}.get(a, ()))))
+    assert op.chat_step_label(api, "type_text") == "Typing"
+    assert op.chat_step_label(api, "open_app") == "Opening an app"
+    assert op.chat_step_label(api, "confirm") == op.chat_step_label(api, "ask_user") == "Asked you"
+    assert op.chat_step_label(api, "refused") == "Skipped a step"
+    assert op.chat_step_label(api, "something_new") == "Working"
+    assert op.chat_step_label(SimpleNamespace(), "type_text") == "Working"   # never raises

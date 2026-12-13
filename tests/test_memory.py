@@ -1032,8 +1032,6 @@ def test_explicit_path_answer_clears_the_latched_workspace_gate(tmp_path, monkey
         }
     )
     api.vision = SimpleNamespace(ready=False)
-    api.caption_window = None
-    api.captions_enabled = False
     api.memory = SimpleNamespace(add_action=lambda *_args: None)
     api.task_memory = SimpleNamespace(get_hints_for_task=lambda _task: [])
     api.api_manager = SimpleNamespace(
@@ -1099,8 +1097,6 @@ def test_portfolio_path_handoff_inspects_patches_and_opens_same_project(tmp_path
         }
     )
     api.vision = SimpleNamespace(ready=False)
-    api.caption_window = None
-    api.captions_enabled = False
     api.memory = SimpleNamespace(add_action=lambda *_args: None)
     api.task_memory = SimpleNamespace(
         get_hints_for_task=lambda _task: [], record=lambda *_args: None

@@ -835,12 +835,6 @@ class PlanRunner:
                     break
                 node = ready[0]
 
-                if api.caption_window and api.captions_enabled:
-                    api.caption_window.show_status(
-                        f"Phase {plan.count(DONE) + 1}/{len(plan.nodes)}: "
-                        f"{node.desc[:50]}",
-                        4,
-                    )
 
                 plan.mark(node.id, RUNNING)
                 self._persist(record, plan)
@@ -1504,8 +1498,6 @@ def ensure_visible_end(api, result, input_mode):
         result["speech"] = msg
         outcome, reason = task_outcome(result if result.get("error") != "crash" else None)
         print(f"[Task] ended without an answer -- told the user ({reason or outcome})")
-        if getattr(api, "caption_window", None) and getattr(api, "captions_enabled", False):
-            api.caption_window.show_error(msg, 5)
         if input_mode == "voice":
             api.speak(msg)
     except Exception as e:
@@ -1554,8 +1546,6 @@ def _with_summary(api, result, input_mode):
         result["speech"] = f"{lead} {summary}".strip()
         outcome, reason = task_outcome(result)
         print(f"[Task] ended unfinished -- progress summary shown ({reason or outcome})")
-        if getattr(api, "caption_window", None) and getattr(api, "captions_enabled", False):
-            api.caption_window.show_error(result["speech"], 8)
         if input_mode == "voice":
             text = summary if said else result["speech"]
             speak_answer = (getattr(api, "speak_answer", None)

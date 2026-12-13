@@ -230,7 +230,6 @@ def _confirmation_answers_run(monkeypatch, replies, answers, mode="voice", confi
 
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
@@ -676,7 +675,7 @@ def test_ask_user_passes_a_profile_only_when_one_is_chosen(monkeypatch, value, e
                                            {"action": "done", "speech": "ok"}])
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": []}),
         api_manager=SimpleNamespace(get_headers=lambda: {}, get_api_url=lambda: "u",
                                     get_fallback_url=lambda: "f"),
@@ -778,7 +777,7 @@ def test_the_agent_hands_an_unspoken_question_to_the_screen_prompt(monkeypatch):
     tts = SimpleNamespace(speaking=False, dropped=0)
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": []}),
         api_manager=SimpleNamespace(get_headers=lambda: {}, get_api_url=lambda: "u",
                                     get_fallback_url=lambda: "f"),
@@ -918,7 +917,7 @@ def _confirmation_answers_loop(monkeypatch, safe, replies):
     calls, asked = [], []
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
                                     get_api_url=lambda: "https://example.invalid/a",
@@ -1158,7 +1157,6 @@ def _confirmation_buttons_loop(monkeypatch, api, replies, mode="voice"):
     replies = iter(json.dumps(r) for r in replies)
     calls = []
     api.task_memory = SimpleNamespace(get_hints_for_task=lambda _t: [])
-    api.caption_window, api.captions_enabled = None, False
     api.live = SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)})
     api.api_manager = SimpleNamespace(get_headers=lambda: {},
                                       get_api_url=lambda: "https://example.invalid/a",
@@ -1526,7 +1524,6 @@ def _ask_before_sending_run(monkeypatch, replies, answers, *, mode="when_unsure"
 
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
@@ -2012,7 +2009,7 @@ def _remembered_approvals_run(monkeypatch, memory, replies, answers, *, mode="wh
 
     api.__dict__.update(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
                                     get_api_url=lambda: "https://example.invalid/a",
@@ -3037,7 +3034,7 @@ def test_guard_questions_go_through_the_agent_confirmation_flow(monkeypatch):
     asked, sent, requests = [], [], []
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: [], record=lambda *a: None),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1),
                                        "foreground_window": ctx.title}),
         api_manager=SimpleNamespace(get_headers=lambda: {},

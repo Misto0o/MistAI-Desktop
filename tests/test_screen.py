@@ -806,7 +806,7 @@ def test_each_phase_starts_by_marking(monkeypatch):
     marks = []
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False, _stop_requested=threading.Event(),
+        _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
                                     get_api_url=lambda: "https://example.invalid/a",
@@ -1129,8 +1129,6 @@ def _loop_api(script, snap=None):
     snap = snap or {"open_apps": ["code"], "foreground_hwnd": 1, "foreground_window": "Editor"}
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None,
-        captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot=snap, refresh=lambda: refreshes.append(1)),
         api_manager=SimpleNamespace(

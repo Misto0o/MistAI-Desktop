@@ -710,7 +710,6 @@ def _loop_marks(monkeypatch, replies, mode="voice", answers=("yes",)):
     timer = VoiceTimer(log=lines.append)
     api = SimpleNamespace(
         task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
-        caption_window=None, captions_enabled=False,
         _stop_requested=threading.Event(),
         live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
         api_manager=SimpleNamespace(get_headers=lambda: {},
@@ -1974,15 +1973,21 @@ def test_push_to_talk_shows_the_turn(monkeypatch, capsys):
 
 # -- the page -----------------------------------------------------------------------
 
-def test_page_handlers_use_text_only_and_reset_the_step_card():
+def test_page_handlers_use_text_only_and_steps_open_the_task_block():
     js = _script()
     turn = js.split("function handleVoiceTurn(text){", 1)[1].split("\n}\n", 1)[0]
     reply = js.split("function handleVoiceReply(success,speech,steps,error){", 1)[1] \
         .split("\n}\n", 1)[0]
-    assert "stepEl=null;" in turn and "stepEl=null;" in reply
+    assert "stepEl" not in js and "step-progress" not in HTML     # the old step card is gone
     assert "addMsg(String(text||''),'user').classList.add('voice');" in turn
     assert "showResult(" in reply
     assert "innerHTML" not in turn + reply
+    # Every function that puts task text into the chat writes textContent only.
+    for name in ("function newTurn(){", "function handleAgentStep(n,action,param,speech,label){",
+                 "function finishTurn(t,res){", "function showResult(res) {",
+                 "function handleGreeting(speech,recap){"):
+        body = js.split(name, 1)[1].split("\n}\n", 1)[0]
+        assert "innerHTML" not in body, name
     # One display path for typed and voice turns.
     assert js.count("function showResult(res)") == 1 and "showResult(res);" in js
     assert ".msg.user.voice::before{content:'\U0001F3A4';" in HTML
@@ -2005,7 +2010,11 @@ def _python_notifications(words, result, steps_between=()):
     return [{"js": turn}] + [{"js": s} for s in steps_between] + [{"js": reply}]
 
 
-STEPS = ['handleAgentStep(1,"open_app","notepad","")', 'handleAgentStep(2,"type_text","x","")']
+# As Api.ask_mistai's _on_step sends them: the action, no parameter or
+# speech, and the friendly label (floating_orb.chat_step_label).
+STEPS = ['handleAgentStep(1,"open_app","","","Opening an app")',
+         'handleAgentStep(2,"type_text","","","Typing")']
+TURN = "msg assistant turn"
 
 
 # ============================================================
@@ -2016,26 +2025,118 @@ STEPS = ['handleAgentStep(1,"open_app","notepad","")', 'handleAgentStep(2,"type_
 def test_one_voice_turn_on_the_page(tmp_path):
     actions = _python_notifications(HEARD, _ok(), STEPS)
     r = _run_page(tmp_path, actions=actions)
+    # While it runs: one block with the live status line (label + step number).
+    assert r["actions"][2]["chat"] == [["msg user", HEARD, True],
+                                       [TURN, "Typing · step 2", False]]
     chat = r["actions"][-1]["chat"]
     assert chat == [
         ["msg user", HEARD, True],                  # exactly what was heard, with the mic
-        ["step-progress", "", False],
-        ["msg assistant", REPLY, False],
-        ["msg memory", "Completed in 2 steps", False],
+        [TURN, "2 steps | " + REPLY, False],        # ONE block: steps chip, then the answer
     ]
     assert r["actions"][-1]["errors"] == []
 
 
 @needs_node
-def test_two_voice_tasks_in_a_row_get_separate_step_cards(tmp_path):
+def test_two_voice_tasks_in_a_row_get_separate_blocks(tmp_path):
     actions = (_python_notifications("open notepad", _ok("Done.", 1), STEPS[:1])
                + _python_notifications("open calculator", _ok("Done too.", 2), STEPS))
     chat = _run_page(tmp_path, actions=actions)["actions"][-1]["chat"]
-    assert [c[0] for c in chat] == [
-        "msg user", "step-progress", "msg assistant", "msg memory",
-        "msg user", "step-progress", "msg assistant", "msg memory",
-    ]
-    assert [c[1] for c in chat if c[2]] == ["open notepad", "open calculator"]
+    assert chat == [["msg user", "open notepad", True], [TURN, "1 step | Done.", False],
+                    ["msg user", "open calculator", True], [TURN, "2 steps | Done too.", False]]
+
+
+# ============================================================
+# ONE BLOCK PER TASK (the conversation panel)
+# ============================================================
+# A task's steps, live status and answer are one Mist message: no step card,
+# no done card, no separate "Completed in N steps" line; the steps chip opens
+# the step list; a question shows once, in its own bubble.
+
+_CHIP = ("chat.children[chat.children.length-1].children"
+         ".find(c => c.className === 'turn-chip').onclick();")
+
+
+@needs_node
+def test_the_steps_chip_opens_the_step_list_with_repeats_folded(tmp_path):
+    steps = STEPS + ['handleAgentStep(3,"type_text","","","Typing")',
+                     'handleAgentStep(4,"done","","","")']       # never sent; ignored anyway
+    actions = _python_notifications("x", _ok("All set.", 4), steps) + [{"js": _CHIP}, {"js": _CHIP}]
+    r = _run_page(tmp_path, actions=actions)
+    shut, opened, closed = (r["actions"][i]["chat"][-1] for i in (-3, -2, -1))
+    assert shut == [TURN, "4 steps | All set.", False]
+    assert opened == [TURN, "4 steps | Opening an app | Typing ×2 | All set.", False]
+    assert closed == shut
+    assert "Completed in" not in json.dumps(r) and "done" not in opened[1]
+
+
+@needs_node
+def test_a_question_shows_once_and_the_block_stays_last(tmp_path):
+    actions = [{"js": 'handleVoiceTurn("find my file")'},
+               {"js": STEPS[0]},
+               {"js": 'handleAgentStep(2,"ask_user","","","Asked you")'},
+               {"js": 'showAskUserPrompt("Which folder?")'},
+               {"js": 'handleAgentStep(3,"find_file","","","Working with files")'},
+               {"js": 'handleVoiceReply(true,"Found it.",3,"")'}]
+    r = _run_page(tmp_path, actions=actions)
+    asked = r["actions"][3]["chat"]
+    assert [c[0] for c in asked] == ["msg user", TURN, "msg assistant"]
+    assert asked[1][1] == "Asked you · step 2"          # the label, never the question
+    running = r["actions"][4]["chat"]
+    assert [c[0] for c in running] == ["msg user", "msg assistant", TURN]   # moved below it
+    chat = r["actions"][-1]["chat"]
+    assert chat == [["msg user", "find my file", True],
+                    ["msg assistant", "Which folder?", False],
+                    [TURN, "3 steps | Found it.", False]]
+    assert json.dumps(chat).count("Which folder?") == 1
+
+
+@needs_node
+def test_a_chat_reply_is_a_block_with_no_chip_and_old_four_argument_steps_still_work(tmp_path):
+    actions = (_python_notifications("hi", _ok("Hello!", 0))
+               + [{"js": 'handleVoiceTurn("open it")'},
+                  {"js": 'handleAgentStep(1,"open_app","notepad","")'}])   # old 4-arg form
+    chat = _run_page(tmp_path, actions=actions)["actions"][-1]["chat"]
+    assert chat[1] == [TURN, "Hello!", False]
+    assert chat[-1] == [TURN, "Working · step 1", False]    # no parameter shown, ever
+    assert "notepad" not in json.dumps(chat)
+
+
+@needs_node
+def test_a_failed_task_ends_its_block_and_a_background_task_closes_when_idle(tmp_path):
+    failed = {"success": False, "command": {"speech": "Stopped."}, "steps": 2, "error": "stopped by user"}
+    running = {"success": False, "command": {"speech": ""}, "steps": 0, "error": "still_running"}
+    actions = (_python_notifications("a", failed, STEPS)
+               + _python_notifications("b", running, STEPS[:1])
+               + [{"js": "syncBusy();"}])
+    r = _run_page(tmp_path, actions=actions)
+    before = r["actions"][-2]["chat"]
+    assert before[1] == [TURN, "2 steps | Stopped.", False]
+    assert before[3] == [TURN, "Opening an app · step 1", False]       # still running
+    assert before[4][0] == "msg system"
+    after = r["actions"][-1]["chat"]
+    assert after[-1] == [TURN, "1 step", False]         # closed once Python says idle, below the note
+    assert r["actions"][-1]["errors"] == []
+
+
+@needs_node
+def test_welcome_home_greeting_and_recap_are_one_block(tmp_path):
+    actions = [{"js": 'handleGreeting("Welcome home.","Last time: Mist.")'},
+               {"js": 'handleVoiceTurn("i\'m home")'},
+               {"js": 'handleGreeting("","Last time: Mist.")'},
+               {"js": 'handleVoiceReply(true,"Welcome home.",0,"")'}]
+    chat = _run_page(tmp_path, actions=actions)["actions"][-1]["chat"]
+    assert chat == [[TURN, "Welcome home. | Last time: Mist.", False],
+                    ["msg user", "i'm home", True],
+                    [TURN, "Welcome home. | Last time: Mist.", False]]
+
+
+def test_python_sends_the_step_label_and_never_the_done_step_or_a_parameter():
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "core", "api.py"), encoding="utf-8").read()
+    body = src.split("def _on_step(n, action, param, speech):", 1)[1].split("def _on_done", 1)[0]
+    assert 'if action == "done":' in body                       # the answer ends the turn
+    assert "handleAgentStep({n},\"{esc(action)}\",\"\",\"\",\"{esc(chat_step_label(self, action))}\")" in body
+    assert "esc(str(param))" not in body and "esc(speech)" not in body
 
 
 @needs_node
@@ -2088,11 +2189,12 @@ def test_show_result_prefers_speech_after_busy_and_still_running():
     js = _script()
     body = js.split("function showResult(res) {", 1)[1].split("\n}\n", 1)[0]
     order = [body.index(s) for s in ("res.error === 'busy'", "res.error === 'still_running'",
-                                     "String(res.command.speech || '').trim()",
+                                     "} else if (speech.trim()) {",
                                      "addMsg('Error: ' + (res.error || 'Unknown'), 'error');")]
     assert order == sorted(order)
-    assert "addMsg(String(res.command.speech), 'assistant');" in body
-    assert "innerHTML" not in body          # addMsg writes textContent only
+    # A failure Mist explained is the answer of the task's block (failed look).
+    assert "finishTurn(t || newTurn(), {steps: res.steps, answer: speech, failed: true});" in body
+    assert "innerHTML" not in body          # every path writes textContent only
 
 
 # ============================================================
@@ -2116,7 +2218,7 @@ def test_typed_no_answer_shows_the_honest_line_and_no_speech_shows_the_error(tmp
     chat = r["actions"][-1]["chat"]
     assert [c[:2] for c in chat] == [
         ["msg user", "question 0"],
-        ["msg assistant", "I couldn't read the answer."],
+        ["msg assistant turn", "3 steps | I couldn't read the answer."],
         ["msg user", "question 1"],
         ["msg error", "Error: boom"],
     ]
@@ -2132,7 +2234,7 @@ def test_an_api_error_is_shown_once_typed_and_voice(tmp_path):
     texts = [c[1] for c in chat]
     assert texts.count(message) == 2                       # once per turn
     assert not any(t.startswith("Error:") for t in texts)
-    assert [c[0] for c in chat if c[1] == message] == ["msg assistant", "msg assistant"]
+    assert [c[0] for c in chat if c[1] == message] == ["msg assistant turn", "msg assistant turn"]
 
 
 @needs_node
@@ -2142,7 +2244,7 @@ def test_voice_no_answer_shows_the_honest_line_and_no_speech_shows_the_error(tmp
     chat = _run_page(tmp_path, actions=actions)["actions"][-1]["chat"]
     assert chat == [
         ["msg user", "what does it say", True],
-        ["msg assistant", "I couldn't read the answer.", False],
+        ["msg assistant turn", "3 steps | I couldn't read the answer.", False],
         ["msg user", "and now", True],
         ["msg error", "Error: boom", False],
     ]
@@ -3144,7 +3246,6 @@ def test_wake_loop_phrase_after_a_clap_run_joins_it_and_reaches_nothing(monkeypa
 def test_push_to_talk_phrase_runs_the_routine_before_the_router(monkeypatch):
     api = _ptt_api(monkeypatch, heard="I'm home")
     del api.ask_mistai                                    # the real ask_mistai
-    api.captions_enabled = False
     api._welcome_open_vscode = lambda folder: (True, "")
     monkeypatch.setattr("core.planner._llm", lambda *a, **k: pytest.fail("router called"))
     assert api.push_to_talk() == {"success": True}
@@ -3701,7 +3802,6 @@ def _narr_api(monkeypatch, level):
     api = Api.__new__(Api)
     api.memory = SimpleNamespace(
         get_profile=lambda key, default: level if key == "speech_level" else default)
-    api.captions_enabled, api.caption_window = False, None
     api.tts = _NarrTTS()
     return api, now
 
