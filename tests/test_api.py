@@ -62,6 +62,7 @@
 #   55. ROUTINES TESTS
 #   56. DAILY BRIEFING TESTS
 #   57. SUBTITLES
+#   58. REMINDERS THAT FIRE
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -4136,3 +4137,314 @@ def test_the_subtitles_row_and_button_keep_their_ids():
         assert gone not in HTML, gone
     js = HTML.split("<script>", 1)[1]
     assert "pywebview.api.set_subtitles(!capOn)" in js and "runStep('subtitles',loadSubtitles);" in js
+
+
+# ============================================================
+# REMINDERS THAT FIRE
+# ============================================================
+
+# remind_me <when|text> (one tool; schedule_reminder and its Timer are gone),
+# the checker's claim-once tick, missed-while-closed as one notice (merged
+# into the briefing when that shows), delivery (card + note now, speech
+# waits for idle up to 2 minutes, short at Quiet/Brief), Settings' list and
+# cancel. Logs carry counts and ids only.
+
+_REM_TEXT = "stretch the hamstrings"
+
+
+# ------------------------------------------------------------
+# An Api with a real Memory on a temp database and recorded notices
+# ------------------------------------------------------------
+def _rem_api(monkeypatch, tmp_path, level="normal"):
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "memory.db"))
+    api = Api.__new__(Api)
+    api.memory = Memory()
+    api.narrated, api.noticed = [], []
+    api.speak_narration = lambda text, **_k: api.narrated.append(text)
+    api.speech_level = lambda: level
+    api.notify_user = lambda kind, text, spoken="", **k: api.noticed.append((kind, text, spoken, k))
+    return api
+
+
+# ------------------------------------------------------------
+# Every reminder row as (content, done, due_at is set, fired_at is set)
+# ------------------------------------------------------------
+def _rem_rows(api):
+    return [(r[0], r[1], r[2] is not None, r[3] is not None) for r in api.memory.conn.execute(
+        "SELECT content, done, due_at, fired_at FROM reminders ORDER BY id")]
+
+
+def test_remind_me_stores_a_due_time_and_states_it(monkeypatch, tmp_path, capsys):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        before = time.time()
+        assert api._act_remind_me(f"in 10 minutes|{_REM_TEXT}") is True
+        due = api.memory.conn.execute("SELECT due_at, due_time FROM reminders").fetchone()
+        assert before + 599 <= due[0] <= time.time() + 601 and due[1] == "in 10 minutes"
+        assert api.last_result_text.startswith("Reminder set for today at ") or \
+            api.last_result_text.startswith("Reminder set for tomorrow at ")
+        assert api.last_result_text.endswith(": " + _REM_TEXT)
+        out = capsys.readouterr().out
+        assert re.search(r"\[Reminder\] set \(id 1, due in (599|600)s\)", out) and "stretch" not in out
+    finally:
+        api.memory.conn.close()
+
+
+def test_remind_me_with_an_unreadable_time_saves_nothing_and_asks(monkeypatch, tmp_path, capsys):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        assert api._act_remind_me(f"whenever you like|{_REM_TEXT}") is False
+        assert _rem_rows(api) == []
+        assert api.last_result_text.startswith("NOT SET: I could not read that time.")
+        assert "ask_user" in api.last_result_text and "Nothing was saved" in api.last_result_text
+        assert api._act_remind_me("tomorrow morning|x") is False
+        assert "no time of day" in api.last_result_text and _rem_rows(api) == []
+        assert api._act_remind_me("in 5 minutes|") is False and _rem_rows(api) == []
+        out = capsys.readouterr().out
+        assert "[Reminder] not set (unparsed)" in out and "[Reminder] not set (no-time)" in out
+        assert "[Reminder] not set (no text)" in out
+        assert "whenever" not in out and "stretch" not in out
+    finally:
+        api.memory.conn.close()
+
+
+def test_remind_me_notes_and_the_old_argument_order(monkeypatch, tmp_path):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        assert api._act_remind_me("|buy milk") is True                  # empty when = a note
+        assert api._act_remind_me("call the bank") is True              # no separator = a note
+        assert api.last_result_text == "Saved as a note (no time): call the bank"
+        assert api._act_remind_me("water the plants|in 1 hour") is True   # text|when, swapped
+        assert _rem_rows(api) == [("buy milk", 0, False, False), ("call the bank", 0, False, False),
+                                  ("water the plants", 0, True, False)]
+        assert [r["text"] for r in api.get_reminders()][0] == "water the plants"
+    finally:
+        api.memory.conn.close()
+
+
+def test_schedule_reminder_and_its_timer_are_gone(monkeypatch, tmp_path):
+    from core import enhanced_utils
+    from core.tools import SPECS
+    assert "schedule_reminder" not in SPECS
+    assert not hasattr(Api, "_act_schedule_reminder")
+    assert not hasattr(enhanced_utils.TaskScheduler, "schedule_once")
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
+    for name in os.listdir(root):
+        if not name.endswith(".py"):
+            continue
+        with open(os.path.join(root, name), encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        assert not any("schedule_reminder" in l for l in lines), name
+        for i, line in enumerate(lines):       # every Timer left is a daemon one
+            if "threading.Timer(" in line:
+                assert any(".daemon = True" in l for l in lines[i + 1:i + 3]), (name, i + 1)
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        api._act_remind_me("in 30 seconds|x")
+        api._reminder_tick(time.time() + 60)
+        timers = [t for t in threading.enumerate()
+                  if isinstance(t, threading.Timer) and not t.daemon]
+        assert timers == []
+    finally:
+        api.memory.conn.close()
+
+
+def test_the_checker_claims_each_due_reminder_once_and_adds_no_row(monkeypatch, tmp_path, capsys):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        now = time.time()
+        a = api.memory.add_reminder(_REM_TEXT, "x", due_at=now - 5)
+        b = api.memory.add_reminder("second one", "x", due_at=now - 1)
+        api.memory.add_reminder("later", "x", due_at=now + 3600)
+        assert api._reminder_tick(now) == 2
+        assert api._reminder_tick(now) == 0                    # a second tick fires nothing
+        assert len(api.noticed) == 1
+        kind, text, spoken, k = api.noticed[0]
+        assert kind == "alert" and text == f"Reminders: {_REM_TEXT}; second one" == spoken
+        assert k == {"show_now": True, "speech_wait_s": 120.0}
+        assert _rem_rows(api) == [(_REM_TEXT, 1, True, True), ("second one", 1, True, True),
+                                  ("later", 0, True, False)]  # fired: done, no new pending row
+        assert api.memory.get_stats()["pending_reminders"] == 1
+        out = capsys.readouterr().out
+        assert f"[Reminder] fired 2 (ids {a}, {b})" in out and "stretch" not in out
+        # Another instance on the same database finds nothing left to fire.
+        other = _rem_api(monkeypatch, tmp_path)
+        assert other._reminder_tick(now) == 0
+        other.memory.conn.close()
+    finally:
+        api.memory.conn.close()
+
+
+@pytest.mark.parametrize("level, spoken", [
+    ("quiet", "Reminder: one two three four five six seven eight"),
+    ("brief", "Reminder: one two three four five six seven eight"),
+    ("normal", "Reminder: one two three four five six seven eight nine ten"),
+    ("full", "Reminder: one two three four five six seven eight nine ten"),
+])
+def test_a_fired_reminder_speaks_at_every_level_short_at_quiet_and_brief(monkeypatch, tmp_path,
+                                                                        level, spoken):
+    api = _rem_api(monkeypatch, tmp_path, level=level)
+    try:
+        api.memory.add_reminder("one two three four five six seven eight nine ten", "x", due_at=1)
+        assert api._reminder_tick(100) == 1
+        assert api.noticed[0][2] == spoken
+    finally:
+        api.memory.conn.close()
+
+
+def test_reminder_delivery_shows_now_and_speech_waits_then_drops(monkeypatch, capsys):
+    api = _notice_api()
+    clock = [0.0]
+    monkeypatch.setattr("core.api.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("core.api.time.sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    api._notice_idle = lambda: False                     # a task runs the whole time
+    shown = []
+    api.notify_user("alert", "Reminder: x", "Reminder: x", on_shown=shown.append,
+                    show_now=True, speech_wait_s=120.0).join(5)
+    assert api.js == ['handleNotice("alert","Reminder: x")'] and api.notes == ["Reminder: x"]
+    assert api.spoken == [] and shown == ["shown"] and clock[0] >= 120.0
+    assert "[Notice] alert speech dropped (busy for 120s)" in capsys.readouterr().out
+    idle = iter([False, False, True])                     # busy, then idle in 4 s
+    api._notice_idle = lambda: next(idle)
+    api.notify_user("alert", "Reminder: y", "Reminder: y", show_now=True,
+                    speech_wait_s=120.0).join(5)
+    assert api.spoken == [("speak", "Reminder: y")]
+    assert "[Notice] alert spoken (waited 4s)" in capsys.readouterr().out
+
+
+def test_missed_reminders_become_one_notice_once(monkeypatch, tmp_path, capsys):
+    api = _rem_api(monkeypatch, tmp_path, level="quiet")
+    try:
+        now = time.time()
+        api.memory.add_reminder("call mom", "x", due_at=now - 3600)
+        api.memory.add_reminder("pay rent", "x", due_at=now - 60)
+        api.memory.add_reminder("later", "x", due_at=now + 3600)
+        assert api._take_missed_reminders()["count"] == 0       # checker not started: nothing
+        api.__dict__.update(_reminder_launch=now)
+        api._deliver_missed_reminders()
+        assert len(api.noticed) == 1
+        kind, text, spoken, k = api.noticed[0]
+        assert kind == "alert" and k["show_now"] is True
+        assert text.startswith("You missed 2 reminders while Mist was closed: call mom (")
+        assert "pay rent (" in text and "later" not in text
+        assert spoken == "You missed 2 reminders while Mist was closed."     # Quiet: short
+        api._deliver_missed_reminders()
+        assert len(api.noticed) == 1                            # once per launch
+        assert api._reminder_tick(now) == 0                     # claimed: never fired again
+        out = capsys.readouterr().out
+        assert "[Reminder] missed 2 while closed (ids 1, 2)" in out
+        assert "[Reminder] missed 2 shown as one notice" in out and "call mom" not in out
+    finally:
+        api.memory.conn.close()
+
+
+def test_missed_reminders_merge_into_the_briefing(monkeypatch, tmp_path):
+    api = _brief_api(monkeypatch, tmp_path, level="brief")
+    try:
+        now = time.time()
+        api.memory.add_reminder("call mom", "x", due_at=now - 3600)
+        api.__dict__.update(_reminder_launch=now)
+        assert api.maybe_brief(_BNOW) == "queued"
+        kind, text, spoken, _k = api.noticed[0]
+        lines = text.split("\n")
+        assert kind == "briefing" and lines[0].startswith("You missed a reminder while Mist")
+        assert lines[1] == "Reminders (1): buy milk."
+        assert spoken.startswith("You missed a reminder while Mist was closed. One reminder")
+        api._deliver_missed_reminders()
+        assert len(api.noticed) == 1                            # one popup, not two
+    finally:
+        api.memory.conn.close()
+
+
+def test_the_briefing_lists_only_upcoming_reminders_soonest_first(monkeypatch, tmp_path):
+    api = _brief_api(monkeypatch, tmp_path, level="normal")
+    try:
+        now = time.time()
+        api.memory.add_reminder("later one", "x", due_at=now + 7200)
+        api.memory.add_reminder("sooner one", "x", due_at=now + 600)
+        api.memory.add_reminder("already due", "x", due_at=now - 10)
+        done = api.memory.add_reminder("fired one", "x", due_at=now - 99)
+        api.memory.complete_reminder(done, fired_at=now)
+        text = api.noticed[0][1] if api.maybe_brief(_BNOW) == "queued" else ""
+        line = text.split("\n")[0]
+        assert line.startswith("Reminders (3): sooner one (") and "already due" not in line
+        assert line.index("sooner one") < line.index("later one") < line.index("buy milk")
+        assert "fired one" not in text
+    finally:
+        api.memory.conn.close()
+
+
+def test_the_checker_thread_starts_after_the_page_and_stops_cleanly(monkeypatch, tmp_path):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        api.REMINDER_MISSED_DELAY_S = 0.0
+        ticks = threading.Event()
+        api._reminder_tick = lambda now=None: ticks.set()
+        api._reminder_wait_s = lambda now=None: 30.0
+        window = SimpleNamespace(events=SimpleNamespace(loaded=_RemHook()))
+        t = api.start_reminder_checker(window)
+        assert t.daemon and api.start_reminder_checker(window) is t
+        assert not ticks.wait(0.2)                       # waits for the page
+        window.events.loaded.fire()
+        assert ticks.wait(5)
+        api.stop_reminder_checker()
+        assert not t.is_alive()
+    finally:
+        api.memory.conn.close()
+
+
+class _RemHook:
+    """window.events.loaded stand-in: += adds a handler, fire() runs them."""
+
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, fn):
+        self.handlers.append(fn)
+        return self
+
+    def fire(self):
+        for fn in self.handlers:
+            fn()
+
+
+def test_the_next_check_comes_sooner_when_a_reminder_is_due_sooner(monkeypatch, tmp_path):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        assert api._reminder_wait_s(1000) == 30.0
+        api.memory.add_reminder("x", "x", due_at=1010)
+        assert api._reminder_wait_s(1000) == 10.5
+        assert api._reminder_wait_s(1009.9) == 1.0
+        api.memory.add_reminder("y", "y", due_at=5000)
+        assert api._reminder_wait_s(900) == 30.0
+    finally:
+        api.memory.conn.close()
+
+
+def test_settings_lists_upcoming_reminders_and_cancels_one(monkeypatch, tmp_path, capsys):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        now = time.time()
+        late = api.memory.add_reminder("late", "x", due_at=now + 7200)
+        soon = api.memory.add_reminder("soon", "x", due_at=now + 600)
+        api.memory.add_reminder("old free text", "4pm")
+        api.memory.add_reminder("due now", "x", due_at=now - 5)
+        got = api.get_upcoming_reminders()["reminders"]
+        assert [r["text"] for r in got] == ["soon", "late", "old free text"]
+        assert got[0]["id"] == soon and got[0]["when"].endswith(("AM", "PM"))
+        assert got[2]["when"] == "4pm (not scheduled)"
+        after = api.cancel_reminder(soon)
+        assert after["success"] is True and [r["id"] for r in after["reminders"]][0] == late
+        assert api.cancel_reminder(soon)["success"] is False
+        out = capsys.readouterr().out
+        assert "[Reminder] cancelled (1)" in out and "soon" not in out
+    finally:
+        api.memory.conn.close()
+    modal = _modal_html()
+    for el in ("reminders-list", "reminders-note"):
+        assert modal.count(f'id="{el}"') == 1, el
+    assert modal.index('id="pane-assistant"') < modal.index('id="reminders-list"') \
+        < modal.index('id="pane-voice"')
+    assert "runStep('reminders',loadReminders)" in HTML
+    assert "pywebview.api.cancel_reminder(it.id)" in HTML
+    assert "pywebview.api.get_upcoming_reminders()" in HTML

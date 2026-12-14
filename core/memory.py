@@ -10,15 +10,16 @@
 #   2. FACTS TYPED IN SETTINGS
 #   3. BUILT-IN RECALL
 #   4. ROUTINES
-#   5. MEMORY DATABASE
-#   6. TASK MEMORY
-#   7. HINT SETTINGS
-#   8. OPERATIONAL HINTS
-#   9. TASK STORE
-#   10. RESUMABLE STATUSES
-#   11. TASK RECORD
-#   12. TASK NAME SLUGS
-#   13. RESUMABLE TASKS
+#   5. REMINDER TIMES
+#   6. MEMORY DATABASE
+#   7. TASK MEMORY
+#   8. HINT SETTINGS
+#   9. OPERATIONAL HINTS
+#   10. TASK STORE
+#   11. RESUMABLE STATUSES
+#   12. TASK RECORD
+#   13. TASK NAME SLUGS
+#   14. RESUMABLE TASKS
 # ============================================================
 
 """
@@ -229,6 +230,305 @@ def clean_routine(name, triggers, instructions):
 
 
 # ============================================================
+# REMINDER TIMES
+# ============================================================
+# remind_me's "when" text -> a UTC epoch-seconds due time. Pure: "now" (epoch
+# seconds) and the local UTC offset (offset_at(epoch) -> seconds) are
+# injectable, so tests control the clock and DST. Understood: durations
+# ("in 10 minutes", "2 hours", "1h30m", "half an hour", "an hour and a half",
+# "in 2 days at 9"), clock times ("at 4", "4pm", "16:30", "noon", "midnight",
+# "9 o'clock"), a day ("today", "tonight", "tomorrow", a weekday with an
+# optional "next"/"this"/"on", "YYYY-MM-DD") and a part of the day
+# ("morning" = am; "afternoon", "evening", "night", "tonight" = pm). A clock
+# time with no am/pm is the next such time on that day ("at 4" = the next 4
+# o'clock); with no day, today while it is still ahead, else tomorrow. A
+# weekday that is today counts only while the time is ahead ("next" = a later
+# day). Clock times are worked out in local wall-clock time and only then
+# turned into UTC, so a DST change before the due time is honoured; durations
+# are real elapsed seconds. Any word left over that is not a filler = not
+# understood: the caller asks the user and stores nothing.
+
+REMINDER_MAX_DAYS = 366
+REMINDER_TEXT_CHARS = 60          # one reminder's text in notices and lists
+REMINDER_MISSED_SHOWN = 5
+
+# Problem labels (logged) -> the sentence for the model (never logged).
+REMINDER_WHEN_PROBLEMS = {
+    "unparsed": "I could not read that time.",
+    "no-time": "That gives a day but no time of day.",
+    "passed": "That time has already passed.",
+    "too-far": f"That is more than {REMINDER_MAX_DAYS} days away.",
+    "zero": "That duration is zero.",
+}
+
+_REM_UNIT_SECONDS = {
+    "seconds": 1, "second": 1, "secs": 1, "sec": 1, "s": 1,
+    "minutes": 60, "minute": 60, "mins": 60, "min": 60, "m": 60,
+    "hours": 3600, "hour": 3600, "hrs": 3600, "hr": 3600, "h": 3600,
+    "days": 86400, "day": 86400, "d": 86400,
+    "weeks": 604800, "week": 604800, "wks": 604800, "wk": 604800, "w": 604800,
+}
+_REM_NUMBER_WORDS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+    "ninety": 90, "half": 0.5,
+}
+_REM_WEEKDAYS = {
+    "monday": 0, "mon": 0, "tuesday": 1, "tues": 1, "tue": 1, "wednesday": 2, "wed": 2,
+    "thursday": 3, "thurs": 3, "thur": 3, "thu": 3, "friday": 4, "fri": 4,
+    "saturday": 5, "sat": 5, "sunday": 6, "sun": 6,
+}
+_REM_FILLERS = {"at", "on", "in", "the", "this", "by", "around", "about", "of", "from",
+                "now", "later", "and", "oclock", "after", "+"}
+_REM_PM_PARTS = {"afternoon", "evening", "night", "tonight"}
+
+_REM_UNITS_RX = "|".join(sorted(_REM_UNIT_SECONDS, key=len, reverse=True))
+_REM_NUMS_RX = "|".join(sorted(_REM_NUMBER_WORDS, key=len, reverse=True))
+# A digit number may touch its unit ("1h30m"); a number word needs a space
+# ("an hour"), so "9 am" is never "a m(inute)".
+_REM_DURATION_RX = re.compile(
+    r"(?:(?<![\d.:])(\d+(?:\.\d+)?)\s*|(?<![a-z])(" + _REM_NUMS_RX + r")\s+)("
+    + _REM_UNITS_RX + r")(?![a-z])(\s+and\s+a\s+half\b)?")
+_REM_DATE_RX = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_REM_CLOCK_RX = re.compile(r"(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*oclock)?(?![\d:])")
+_REM_EPOCH = datetime(1970, 1, 1)
+
+
+# ------------------------------------------------------------
+# Local offset: the OS's UTC offset (DST included) at an epoch time
+# ------------------------------------------------------------
+def reminder_local_offset(epoch):
+    import time as _time
+
+    return _time.localtime(epoch).tm_gmtoff
+
+
+# ------------------------------------------------------------
+# Epoch seconds -> naive local wall-clock datetime
+# ------------------------------------------------------------
+def _rem_wall_of(epoch, offset_at):
+    return _REM_EPOCH + timedelta(seconds=epoch + offset_at(epoch))
+
+
+# ------------------------------------------------------------
+# Naive local wall-clock datetime -> epoch seconds (DST-aware)
+# ------------------------------------------------------------
+def _rem_epoch_of(wall, offset_at):
+    """A repeated (fall-back) hour takes its first occurrence; a skipped
+    (spring-forward) time moves forward by the gap, as clocks do."""
+    w = (wall - _REM_EPOCH).total_seconds()
+    offsets = {offset_at(w - 43200), offset_at(w), offset_at(w + 43200)}
+    fits = [w - o for o in offsets if offset_at(w - o) == o]
+    return min(fits) if fits else w - offset_at(w - 43200)
+
+
+# ------------------------------------------------------------
+# Normalize the "when" text into plain lowercase words
+# ------------------------------------------------------------
+def _rem_normalize(text):
+    t = " " + str(text or "").lower() + " "
+    t = re.sub(r"\ba\.\s*m\.?", "am", t)
+    t = re.sub(r"\bp\.\s*m\.?", "pm", t)
+    t = re.sub(r"o['’]?\s*clock", " oclock", t)
+    t = re.sub(r"(\d)\.(\d\d)(?!\d)", r"\1:\2", t)          # 4.30 -> 4:30
+    t = re.sub(r"\bhalf\s+an?\s+", "half ", t)                # half an hour -> half hour
+    t = re.sub(r"[,;!?()\"']|\.(?!\d)", " ", t)
+    return " ".join(t.split())
+
+
+# ------------------------------------------------------------
+# Parse remind_me's "when" text into a UTC epoch due time
+# ------------------------------------------------------------
+def parse_reminder_when(text, now=None, offset_at=None):
+    """(due_epoch, None), (None, None) for an empty "when" (a plain note), or
+    (None, problem label from REMINDER_WHEN_PROBLEMS)."""
+    import time as _time
+
+    now = float(_time.time() if now is None else now)
+    offset_at = offset_at or reminder_local_offset
+    t = _rem_normalize(text)
+    if not t or t in ("none", "no time", "-"):
+        return None, None
+    # Durations first (their numbers are not clock times).
+    seconds, day_only = 0.0, True
+    for m in list(_REM_DURATION_RX.finditer(t)):
+        n = float(m.group(1)) if m.group(1) else _REM_NUMBER_WORDS[m.group(2)]
+        unit = _REM_UNIT_SECONDS[m.group(3)]
+        if m.group(4):
+            n += 0.5
+        seconds += n * unit
+        day_only = day_only and unit >= 86400 and float(n).is_integer()
+    had_duration = bool(_REM_DURATION_RX.search(t))
+    t = _REM_DURATION_RX.sub(" ", t)
+    date = None
+    m = _REM_DATE_RX.search(t)
+    if m:
+        try:
+            date = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+        except ValueError:
+            return None, "unparsed"
+        t = _REM_DATE_RX.sub(" ", t, count=1)
+    clocks = []                 # [(hour, minute, ampm or "")]
+    for word, hour in (("noon", 12), ("midday", 12), ("midnight", 0)):
+        if re.search(r"\b" + word + r"\b", t):
+            clocks.append((hour, 0, "fixed"))
+            t = re.sub(r"\b" + word + r"\b", " ", t)
+    if re.search(r"\bin\s+\d", t):
+        return None, "unparsed"        # "in 10" with no unit is not a clock time
+    for m in _REM_CLOCK_RX.finditer(t):
+        clock = (int(m.group(1)), int(m.group(2) or 0), m.group(3) or "")
+        if not (clock[:2] == (12, 0) and any(c[2] == "fixed" for c in clocks)):
+            clocks.append(clock)       # "12 noon" is one time
+    t = _REM_CLOCK_RX.sub(" ", t)
+    words = t.split()
+    day_word, weekday, nxt, part = None, None, False, None
+    rest = []
+    for w in words:
+        if w in ("today", "tonight", "tomorrow", "tmrw", "tmr"):
+            if day_word or weekday is not None:
+                return None, "unparsed"
+            day_word = "today" if w in ("today", "tonight") else "tomorrow"
+            if w == "tonight":
+                part = "pm"
+        elif w in _REM_WEEKDAYS:
+            if day_word or weekday is not None:
+                return None, "unparsed"
+            weekday = _REM_WEEKDAYS[w]
+        elif w == "next":
+            nxt = True
+        elif w == "morning":
+            part = "am"
+        elif w in _REM_PM_PARTS:
+            part = "pm"
+        elif w not in _REM_FILLERS:
+            rest.append(w)
+    if rest or len(clocks) > 1 or (nxt and weekday is None):
+        return None, "unparsed"
+    has_day = date is not None or day_word is not None or weekday is not None
+    if had_duration and not clocks and not has_day and part is None:
+        if seconds <= 0:
+            return None, "zero"
+        if seconds > REMINDER_MAX_DAYS * 86400:
+            return None, "too-far"
+        return now + seconds, None
+    if had_duration and not (day_only and clocks and not has_day):
+        return None, "unparsed"        # a duration mixed with a day or a part only
+    if not clocks:
+        return None, ("no-time" if (has_day or part) else "unparsed")
+    hour, minute, ampm = clocks[0]
+    if minute > 59:
+        return None, "unparsed"
+    if ampm == "fixed":
+        hours = [hour]
+    elif ampm:
+        if not 1 <= hour <= 12:
+            return None, "unparsed"
+        hours = [hour % 12 + (12 if ampm == "pm" else 0)]
+    elif hour > 23:
+        return None, "unparsed"
+    elif hour == 0 or hour > 12:
+        hours = [hour]
+    elif part == "am":
+        hours = [hour % 12]
+    elif part == "pm":
+        hours = [hour % 12 + 12]
+    else:
+        hours = sorted({hour % 12, hour % 12 + 12})   # "at 4": the next 4 o'clock
+    today = _rem_wall_of(now, offset_at).date()
+    if had_duration:
+        days = [today + timedelta(days=int(round(seconds / 86400)))]
+    elif date is not None:
+        days = [date]
+    elif day_word == "tomorrow":
+        days = [today + timedelta(days=1)]
+    elif day_word == "today":
+        days = [today]
+    elif weekday is not None:
+        ahead = (weekday - today.weekday()) % 7
+        if nxt and ahead == 0:
+            ahead = 7
+        days = [today + timedelta(days=ahead)]
+        if ahead == 0:
+            days.append(today + timedelta(days=7))
+    else:
+        days = [today, today + timedelta(days=1)]
+    for day in days:
+        for h in hours:
+            wall = datetime(day.year, day.month, day.day) + timedelta(hours=h, minutes=minute)
+            due = _rem_epoch_of(wall, offset_at)
+            if due > now:
+                if due - now > REMINDER_MAX_DAYS * 86400:
+                    return None, "too-far"
+                return due, None
+    return None, "passed"
+
+
+# ------------------------------------------------------------
+# A due time for people: "today at 4:00 PM", "Friday at 9:30 AM"
+# ------------------------------------------------------------
+def format_reminder_due(epoch, now=None, offset_at=None):
+    import time as _time
+
+    if epoch is None:
+        return ""
+    offset_at = offset_at or reminder_local_offset
+    now = float(_time.time() if now is None else now)
+    wall = _rem_wall_of(float(epoch), offset_at)
+    today = _rem_wall_of(now, offset_at).date()
+    h12 = wall.hour % 12 or 12
+    clock = str(h12) + ":" + format(wall.minute, "02d") + (" PM" if wall.hour >= 12 else " AM")
+    days = (wall.date() - today).days
+    if days == 0:
+        day = "today"
+    elif days == 1:
+        day = "tomorrow"
+    elif days == -1:
+        day = "yesterday"
+    elif 1 < days < 7:
+        day = wall.strftime("%A")
+    else:
+        day = wall.strftime("%a ") + str(wall.day) + wall.strftime(" %b")
+        if wall.year != today.year:
+            day += " " + str(wall.year)
+    return day + " at " + clock
+
+
+# ------------------------------------------------------------
+# One reminder's text, cut for notices and lists
+# ------------------------------------------------------------
+def reminder_text_cut(text, n=REMINDER_TEXT_CHARS):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[:n - 3].rstrip() + "..."
+
+
+# ------------------------------------------------------------
+# The notice for reminders that are due now
+# ------------------------------------------------------------
+def reminders_due_text(texts):
+    """"Reminder: X" for one, "Reminders: X; Y" for several."""
+    texts = [reminder_text_cut(t) for t in texts if str(t or "").strip()] or ["(no text)"]
+    return ("Reminder: " if len(texts) == 1 else "Reminders: ") + "; ".join(texts)
+
+
+# ------------------------------------------------------------
+# The one notice for reminders that came due while Mist was closed
+# ------------------------------------------------------------
+def missed_reminders_line(rows, now=None, offset_at=None):
+    """``rows``: [(text, due_epoch)]. "" when there are none."""
+    rows = [r for r in (rows or []) if r]
+    if not rows:
+        return ""
+    shown = "; ".join(reminder_text_cut(text) + " (" + format_reminder_due(due, now, offset_at) + ")"
+                      for text, due in rows[:REMINDER_MISSED_SHOWN])
+    more = len(rows) - REMINDER_MISSED_SHOWN
+    head = ("You missed a reminder" if len(rows) == 1
+            else "You missed " + str(len(rows)) + " reminders")
+    return (head + " while Mist was closed: " + shown
+            + ("; and " + str(more) + " more." if more > 0 else "."))
+
+
+# ============================================================
 # MEMORY DATABASE
 # ============================================================
 
@@ -257,6 +557,10 @@ class Memory:
         for sql in [
             "ALTER TABLE facts ADD COLUMN keywords TEXT",
             "ALTER TABLE conversations ADD COLUMN summary TEXT",
+            # Reminders that fire (REMINDER TIMES): UTC epoch seconds; NULL =
+            # an undated note / a row from before (left untouched).
+            "ALTER TABLE reminders ADD COLUMN due_at INTEGER",
+            "ALTER TABLE reminders ADD COLUMN fired_at INTEGER",
         ]:
             try:
                 self.conn.execute(sql)
@@ -428,24 +732,66 @@ class Memory:
             ).fetchall()
         return [r[0] for r in rows]
 
-    def add_reminder(self, content, due_time=None):
+    def add_reminder(self, content, due_time=None, due_at=None):
+        """Store a reminder; ``due_at`` (UTC epoch seconds) makes it fire,
+        ``due_time`` is the raw text kept for display. Returns the new id."""
         with self._lock:
-            self.conn.execute(
-                "INSERT INTO reminders (content,due_time,created) VALUES (?,?,?)",
-                (content, due_time, datetime.now().isoformat()),
+            cur = self.conn.execute(
+                "INSERT INTO reminders (content,due_time,created,due_at) VALUES (?,?,?,?)",
+                (content, due_time, datetime.now().isoformat(),
+                 None if due_at is None else int(due_at)),
             )
             self.conn.commit()
+            return cur.lastrowid
 
     def get_pending_reminders(self):
+        """Not done and not fired: dated ones soonest first, then undated
+        notes (oldest first). (id, content, due_time, due_at)."""
         with self._lock:
             return self.conn.execute(
-                "SELECT id,content,due_time FROM reminders WHERE done=0"
+                "SELECT id,content,due_time,due_at FROM reminders WHERE done=0 AND fired_at IS NULL"
+                " ORDER BY due_at IS NULL, due_at, id"
             ).fetchall()
 
-    def complete_reminder(self, rid):
+    def due_reminders(self, now):
+        """Dated reminders due at ``now`` (epoch) and not fired, soonest
+        first. (id, content, due_at)."""
         with self._lock:
-            self.conn.execute("UPDATE reminders SET done=1 WHERE id=?", (rid,))
+            return self.conn.execute(
+                "SELECT id,content,due_at FROM reminders WHERE done=0 AND fired_at IS NULL"
+                " AND due_at IS NOT NULL AND due_at <= ? ORDER BY due_at, id",
+                (int(now),),
+            ).fetchall()
+
+    def next_reminder_due(self):
+        """The soonest unfired due time (epoch), or None."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT MIN(due_at) FROM reminders WHERE done=0 AND fired_at IS NULL"
+                " AND due_at IS NOT NULL"
+            ).fetchone()
+        return row[0] if row else None
+
+    def complete_reminder(self, rid, fired_at=None):
+        """Mark a reminder done. With ``fired_at`` it is the firing claim:
+        only the caller whose UPDATE changed the row (fired_at was still NULL)
+        gets True, so two checkers or two instances never fire one twice."""
+        with self._lock:
+            if fired_at is None:
+                cur = self.conn.execute("UPDATE reminders SET done=1 WHERE id=?", (rid,))
+            else:
+                cur = self.conn.execute(
+                    "UPDATE reminders SET done=1, fired_at=? WHERE id=? AND fired_at IS NULL",
+                    (int(fired_at), rid))
             self.conn.commit()
+            return cur.rowcount == 1
+
+    def delete_reminder(self, rid):
+        """Settings' cancel: remove one reminder. True when a row went."""
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM reminders WHERE id=?", (int(rid),))
+            self.conn.commit()
+            return cur.rowcount == 1
 
     def get_stats(self):
         with self._lock:
@@ -461,7 +807,7 @@ class Memory:
                     USER_FACT_CATEGORIES,
                 ).fetchone()[0],
                 "pending_reminders": self.conn.execute(
-                    "SELECT COUNT(*) FROM reminders WHERE done=0"
+                    "SELECT COUNT(*) FROM reminders WHERE done=0 AND fired_at IS NULL"
                 ).fetchone()[0],
             }
 

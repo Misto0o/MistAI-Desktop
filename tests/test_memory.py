@@ -44,6 +44,8 @@
 #   37. WORK NOTES RECORD TESTS
 #   38. RUN_COMMAND TIMEOUT AND STOP
 #   39. ROUTINES STORAGE
+#   40. REMINDER TIMES
+#   41. REMINDER STORAGE
 # ============================================================
 
 """Memory, stored content and project/workspace safety."""
@@ -2215,5 +2217,252 @@ def test_routines_are_saved_listed_updated_counted_and_deleted(memory_db):
         assert m.save_routine(clean_routine("r0", "", "y")[0]) == ("updated", None)
         assert m.delete_routine("NOTES TIME") is True and m.delete_routine("nope") is False
         assert m.delete_all_routines() == ROUTINES_MAX - 1 and m.list_routines() == []
+    finally:
+        _close(m)
+
+
+# ============================================================
+# REMINDER TIMES
+# ============================================================
+
+# memory.py REMINDER TIMES: remind_me's "when" text -> a UTC epoch due time,
+# worked out in local wall-clock time (injectable now and UTC offset), so a
+# DST change is honoured; anything unreadable is a problem label, never a
+# silent reminder.
+
+from datetime import datetime as _rdt, timedelta as _rtd
+
+from core.memory import (parse_reminder_when, format_reminder_due, missed_reminders_line,
+                         reminders_due_text, REMINDER_WHEN_PROBLEMS)
+
+_R_EPOCH = _rdt(1970, 1, 1)
+
+
+# ------------------------------------------------------------
+# Wall-clock datetime -> epoch for a fixed UTC offset (seconds)
+# ------------------------------------------------------------
+def _r_epoch(wall, offset=0):
+    return (wall - _R_EPOCH).total_seconds() - offset
+
+
+# ------------------------------------------------------------
+# Epoch -> wall-clock datetime for a fixed UTC offset (seconds)
+# ------------------------------------------------------------
+def _r_wall(epoch, offset=0):
+    return _R_EPOCH + _rtd(seconds=epoch + offset)
+
+
+_R_UTC = lambda _e: 0
+_R_NOW = _r_epoch(_rdt(2026, 12, 13, 15, 5))          # Sunday 3:05 PM
+
+
+@pytest.mark.parametrize("when, expected", [
+    ("in 10 minutes", _rdt(2026, 12, 13, 15, 15)),
+    ("in 2 hours", _rdt(2026, 12, 13, 17, 5)),
+    ("in 30 seconds", _rdt(2026, 12, 13, 15, 5, 30)),
+    ("10 minutes from now", _rdt(2026, 12, 13, 15, 15)),
+    ("in a minute", _rdt(2026, 12, 13, 15, 6)),
+    ("half an hour", _rdt(2026, 12, 13, 15, 35)),
+    ("an hour and a half", _rdt(2026, 12, 13, 16, 35)),
+    ("1h30m", _rdt(2026, 12, 13, 16, 35)),
+    ("in 1.5 hours", _rdt(2026, 12, 13, 16, 35)),
+    ("in 90 s", _rdt(2026, 12, 13, 15, 6, 30)),
+    ("2 hrs", _rdt(2026, 12, 13, 17, 5)),
+    ("at 4", _rdt(2026, 12, 13, 16, 0)),                 # the next 4 o'clock
+    ("at 3", _rdt(2026, 12, 14, 3, 0)),                  # 3 PM passed: 3 AM tomorrow
+    ("4pm", _rdt(2026, 12, 13, 16, 0)),
+    ("4 p.m.", _rdt(2026, 12, 13, 16, 0)),
+    ("4:30 PM", _rdt(2026, 12, 13, 16, 30)),
+    ("16:30", _rdt(2026, 12, 13, 16, 30)),
+    ("at 2pm", _rdt(2026, 12, 14, 14, 0)),               # passed today: tomorrow
+    ("9 am", _rdt(2026, 12, 14, 9, 0)),
+    ("9 o'clock", _rdt(2026, 12, 13, 21, 0)),
+    ("noon", _rdt(2026, 12, 14, 12, 0)),
+    ("12 noon", _rdt(2026, 12, 14, 12, 0)),
+    ("midnight", _rdt(2026, 12, 14, 0, 0)),
+    ("tomorrow at 9", _rdt(2026, 12, 14, 9, 0)),
+    ("at 9 tomorrow", _rdt(2026, 12, 14, 9, 0)),
+    ("tomorrow at 7pm", _rdt(2026, 12, 14, 19, 0)),
+    ("tonight at 8", _rdt(2026, 12, 13, 20, 0)),
+    ("at 4 in the afternoon", _rdt(2026, 12, 13, 16, 0)),
+    ("tomorrow at 8 in the morning", _rdt(2026, 12, 14, 8, 0)),
+    ("friday at 3pm", _rdt(2026, 12, 18, 15, 0)),
+    ("on Monday at 10am", _rdt(2026, 12, 14, 10, 0)),
+    ("sunday at 4", _rdt(2026, 12, 13, 16, 0)),          # today, still ahead
+    ("sunday at 9am", _rdt(2026, 12, 20, 9, 0)),         # today's passed: next week
+    ("next sunday 10am", _rdt(2026, 12, 20, 10, 0)),
+    ("sat 9am", _rdt(2026, 12, 19, 9, 0)),
+    ("in 2 days at 9", _rdt(2026, 12, 15, 9, 0)),
+    ("2026-12-25 08:00", _rdt(2026, 12, 25, 8, 0)),
+])
+def test_reminder_when_table(when, expected):
+    due, problem = parse_reminder_when(when, _R_NOW, _R_UTC)
+    assert problem is None and _r_wall(due) == expected, (when, problem)
+
+
+@pytest.mark.parametrize("when, problem", [
+    ("whenever", "unparsed"),
+    ("soon", "unparsed"),
+    ("in 10", "unparsed"),                   # a number with no unit is not a clock time
+    ("at 25", "unparsed"),
+    ("13pm", "unparsed"),
+    ("4:75", "unparsed"),
+    ("next", "unparsed"),
+    ("at 4 and 5", "unparsed"),
+    ("tomorrow friday at 9", "unparsed"),
+    ("tomorrow morning", "no-time"),
+    ("friday", "no-time"),
+    ("today at 2pm", "passed"),
+    ("in 0 minutes", "zero"),
+    ("in 400 days", "too-far"),
+    ("2026-02-30 09:00", "unparsed"),
+])
+def test_unreadable_reminder_times_are_problems_never_a_time(when, problem):
+    assert parse_reminder_when(when, _R_NOW, _R_UTC) == (None, problem)
+    assert problem in REMINDER_WHEN_PROBLEMS
+
+
+@pytest.mark.parametrize("when", ["", "   ", "none", None])
+def test_an_empty_when_is_a_plain_note(when):
+    assert parse_reminder_when(when, _R_NOW, _R_UTC) == (None, None)
+
+
+# A US-style zone: -5 h, -4 h from 2027-03-14 02:00 local (07:00 UTC) until
+# 2026-11-01 02:00 EDT (06:00 UTC) -- here only the two switches matter.
+_SPRING = _r_epoch(_rdt(2027, 3, 14, 7, 0))
+_FALL = _r_epoch(_rdt(2026, 11, 1, 6, 0))
+
+
+def _r_us_offset(epoch):
+    if _FALL <= epoch < _SPRING:
+        return -5 * 3600
+    return -4 * 3600
+
+
+def test_dst_spring_forward_day_keeps_the_wall_clock_time():
+    now = _r_epoch(_rdt(2027, 3, 13, 22, 0), -5 * 3600)          # Sat 10 PM EST
+    due, _p = parse_reminder_when("tomorrow at 9", now, _r_us_offset)
+    assert _r_wall(due, -4 * 3600) == _rdt(2027, 3, 14, 9, 0)     # 9 AM EDT
+    assert due - now == 10 * 3600                                 # 11 wall hours, 10 real
+    # A duration is real elapsed time: 12 hours later reads 11 AM after the switch.
+    due, _p = parse_reminder_when("in 12 hours", now, _r_us_offset)
+    assert due - now == 12 * 3600 and _r_wall(due, -4 * 3600) == _rdt(2027, 3, 14, 11, 0)
+    # A skipped time (2:30 AM) moves forward by the gap, as clocks do.
+    due, _p = parse_reminder_when("2:30am", now, _r_us_offset)
+    assert _r_wall(due, -4 * 3600) == _rdt(2027, 3, 14, 3, 30)
+    assert format_reminder_due(due, now, _r_us_offset) == "tomorrow at 3:30 AM"
+
+
+def test_dst_fall_back_day_takes_the_first_of_the_repeated_hour():
+    now = _r_epoch(_rdt(2026, 10, 31, 23, 0), -4 * 3600)         # Sat 11 PM EDT
+    due, _p = parse_reminder_when("1:30am", now, _r_us_offset)
+    assert due == _r_epoch(_rdt(2026, 11, 1, 1, 30), -4 * 3600)   # the EDT 1:30
+    due, _p = parse_reminder_when("tomorrow at 9", now, _r_us_offset)
+    assert _r_wall(due, -5 * 3600) == _rdt(2026, 11, 1, 9, 0)     # 9 AM EST
+
+
+def test_reminder_due_times_read_like_people_say_them():
+    f = lambda wall: format_reminder_due(_r_epoch(wall), _R_NOW, _R_UTC)
+    assert f(_rdt(2026, 12, 13, 16, 0)) == "today at 4:00 PM"
+    assert f(_rdt(2026, 12, 14, 0, 5)) == "tomorrow at 12:05 AM"
+    assert f(_rdt(2026, 12, 12, 9, 0)) == "yesterday at 9:00 AM"
+    assert f(_rdt(2026, 12, 18, 12, 30)) == "Friday at 12:30 PM"
+    assert f(_rdt(2026, 12, 25, 8, 0)) == "Fri 25 Dec at 8:00 AM"
+    assert f(_rdt(2027, 1, 2, 8, 0)) == "Sat 2 Jan 2027 at 8:00 AM"
+
+
+def test_missed_and_due_reminder_texts():
+    rows = [("call mom", _r_epoch(_rdt(2026, 12, 13, 15, 0))),
+            ("pay rent", _r_epoch(_rdt(2026, 12, 12, 9, 0)))]
+    assert missed_reminders_line(rows, _R_NOW, _R_UTC) == (
+        "You missed 2 reminders while Mist was closed: call mom (today at 3:00 PM); "
+        "pay rent (yesterday at 9:00 AM).")
+    assert missed_reminders_line(rows[:1], _R_NOW, _R_UTC).startswith(
+        "You missed a reminder while Mist was closed: call mom")
+    assert missed_reminders_line([], _R_NOW, _R_UTC) == ""
+    many = missed_reminders_line([("x", _R_NOW)] * 7, _R_NOW, _R_UTC)
+    assert many.startswith("You missed 7 reminders") and many.endswith("; and 2 more.")
+    assert reminders_due_text(["stretch"]) == "Reminder: stretch"
+    assert reminders_due_text(["a", "b"]) == "Reminders: a; b"
+
+
+# ============================================================
+# REMINDER STORAGE
+# ============================================================
+
+# due_at / fired_at by a safe migration (old rows stay NULL and pending),
+# the claim UPDATE that fires a row exactly once, soonest-first ordering.
+
+# ------------------------------------------------------------
+# A Memory on its own database file (MISTAI_DB_PATH)
+# ------------------------------------------------------------
+def _r_memory(monkeypatch, path):
+    monkeypatch.setenv("MISTAI_DB_PATH", str(path))
+    return Memory()
+
+
+def test_reminder_migration_on_an_old_database_keeps_old_rows(monkeypatch, tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, "
+                 "due_time TEXT, done INTEGER DEFAULT 0, created TEXT)")
+    conn.execute("INSERT INTO reminders (content, due_time, created) VALUES ('old one', '4pm', 'x')")
+    conn.commit()
+    conn.close()
+    m = _r_memory(monkeypatch, db)
+    try:
+        cols = [r[1] for r in m.conn.execute("PRAGMA table_info(reminders)")]
+        assert "due_at" in cols and "fired_at" in cols
+        assert m.conn.execute("SELECT content, due_time, done, due_at, fired_at FROM reminders"
+                              ).fetchall() == [("old one", "4pm", 0, None, None)]
+        assert m.get_pending_reminders() == [(1, "old one", "4pm", None)]
+        assert m.due_reminders(10 ** 12) == []           # an old row never fires
+    finally:
+        _close(m)
+    m = _r_memory(monkeypatch, db)                         # the migration runs twice safely
+    try:
+        assert m.conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0] == 1
+    finally:
+        _close(m)
+
+
+def test_a_reminder_is_claimed_exactly_once(monkeypatch, tmp_path):
+    m = _r_memory(monkeypatch, tmp_path / "m.db")
+    try:
+        rid = m.add_reminder("stretch", "in 1 minute", due_at=1000)
+        assert m.due_reminders(999) == [] and m.due_reminders(1000) == [(rid, "stretch", 1000)]
+        results = []
+        start = threading.Barrier(8)
+
+        def claim():
+            start.wait()
+            results.append(m.complete_reminder(rid, fired_at=1001))
+
+        threads = [threading.Thread(target=claim) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert results.count(True) == 1 and results.count(False) == 7
+        assert m.conn.execute("SELECT done, fired_at FROM reminders").fetchall() == [(1, 1001)]
+        assert m.due_reminders(2000) == [] and m.get_pending_reminders() == []
+        assert m.get_stats()["pending_reminders"] == 0
+    finally:
+        _close(m)
+
+
+def test_pending_reminders_are_soonest_first_then_notes_and_can_be_deleted(monkeypatch, tmp_path):
+    m = _r_memory(monkeypatch, tmp_path / "m.db")
+    try:
+        note = m.add_reminder("a note")
+        late = m.add_reminder("late", due_at=3000)
+        soon = m.add_reminder("soon", due_at=2000)
+        assert [r[0] for r in m.get_pending_reminders()] == [soon, late, note]
+        assert m.next_reminder_due() == 2000
+        assert m.delete_reminder(soon) is True and m.delete_reminder(soon) is False
+        assert m.next_reminder_due() == 3000
+        assert m.complete_reminder(note) is True                     # plain complete still works
+        assert [r[0] for r in m.get_pending_reminders()] == [late]
     finally:
         _close(m)

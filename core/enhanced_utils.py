@@ -8,7 +8,6 @@ instead of breaking the whole module.
 """
 
 import logging
-import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -411,10 +410,6 @@ class TaskScheduler:
             return
         job = getattr(self.simple_scheduler.every(interval), unit)
         job.do(func)
-
-    def schedule_once(self, delay_seconds: int, func: Callable, args: tuple = ()) -> None:
-        timer = threading.Timer(delay_seconds, func, args=args)
-        timer.start()
 
     def stop_scheduler(self) -> None:
         if self.scheduler:

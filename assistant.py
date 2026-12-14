@@ -108,6 +108,9 @@ def main():
     # Settings > Assistant "Briefing at first launch" (off by default): the
     # day's first launch shows a short local summary 3 s after the page loads.
     api.start_briefing_when_ready(window)
+    # Reminders with a due time (remind_me): a daemon checker fires them and,
+    # once the page loads, shows the ones missed while Mist was closed.
+    api.start_reminder_checker(window)
     def _cleanup():
         # Signal all background loops to stop before interpreter teardown
         try:
@@ -120,6 +123,10 @@ def main():
             pass
         try:
             api.stop_talk_shortcut()
+        except Exception:
+            pass
+        try:
+            api.stop_reminder_checker()
         except Exception:
             pass
     atexit.register(_cleanup)

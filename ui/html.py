@@ -388,6 +388,11 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
             <button class="btn-cancel set-btn" id="btn-routines-clear" hidden>Delete all</button>
           </div>
           <ul class="set-list" id="routines-list" aria-label="Saved routines"></ul>
+          <h3 class="set-group">Reminders</h3>
+          <div class="set-row" data-label="Reminders upcoming reminder cancel delete">
+            <div class="set-text"><span class="set-name">Upcoming reminders</span><span class="set-hint">Say 'remind me in 10 minutes to stretch'.</span><span class="card-note" id="reminders-note" role="status"></span></div>
+          </div>
+          <ul class="set-list" id="reminders-list" aria-label="Upcoming reminders"></ul>
           <h3 class="set-group">Daily briefing</h3>
           <div class="set-row" data-label="Daily briefing at first launch summary">
             <div class="set-text"><span class="set-name">Briefing at first launch</span><span class="set-hint">A short summary the first time you open Mist each day.</span><span class="card-note" id="briefing-note" role="status"></span></div>
@@ -1048,7 +1053,7 @@ function openAPIModal(){
   apiModal.classList.add('open');
   showCategory(settingsCat);
   setSearch.focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('briefing',loadBriefing);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('briefing',loadBriefing);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
@@ -1346,6 +1351,27 @@ btnRoutinesClear.onclick=async()=>{
   disarmRoutines();
   try{showRoutines(await pywebview.api.delete_all_routines());}catch(e){console.error('[routines] delete all failed:',e);}
 };
+// ASSISTANT > REMINDERS: upcoming reminders (Api.get_upcoming_reminders),
+// soonest first, each with a Cancel (Api.cancel_reminder).
+const remindersList=document.getElementById('reminders-list'),remindersNote=document.getElementById('reminders-note');
+function showReminders(r){
+  const items=(r&&Array.isArray(r.reminders))?r.reminders:[];
+  remindersList.textContent='';
+  for(const it of items){
+    const li=document.createElement('li');
+    const label=document.createElement('span');
+    label.textContent=String(it.text)+(it.when?' ('+String(it.when)+')':' (note)');
+    const del=document.createElement('button');
+    del.className='link-btn';del.textContent='Cancel';del.title='Cancel this reminder';
+    del.onclick=async()=>{if(!ready)return;try{showReminders(await pywebview.api.cancel_reminder(it.id));}catch(e){console.error('[reminders] cancel failed:',e);}};
+    li.appendChild(label);li.appendChild(del);remindersList.appendChild(li);
+  }
+  remindersNote.textContent=items.length?'':'No upcoming reminders.';
+}
+async function loadReminders(){
+  try{showReminders(await pywebview.api.get_upcoming_reminders());}
+  catch(e){console.error('[reminders] could not load:',e);showReminders(null);}
+}
 // ASSISTANT > DAILY BRIEFING (Api.get_briefing_setting / set_briefing_setting).
 const swBriefing=document.getElementById('sw-briefing'),briefingNote=document.getElementById('briefing-note');
 async function loadBriefing(){

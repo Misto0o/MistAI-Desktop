@@ -789,7 +789,6 @@ SPECS = dict(
             categories=("memory", "info"),
             result_chars=1500,
         ),
-        _T("schedule_reminder", base_confidence=0.9, categories=("memory",)),
         # The user's named routines (memory.py ROUTINES): save / list / run.
         # "run" only returns the saved steps; the agent then does them.
         _T("routine", settle=0.0, base_confidence=0.95, categories=("memory",),
@@ -1006,9 +1005,14 @@ _PLAYBOOK = {
                          "need; not to confirm an action that reported success."),
     "remember": ("Store a long-term fact", "fact text"),
     "recall": ("Retrieve stored facts", "search query"),
-    "remind_me": ("Add a reminder", "text|due_time"),
+    "remind_me": ("Set a reminder (when: in 10 minutes, 4pm, tomorrow at 9; empty = a note)",
+                  "when|text",
+                  "when: the user's own time words or 24-hour HH:MM (keep am/pm when the user "
+                  "said it); empty = an undated note. A time it cannot read sets nothing: "
+                  "ask_user when, then call it again. The result gives the time it was set "
+                  "for; say that time.",
+                  "in 10 minutes|stretch"),
     "get_reminders": ("List pending reminders", ""),
-    "schedule_reminder": ("Remind N seconds from now", "seconds|text"),
     "routine": ("Save steps the user asked for", "save name|triggers|steps, list, run name",
                 "save: a name (40 chars) | the phrases the user will say, ';' between (up "
                 "to 5) | the steps as plain instructions, one per line (up to 10 lines, 1000 "
@@ -1058,7 +1062,7 @@ _ARG_RX = {
     "click_nth": r"\s*\d+\s*\|\s*\S",
     "click_coords": r"\s*\d+\s*,\s*\d+\s*$",
     "brightness_set": r"\s*(100|\d{1,2})\s*%?\s*$",
-    "schedule_reminder": r"\s*\d+\s*(\||$)",
+    "remind_me": r"[^|]*\|\s*\S",
     "routine": r"(?i)\s*[\"'`]?(?:routine\s+)?(list\b|run\s+\S|save\b[\s:=]*[^|]*\S[^|]*\|.*\S)",
     "scroll": r"(?i)\s*(up|down)\b",
 }

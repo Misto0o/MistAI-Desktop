@@ -139,6 +139,7 @@ from . import planner as conversation, workspace as file_search, live_state as c
 from .live_state import EventBus, LiveStateTracker, window_belongs_to, FileWatcher, StateWatcher
 from .executor import Executor
 from . import greeting
+from . import memory as memory_mod
 from . import config
 from .floating_orb import chat_step_label, signal_scope, waiting_scope
 from .memory import Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS
@@ -1097,17 +1098,70 @@ class SystemActionsMixin:
             facts = recall_builtin(query, limit=5)
         return facts
 
-    def add_reminder(self, text, due_time=None):
-        self.memory.add_reminder(text, due_time=due_time)
-        return {"success": True, "reminder": text}
+    def add_reminder(self, text, due_time=None, due_at=None):
+        rid = self.memory.add_reminder(text, due_time=due_time, due_at=due_at)
+        return {"success": True, "reminder": text, "id": rid}
 
     def get_reminders(self):
-        reminders = self.memory.get_pending_reminders()
-        return [{"id": r[0], "text": r[1], "due": r[2]} for r in reminders]
+        """Pending reminders (dated soonest first, then notes); ``when`` is
+        the resolved local time, else the raw text an old row kept."""
+        out = []
+        for r in self.memory.get_pending_reminders():
+            due_at = r[3] if len(r) > 3 else None
+            when = (memory_mod.format_reminder_due(due_at) if due_at
+                    else (str(r[2]) + " (not scheduled)") if r[2] else "")
+            out.append({"id": r[0], "text": r[1], "due": r[2], "due_at": due_at, "when": when})
+        return out
 
-    def complete_reminder(self, reminder_id):
-        self.memory.complete_reminder(reminder_id)
-        return {"success": True}
+    def complete_reminder(self, reminder_id, fired_at=None):
+        """Mark one done; with ``fired_at`` it is the checker's claim (True
+        only for the caller that fired it)."""
+        claimed = self.memory.complete_reminder(reminder_id, fired_at=fired_at)
+        return {"success": True, "claimed": bool(claimed)}
+
+    # ------------------------------------------------------------
+    # remind_me: parse "when|text", store, say the resolved time
+    # ------------------------------------------------------------
+    def _act_remind_me(self, param):
+        """remind_me <when|text> (memory.py REMINDER TIMES). An unreadable
+        time stores nothing and tells the model to ask. Logs ids/labels only."""
+        raw = str(param or "")
+        if "|" in raw:
+            when, text = (part.strip() for part in raw.split("|", 1))
+        else:
+            when, text = "", raw.strip()           # no separator: an undated note
+        due, problem = memory_mod.parse_reminder_when(when)
+        if problem and text:
+            # The old text|when order: the right side reads as a time, the left not.
+            swapped, swap_problem = memory_mod.parse_reminder_when(text)
+            if swapped is not None and not swap_problem:
+                when, text, due, problem = text, when, swapped, None
+        if not text:
+            self.last_result_text = ("NOT SET: the reminder has no text. Use remind_me "
+                                     "<when|text>, e.g. in 10 minutes|stretch.")
+            print("[Reminder] not set (no text)")
+            return False
+        if problem:
+            self.last_result_text = (
+                "NOT SET: " + memory_mod.REMINDER_WHEN_PROBLEMS[problem]
+                + " (when: '" + when[:60] + "'). Nothing was saved. ask_user when to remind "
+                "them (e.g. in 10 minutes, 4pm, tomorrow at 9), then call remind_me again.")
+            print(f"[Reminder] not set ({problem})")
+            return False
+        rid = self.add_reminder(text, due_time=when or None, due_at=due).get("id")
+        if due is None:
+            self.last_result_text = f"Saved as a note (no time): {text}"
+            print(f"[Reminder] set (id {rid}, note)")
+            self.speak_narration(f"Noted: {text}")
+        else:
+            at = memory_mod.format_reminder_due(due)
+            self.last_result_text = f"Reminder set for {at}: {text}"
+            print(f"[Reminder] set (id {rid}, due in {max(0, int(due - time.time()))}s)")
+            self.speak_narration(f"Reminder set for {at}.")
+            wake = self.__dict__.get("_reminder_wake")
+            if wake is not None:
+                wake.set()                         # the checker re-plans its next wait
+        return True
 
     def get_battery_status(self):
         try:
@@ -1212,27 +1266,6 @@ class SystemActionsMixin:
         self.last_result_text = f"Screenshot saved to {path}" if path else "Screenshot failed"
         self.speak_narration("Screenshot saved" if path else "Screenshot failed")
         return bool(path)
-
-    def _act_schedule_reminder(self, param):
-        if not self.enhanced_available or not self.task_scheduler:
-            self.speak_narration("Scheduling module isn't available.")
-            return False
-        try:
-            parts = param.split("|", 1)
-            seconds = int(parts[0].strip())
-            text = parts[1].strip() if len(parts) > 1 else "Reminder"
-
-            def _fire():
-                self.add_reminder(text)
-                self.speak(f"Reminder: {text}")
-
-            self.task_scheduler.schedule_once(seconds, _fire)
-            self.last_result_text = f"Scheduled reminder '{text}' in {seconds}s"
-            self.speak_narration(f"I'll remind you about '{text}' in {seconds} seconds")
-            return True
-        except Exception as e:
-            print(f"[Schedule] Error: {e}")
-            return False
 
     def _act_volume_mute(self, param=""):
         try:
@@ -2005,6 +2038,10 @@ class WelcomeHomeActionsMixin:
             if problem:
                 self.speak(problem)
             recap = greeting.welcome_recap(shown, reminders, unfinished, parts, failed)
+            missed = self._take_missed_reminders() if parts["reminders"] else None
+            if missed and missed["line"]:           # merged: one recap, not two notices
+                recap = "\n".join(x for x in (missed["line"], recap) if x)
+                print(f"[Reminder] missed {missed['count']} merged into the Welcome home recap")
             chat = speech + (" " + problem if problem else "")
             self._welcome_show(chat, recap, source)
             vscode = ("off" if not any(i["kind"] == "vscode" for i in items)
@@ -2578,7 +2615,7 @@ class WelcomeHomeActionsMixin:
         reminders, unfinished = [], None
         if parts.get("reminders"):
             try:
-                reminders = [str(r[1]) for r in self.memory.get_pending_reminders()]
+                reminders = self._upcoming_reminder_texts()
             except Exception:
                 reminders = []
         if parts.get("unfinished"):
@@ -3188,18 +3225,59 @@ class InitiativeActionsMixin:
         except Exception:
             return False
 
-    def notify_user(self, kind, text, spoken="", card=True, still_wanted=None, on_shown=None):
+    # ------------------------------------------------------------
+    # Wait (polling) until a notice may show; (seconds waited, idle now)
+    # ------------------------------------------------------------
+    def _notice_wait_idle(self, max_wait):
+        waited, start = 0.0, time.monotonic()
+        idle = self._notice_idle()
+        while not idle and waited < max_wait:
+            time.sleep(self.NOTICE_POLL_S)
+            waited = time.monotonic() - start
+            idle = self._notice_idle()
+        return waited, idle
+
+    def notify_user(self, kind, text, spoken="", card=True, still_wanted=None, on_shown=None,
+                    show_now=False, speech_wait_s=None):
         """Show ``text`` (and say ``spoken``) when Mist is idle, on a daemon
         thread. ``still_wanted()`` False at delivery drops it; ``on_shown(how)``
-        is called with "shown" or "chat only". Returns the thread."""
+        is called with "shown" or "chat only". ``show_now`` (fired reminders):
+        the card and the orb note at once, and only the speech waits for idle,
+        at most ``speech_wait_s``, then it is dropped. Returns the thread."""
+        gate = self.__dict__.setdefault("_notice_lock", threading.Lock())
+
+        def deliver_now():
+            with gate:
+                if still_wanted is not None and not still_wanted():
+                    print(f"[Notice] {kind} dropped (no longer wanted)")
+                    return
+                if card:
+                    body = "\\n".join(esc(line) for line in str(text).split("\n"))
+                    self._notify_js(f'handleNotice("{esc(kind)}","{body}")')
+                orb = getattr(self, "_orb", None)
+                if orb is not None:            # hidden with the orb while fullscreen
+                    try:
+                        orb.show_note(text)
+                    except Exception as e:
+                        print(f"[Notice] note panel failed ({type(e).__name__})")
+            print(f"[Notice] {kind} shown now")
+            if spoken:
+                limit = self.NOTICE_MAX_WAIT_S if speech_wait_s is None else speech_wait_s
+                waited, idle = self._notice_wait_idle(limit)
+                if idle:
+                    with gate:
+                        if kind == "alert":
+                            self.speak(spoken)
+                        else:
+                            self.speak_answer(spoken)
+                    print(f"[Notice] {kind} spoken" + (f" (waited {waited:.0f}s)" if waited else ""))
+                else:
+                    print(f"[Notice] {kind} speech dropped (busy for {waited:.0f}s)")
+            if on_shown is not None:
+                on_shown("shown")
+
         def deliver():
-            waited, start = 0.0, time.monotonic()
-            idle = self._notice_idle()
-            while not idle and waited < self.NOTICE_MAX_WAIT_S:
-                time.sleep(self.NOTICE_POLL_S)
-                waited = time.monotonic() - start
-                idle = self._notice_idle()
-            gate = self.__dict__.setdefault("_notice_lock", threading.Lock())
+            waited, idle = self._notice_wait_idle(self.NOTICE_MAX_WAIT_S)
             with gate:
                 if still_wanted is not None and not still_wanted():
                     print(f"[Notice] {kind} dropped (no longer wanted)")
@@ -3224,7 +3302,8 @@ class InitiativeActionsMixin:
                 if on_shown is not None:
                     on_shown(how)
 
-        t = threading.Thread(target=deliver, daemon=True, name=f"Notice-{kind}")
+        t = threading.Thread(target=deliver_now if show_now else deliver, daemon=True,
+                             name=f"Notice-{kind}")
         t.start()
         return t
 
@@ -3300,7 +3379,8 @@ class InitiativeActionsMixin:
             if label:
                 print(f"[Briefing] skipped ({label})")
                 return label
-            reminders = [str(r[1]) for r in self.memory.get_pending_reminders()]
+            reminders = self._upcoming_reminder_texts()
+            missed = self._take_missed_reminders()     # merged: one notice, not two
             unfinished = self._unfinished_task()
             try:
                 paused = [r.name for r in self.task_store.list(status="paused", limit=5)]
@@ -3308,22 +3388,250 @@ class InitiativeActionsMixin:
                 paused = []
             notes = self._welcome_notes()
             lines = greeting.briefing_lines(notes, reminders, unfinished, paused, now)
+            if missed["line"]:
+                lines = [missed["line"]] + lines
+                print(f"[Reminder] missed {missed['count']} merged into the briefing")
             if not lines:
                 print("[Briefing] skipped (nothing to show)")
                 return "nothing"
             self.memory.set_profile(greeting.BRIEFING_DATE_KEY, today)
-            spoken = greeting.briefing_spoken(
-                lines, greeting.briefing_count_sentence(reminders, unfinished, paused),
-                self.speech_level())
+            count_sentence = greeting.briefing_count_sentence(reminders, unfinished, paused)
+            if missed["line"]:
+                count_sentence = (missed["short"] + " " + count_sentence).strip()
+            spoken = greeting.briefing_spoken(lines, count_sentence, self.speech_level())
             counts = (f"reminders {len(reminders)}, unfinished {'yes' if unfinished else 'no'}, "
                       f"notes {'yes' if greeting.recap_text(notes) else 'no'}")
-            self.notify_user("briefing", "\n".join(lines), spoken,
-                             still_wanted=lambda: not self._welcome_ran_recently(),
+            def wanted():
+                if not self._welcome_ran_recently():
+                    return True
+                if missed["line"]:      # claimed already: never lost with the briefing
+                    self._deliver_reminder_notice(missed["line"], missed["line"], missed["short"])
+                return False
+
+            self.notify_user("briefing", "\n".join(lines), spoken, still_wanted=wanted,
                              on_shown=lambda how: print(f"[Briefing] shown ({counts}; {how})"))
             return "queued"
         except Exception as e:
             print(f"[Briefing] failed ({type(e).__name__})")
             return "error"
+
+    # ------------------------------------------------------------
+    # REMINDERS THAT FIRE
+    # ------------------------------------------------------------
+
+    # remind_me stores due_at (UTC epoch, memory.py REMINDER TIMES). One daemon
+    # thread (start_reminder_checker, from main(); stop_reminder_checker at
+    # exit) waits for the page to load, then REMINDER_MISSED_DELAY_S (the
+    # briefing's 3 s goes first), delivers the reminders that came due while
+    # Mist was closed as ONE notice (unless the briefing or Welcome home's
+    # recap took them first: _take_missed_reminders runs once per launch),
+    # then checks every REMINDER_TICK_S (sooner when one is due sooner; a new
+    # reminder wakes it). Each row is claimed with complete_reminder(id,
+    # fired_at) = UPDATE ... WHERE fired_at IS NULL, so it fires exactly once,
+    # even with two ticks or two instances; a fired reminder adds no row.
+    # Delivery (notify_user show_now): the chat card and the orb note at once;
+    # the speech ("alert" = speak(), every level; short at Quiet/Brief) waits
+    # for idle at most REMINDER_SPEECH_WAIT_S, then is dropped. Logs counts
+    # and ids only, never reminder text.
+    REMINDER_TICK_S = 30.0
+    REMINDER_READY_MAX_S = 60.0
+    REMINDER_MISSED_DELAY_S = 8.0
+    REMINDER_SPEECH_WAIT_S = 120.0
+    REMINDER_SHORT_WORDS = 8
+
+    # ------------------------------------------------------------
+    # Pending reminders not yet due, soonest first, with their times
+    # ------------------------------------------------------------
+    def _upcoming_reminder_texts(self, now=None):
+        """Texts for the briefing / recap: dated ones as "text (today at
+        4:00 PM)" soonest first, then undated notes. Due or fired ones are
+        left out (they fire, or were missed: their own notice)."""
+        now = time.time() if now is None else now
+        out = []
+        for r in self.memory.get_pending_reminders():
+            due_at = r[3] if len(r) > 3 else None
+            if due_at is not None and due_at <= now:
+                continue
+            text = str(r[1] or "")
+            if due_at is not None:
+                text = (memory_mod.reminder_text_cut(text, 34) + " ("
+                        + memory_mod.format_reminder_due(due_at, now) + ")")
+            out.append(text)
+        return out
+
+    # ------------------------------------------------------------
+    # Start the reminder checker thread (main(), once)
+    # ------------------------------------------------------------
+    def start_reminder_checker(self, window=None):
+        running = self.__dict__.get("_reminder_thread")
+        if running is not None and running.is_alive():
+            return running
+        stop, ready, wake = threading.Event(), threading.Event(), threading.Event()
+        self.__dict__.update(_reminder_stop=stop, _reminder_wake=wake,
+                             _reminder_launch=time.time())
+        try:
+            window.events.loaded += ready.set
+        except Exception:
+            ready.set()
+        try:
+            dated = sum(1 for r in self.memory.get_pending_reminders()
+                        if len(r) > 3 and r[3] is not None)
+        except Exception:
+            dated = 0
+        t = threading.Thread(target=self._reminder_loop, args=(stop, ready, wake),
+                             daemon=True, name="ReminderChecker")
+        self.__dict__["_reminder_thread"] = t
+        t.start()
+        print(f"[Reminder] checker started ({dated} dated pending)")
+        return t
+
+    # ------------------------------------------------------------
+    # Stop the reminder checker (at exit)
+    # ------------------------------------------------------------
+    def stop_reminder_checker(self, timeout=2.0):
+        stop = self.__dict__.get("_reminder_stop")
+        if stop is None:
+            return
+        stop.set()
+        wake = self.__dict__.get("_reminder_wake")
+        if wake is not None:
+            wake.set()
+        t = self.__dict__.get("_reminder_thread")
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout)
+        print("[Reminder] checker stopped")
+
+    # ------------------------------------------------------------
+    # The checker thread: missed reminders once, then due ones
+    # ------------------------------------------------------------
+    def _reminder_loop(self, stop, ready, wake):
+        ready.wait(self.REMINDER_READY_MAX_S)
+        if stop.wait(self.REMINDER_MISSED_DELAY_S):
+            return
+        try:
+            self._deliver_missed_reminders()
+        except Exception as e:
+            print(f"[Reminder] missed check failed ({type(e).__name__})")
+        while not stop.is_set():
+            try:
+                self._reminder_tick()
+            except Exception as e:
+                print(f"[Reminder] check failed ({type(e).__name__})")
+            wake.clear()
+            if stop.is_set():
+                break
+            wake.wait(self._reminder_wait_s())
+
+    # ------------------------------------------------------------
+    # Seconds until the next check: REMINDER_TICK_S, or sooner when due
+    # ------------------------------------------------------------
+    def _reminder_wait_s(self, now=None):
+        now = time.time() if now is None else now
+        try:
+            nxt = self.memory.next_reminder_due()
+        except Exception:
+            nxt = None
+        if nxt is None:
+            return self.REMINDER_TICK_S
+        return max(1.0, min(self.REMINDER_TICK_S, float(nxt) - now + 0.5))
+
+    # ------------------------------------------------------------
+    # One check: claim and deliver every reminder due now
+    # ------------------------------------------------------------
+    def _reminder_tick(self, now=None):
+        """Returns how many fired (claimed by this caller)."""
+        now = time.time() if now is None else now
+        fired = []
+        for rid, text, _due in self.memory.due_reminders(now):
+            if self.complete_reminder(rid, fired_at=now)["claimed"]:
+                fired.append((rid, text))
+        if not fired:
+            return 0
+        print(f"[Reminder] fired {len(fired)} (ids {', '.join(str(r) for r, _t in fired)})")
+        texts = [t for _r, t in fired]
+        line = memory_mod.reminders_due_text(texts)
+        first = " ".join(str(texts[0] or "").split()[:self.REMINDER_SHORT_WORDS])
+        short = (("Reminder: " + first) if len(texts) == 1
+                 else f"{len(texts)} reminders. First: {first}")
+        self._deliver_reminder_notice(line, line, short)
+        return len(fired)
+
+    # ------------------------------------------------------------
+    # Claim (once per launch) the reminders missed while Mist was closed
+    # ------------------------------------------------------------
+    def _take_missed_reminders(self, now=None):
+        """{"line", "short", "count"}: every reminder due before this launch,
+        claimed now, as one line. Empty once taken (by the briefing, Welcome
+        home's recap or the checker) or when the checker never started."""
+        empty = {"line": "", "short": "", "count": 0}
+        launch = self.__dict__.get("_reminder_launch")
+        if launch is None:
+            return empty
+        lock = self.__dict__.setdefault("_missed_lock", threading.Lock())
+        with lock:
+            if self.__dict__.get("_missed_taken"):
+                return empty
+            self.__dict__["_missed_taken"] = True
+        now = time.time() if now is None else now
+        rows, ids = [], []
+        for rid, text, due_at in self.memory.due_reminders(launch):
+            if self.complete_reminder(rid, fired_at=now)["claimed"]:
+                rows.append((text, due_at))
+                ids.append(str(rid))
+        if not rows:
+            return empty
+        print(f"[Reminder] missed {len(rows)} while closed (ids {', '.join(ids)})")
+        short = ("You missed a reminder while Mist was closed." if len(rows) == 1
+                 else f"You missed {len(rows)} reminders while Mist was closed.")
+        return {"line": memory_mod.missed_reminders_line(rows, now), "short": short,
+                "count": len(rows)}
+
+    # ------------------------------------------------------------
+    # The checker's missed-at-launch notice (when nothing merged it)
+    # ------------------------------------------------------------
+    def _deliver_missed_reminders(self):
+        stop = self.__dict__.get("_reminder_stop")
+        waited = 0.0          # stagger: never on top of Welcome home's recap
+        while self._welcome_ran_recently() and waited < greeting.MERGE_S:
+            if stop is not None and stop.wait(self.NOTICE_POLL_S):
+                return
+            waited += self.NOTICE_POLL_S
+        missed = self._take_missed_reminders()
+        if missed["line"]:
+            print(f"[Reminder] missed {missed['count']} shown as one notice")
+            self._deliver_reminder_notice(missed["line"], missed["line"], missed["short"])
+
+    # ------------------------------------------------------------
+    # Show a reminder notice now; speech per level, waiting for idle
+    # ------------------------------------------------------------
+    def _deliver_reminder_notice(self, text, spoken_full, spoken_short):
+        level = self.speech_level()
+        spoken = spoken_short if level in ("quiet", "brief") else spoken_full
+        return self.notify_user("alert", text, spoken, show_now=True,
+                                speech_wait_s=self.REMINDER_SPEECH_WAIT_S)
+
+    # ------------------------------------------------------------
+    # Settings > Assistant > Reminders: the upcoming list and cancel
+    # ------------------------------------------------------------
+    def get_upcoming_reminders(self):
+        """Pending reminders (dated soonest first, then notes): id, text,
+        when ("" for a note)."""
+        try:
+            items = self.get_reminders()
+        except Exception:
+            items = []
+        now = time.time()
+        return {"reminders": [{"id": int(r["id"]), "text": str(r["text"] or ""),
+                               "when": r["when"]} for r in items
+                              if r.get("due_at") is None or r["due_at"] > now]}
+
+    def cancel_reminder(self, reminder_id):
+        try:
+            ok = bool(self.memory.delete_reminder(int(reminder_id)))
+        except Exception:
+            ok = False
+        print(f"[Reminder] cancelled ({1 if ok else 0})")
+        return {"success": ok, **self.get_upcoming_reminders()}
 
 
 # ============================================================
@@ -6128,19 +6436,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 )
                 return True
             elif action == "remind_me":
-                parts = param.split("|", 1)
-                self.add_reminder(parts[0], parts[1] if len(parts) > 1 else None)
-                self.last_result_text = f"Reminder set: {parts[0]}" + (
-                    f" (due {parts[1]})" if len(parts) > 1 else ""
-                )
-                self.speak_narration(f"Reminder set: {parts[0]}")
-                return True
+                return self._act_remind_me(param)
             elif action == "get_reminders":
                 reminders = self.get_reminders()
                 self.last_result_text = (
                     "Pending reminders: "
                     + "; ".join(
-                        f"{r['text']}" + (f" (due {r['due']})" if r.get("due") else "")
+                        f"{r['text']}" + (f" ({r['when']})" if r.get("when") else "")
                         for r in reminders[:10]
                     )
                     if reminders
@@ -6213,8 +6515,6 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 return self._act_brightness_set(param)
             elif action == "mss_screenshot":
                 return self._act_mss_screenshot(param)
-            elif action == "schedule_reminder":
-                return self._act_schedule_reminder(param)
             elif action == "organize_desktop":
                 return self._act_organize_desktop(param)
             elif action == "run_command":
