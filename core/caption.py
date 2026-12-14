@@ -30,6 +30,8 @@ import tkinter as tk
 from typing import Optional
 import queue
 
+from .config import log_error
+
 
 # ============================================================
 # SHARED TK ROOT STATE
@@ -166,7 +168,7 @@ def show_splash(get_resource_path):
         _tk_root.after(0, _build)
         done.wait(timeout=6)
     except Exception as e:
-        print(f"[Splash] {e}")
+        print(f"[Splash] {log_error(e)}")
 
 
 # ============================================================
@@ -253,7 +255,7 @@ class ClickIndicator:
             self.root.attributes("-topmost", True)
             self._build_marker()
         except Exception as e:
-            print(f"[ClickIndicator] Overlay unavailable ({e}) -- debug dots disabled")
+            print(f"[ClickIndicator] Overlay unavailable ({log_error(e)}) -- debug dots disabled")
             self._available = False
             self._ready.set()
             return

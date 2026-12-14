@@ -42,6 +42,7 @@
 #   35. BROWSER RECOVERY, FAILURE CATEGORIES AND SPARSE PAGES
 #   36. NEVER-READ WEBSITES (LIVE FIXTURE)
 #   37. HEADLESS BACKGROUND BROWSER
+#   38. SENSITIVE FIELDS (LIVE FIXTURE)
 # ============================================================
 
 """browser_search engines and fallback, search/process matching and timing."""
@@ -2008,6 +2009,12 @@ FIXTURE_PAGES = {
                   "document.getElementById('t').append(s);},100)</script>",
     "/form.html": "<title>Form</title><main><label for='q'>Search the site</label><input id='q'>"
                   "<input placeholder='Your email'><a href='/a.html'>Help</a></main>",
+    "/secrets.html": "<title>Secrets</title><main><label for='u'>Username</label><input id='u'>"
+                     "<label for='pw'>Account key</label><input id='pw' type='password'>"
+                     "<label for='otp'>Code</label><input id='otp' autocomplete='one-time-code'>"
+                     "<label for='cn'>Number</label><input id='cn' name='cardnumber'>"
+                     "<input id='pin' placeholder='Enter your PIN'>"
+                     "<input id='zip' placeholder='Postal code'></main>",
 }
 
 
@@ -3679,3 +3686,44 @@ def test_real_headless_firefox_leaves_no_process_after_close(tmp_path):
     assert _hl_wait(lambda: not _hl_firefox_procs(profile), timeout=15), \
         "Playwright Firefox still running after close"
     assert not os.path.exists(profile)
+
+
+# ============================================================
+# SENSITIVE FIELDS (LIVE FIXTURE)
+# ============================================================
+# browser_fill and browser_press_key never put text into a password, PIN,
+# one-time code or card field (config SENSITIVE FIELDS); other fields are
+# filled as before. Real headless Firefox on a local page.
+
+def test_live_fill_refuses_sensitive_fields_and_fills_normal_ones(live):
+    api = _live_api(live)
+    Api._act_browser_navigate(api, live.base + "/secrets.html")
+    text = api.last_result_text
+    value = lambda sel: live._call(lambda: live._page.input_value(sel))
+    for sel, field in (("#pw", "Account key"), ("#otp", "Code"), ("#cn", "Number")):
+        num = re.search(r"\[(\d+)\] \w+ \"" + field + '"', text)
+        assert num, text
+        assert Api._act_browser_fill(api, f"{num.group(1)}|123456") is False, field
+        assert "NOT SENT" in api.last_result_text and "type it themselves" in api.last_result_text
+        assert value(sel) == "", field
+    assert Api._act_browser_fill(api, "Enter your PIN|1234") is False        # by placeholder
+    assert value("#pin") == ""
+    assert Api._act_browser_fill(api, "Username|kristian") is True
+    assert value("#u") == "kristian"
+    assert Api._act_browser_fill(api, "Postal code|12345") is True
+    assert value("#zip") == "12345"
+
+
+def test_live_press_key_refuses_text_keys_into_a_sensitive_field(live):
+    api = _live_api(live)
+    Api._act_browser_navigate(api, live.base + "/secrets.html")
+    live._call(lambda: live._page.focus("#pw"))
+    assert live.focused_field().get("type") == "password"
+    assert Api._act_browser_press_key(api, "a") is False
+    assert "NOT SENT" in api.last_result_text
+    assert Api._act_browser_press_key(api, "Control+V") is False
+    assert live._call(lambda: live._page.input_value("#pw")) == ""
+    assert Api._act_browser_press_key(api, "Tab") is True                 # moving on is fine
+    live._call(lambda: live._page.focus("#u"))
+    assert Api._act_browser_press_key(api, "k") is True
+    assert live._call(lambda: live._page.input_value("#u")) == "k"

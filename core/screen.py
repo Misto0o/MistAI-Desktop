@@ -36,7 +36,7 @@ import re
 import pyautogui
 from PIL import Image, ImageGrab
 
-from .config import (secret_text_reason, verbose_logs, mask_never_read, never_read,
+from .config import (log_error, secret_text_reason, verbose_logs, mask_never_read, never_read,
                      never_read_label)
 
 
@@ -157,7 +157,7 @@ class WindowWatch:
         try:
             fresh = self._capture()
         except Exception as e:
-            print(f"[Frame] {label}: fresh capture failed ({e}); {age}, older than the "
+            print(f"[Frame] {label}: fresh capture failed ({log_error(e)}); {age}, older than the "
                   "last action -- not used")
             return None
         print(f"[Frame] {label}: fresh capture ({(time.monotonic() - t0) * 1000:.0f}ms); "
@@ -348,7 +348,7 @@ class CohereVision:
             self._client = cohere.ClientV2(key)
             print(f"[Vision] Cohere {self.MODEL} ready")
         except Exception as e:
-            print(f"[Vision] Init error: {e}")
+            print(f"[Vision] Init error: {log_error(e)}")
             self._client = None
 
     def set_api_key(self, key):
@@ -432,7 +432,7 @@ class CohereVision:
                           f"encode {(t1 - t0) * 1000:.0f}ms call {(time.perf_counter() - t1) * 1000:.0f}ms")
             return resp.message.content[0].text.strip()
         except Exception as e:
-            print(f"[Vision] call error: {e}")
+            print(f"[Vision] call error: {log_error(e)}")
             return ""
 
     def understand_screen(self, frame=None, use_cache=True):
@@ -470,7 +470,7 @@ class CohereVision:
                     print(f"[Vision] Screen understood ({len(r)} chars, attempts {attempt + 1})")
                     return r
             except Exception as e:
-                print(f"[Vision] Attempt {attempt + 1} failed: {e}")
+                print(f"[Vision] Attempt {attempt + 1} failed: {log_error(e)}")
                 time.sleep(0.5)
 
         print(f"[Vision] no usable answer, attempts {max_attempts}")

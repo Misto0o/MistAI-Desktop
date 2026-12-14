@@ -80,6 +80,7 @@ from .config import (
     model_chain,
     model_failover_line,
     confirmation_answer,
+    strict_confirmation,
     log_text,
     single_shot_enabled,
     router_via_agent,
@@ -885,7 +886,7 @@ class PlanRunner:
                 self._persist(record, plan)
                 print(f"[PlanRunner] '{node.id}' failed; blocked: {blocked or 'none'}")
 
-                if plan.ready_nodes():
+                if plan.ready_nodes() and not getattr(api, "_queued_request", None):
                     q = (
                         f"Phase '{node.desc[:50]}' failed "
                         f"({err[:60] or 'unknown error'}). "
@@ -985,8 +986,14 @@ class PlanRunner:
             # wake worker is unavailable, so it must honor a stop itself.
             api.stop_current_task()
             return False
-        verdict = confirmation_answer(text, extra_yes=("continue",))
+        verdict = strict_confirmation(answer, extra_yes=("continue",))
         print(f"[Confirm] answer={verdict} ({source})")   # never the words
+        if verdict == "other":
+            # Not a yes or a no: the plan stops; the message runs as a new
+            # request once this task ends (Api._queue_request).
+            queue = getattr(api, "_queue_request", None)
+            if callable(queue):
+                queue(answer, source)
         return verdict == "yes"                        # unclear: don't continue
 
     def _persist(self, record, plan):

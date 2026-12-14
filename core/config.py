@@ -483,6 +483,43 @@ def confirmation_answer(answer, extra_yes=()):
     return "unclear"
 
 
+# A pending action's confirmation is approved only by a short, explicit yes:
+# the WHOLE answer is the yes list's words (+ "do it" / "go ahead") and a
+# little politeness, at most STRICT_YES_MAX_WORDS words, no question mark.
+# "yes but...", "do it later", "sure, after lunch" and questions are not yes.
+STRICT_YES_MAX_WORDS = 4
+_STRICT_YES_CORE = frozenset({"yes", "yeah", "yep", "confirm", "confirmed", "sure", "proceed"})
+_STRICT_YES_FILLER = frozenset({"please", "mist", "thanks", "thank", "you"})
+
+
+# Title: classify a confirmation answer strictly
+def strict_confirmation(answer, extra_yes=()):
+    """"yes" | "no" | "other" | "unclear" for a pending action's
+    confirmation. A no word anywhere (as confirmation_answer) = "no"; a
+    short whole-message yes = "yes"; nothing said = "unclear" (asked once
+    more); anything else = "other": the action is cancelled and the message
+    is handled as a new request."""
+    raw = " ".join(str(answer or "").split())
+    text = raw.lower()
+    if not re.search(r"[a-z0-9]", text):
+        return "unclear"
+    if _ANSWER_NO_RX.search(text):
+        return "no"
+    if "?" in raw:
+        return "other"
+    words = re.findall(r"[a-z0-9']+", text)
+    if not words or len(words) > STRICT_YES_MAX_WORDS:
+        return "other"
+    rest = re.sub(r"\b(?:do it|go ahead)\b", " ", " ".join(words))
+    phrase = rest != " ".join(words)
+    left = rest.split()
+    core = _STRICT_YES_CORE | {str(w).lower() for w in extra_yes}
+    if all(w in core or w in _STRICT_YES_FILLER for w in left) and (
+            phrase or any(w in core for w in left)):
+        return "yes"
+    return "other"
+
+
 # ============================================================
 # VOICE, APPS AND ENTER RULES
 # ============================================================
@@ -623,6 +660,22 @@ def log_text(text, limit=None, unit="chars"):
         return repr(text[:limit] if limit else text)
     n = len(text.split()) if unit == "words" else len(text)
     return f"<{n} {unit}>"
+
+
+# Title: a log's view of an exception (type and status code only)
+def log_error(exc):
+    """An exception for a log line: its type and HTTP status code when it
+    has one ("ApiError (HTTP 429)"); its message (which can echo a request,
+    a page, a screen read, a window title or a path) only under
+    verbose_logs(), cut at 300 chars."""
+    name = type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    label = f"{name} (HTTP {status})" if isinstance(status, int) else name
+    if verbose_logs():
+        return f"{label}: {str(exc)[:300]}"
+    return label
 
 
 # ============================================================
@@ -2395,6 +2448,144 @@ def audit_path():
     """The audit file: MISTAI_AUDIT_PATH, else ~/MistAI/audit.jsonl."""
     return os.environ.get(AUDIT_PATH_ENV) or os.path.join(
         os.path.expanduser("~"), "MistAI", "audit.jsonl")
+
+
+# ============================================================
+# RISKY CONTROLS (ONE SHARED LIST)
+# ============================================================
+# The one definition of a control (button, link, menu item) whose activation
+# cannot easily be taken back: it deletes/erases/overwrites, sends/publishes,
+# buys/pays, or submits/confirms. Used by the agent's confirmation gate
+# (tools.ToolRegistry.is_destructive: click text, a numbered control's or
+# browser element's real name) and by the destructive guard (core/guard.py:
+# clicked or focused control names, dialog buttons, typing onto a button).
+# Plain "Clear" (Calculator), "Format" (a menu), "Replace" (find and replace),
+# "Trash"/"Recycle Bin" alone (opening a folder) are not risky. Dialog
+# SENTENCE wording ("cannot be undone") is a different check: guard.py
+# DESTRUCTIVE_TEXT_RX.
+
+_RISKY_DELETE = (
+    r"delete|deleting|remove|erase|uninstall|discard|wipe|destroy|purge|shred"
+    r"|permanently|overwrite|don'?t\s+save|do\s+not\s+save|reset"
+    r"|move\s+to\s+(?:the\s+)?(?:recycle\s*bin|trash|bin)"
+    r"|format\s+(?:the\s+)?(?:disk|drive|volume|partition)"
+    r"|empty\s+(?:the\s+)?(?:recycle\s*bin|trash|bin|folder)"
+    r"|clear\s+(?:all\s+)?(?:browsing\s+|site\s+|app\s+|user\s+)?data"
+    r"|clear\s+(?:everything|cache|cookies|storage)"
+    r"|replace\s+(?:the\s+)?(?:files?|existing|in\s+the\s+destination)"
+)
+_RISKY_SEND = r"send|post|publish"
+_RISKY_BUY = r"buy|purchase|pay|place\s+order"
+_RISKY_SUBMIT = r"submit|confirm|unsubscribe|unfollow|block"
+RISKY_CONTROL_RX = re.compile(
+    rf"\b(?:{_RISKY_DELETE}|{_RISKY_SEND}|{_RISKY_BUY}|{_RISKY_SUBMIT})\b", re.IGNORECASE)
+# Buttons that back out: never risky, even on a delete dialog.
+SAFE_CONTROL_RX = re.compile(
+    r"^\s*(?:cancel|no|close|keep(?:\s+\w+){0,2}|back|not\s+now|never\s?mind|skip|abort"
+    r"|(?:don'?t|do\s+not)\s+(?:delete|remove|erase|uninstall|discard|overwrite|replace"
+    r"|send|post|buy|pay))\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+_RISK_EFFECTS = (
+    (re.compile(rf"\b(?:{_RISKY_DELETE})\b", re.IGNORECASE), "delete or remove something"),
+    (re.compile(rf"\b(?:{_RISKY_SEND})\b", re.IGNORECASE), "send or publish something"),
+    (re.compile(rf"\b(?:{_RISKY_BUY})\b", re.IGNORECASE), "buy or pay for something"),
+)
+
+
+# Title: is a control name safe (backs out)?
+def is_safe_control(name):
+    """A name that only backs out (Cancel, No, Keep, Don't delete)."""
+    return bool(SAFE_CONTROL_RX.match(str(name or "")))
+
+
+# Title: is a control name or click text risky?
+def is_risky_control(name):
+    """True when activating a control with this name (or clicking this
+    text) may delete, send, buy or submit something; a backing-out name
+    never is."""
+    text = str(name or "")
+    return bool(text) and not is_safe_control(text) and bool(RISKY_CONTROL_RX.search(text))
+
+
+# Title: plain words for what a risky control may do
+def risky_control_effect(name):
+    """'delete or remove something' / 'send or publish something' / 'buy or
+    pay for something' / 'submit, confirm or change something' (questions)."""
+    text = str(name or "")
+    for rx, effect in _RISK_EFFECTS:
+        if rx.search(text):
+            return effect
+    return "submit, confirm or change something"
+
+
+# ============================================================
+# SENSITIVE FIELDS (ONE SHARED CHECK)
+# ============================================================
+# MistAI never types into a password, PIN, one-time code, card security code,
+# card number or social security number field, in any app or web page: the
+# user types those themselves. One check for every path that puts text into
+# a field (type_text / type_search and paste or character keys through the
+# guard; browser_fill and browser_press_key in MistAI's browser). Inputs:
+# the UIA password flag or a web input's type, its autocomplete token, and
+# its names (UIA name, label, placeholder, name/id attributes, aria-label).
+
+_SENSITIVE_AUTOCOMPLETE = {
+    "current-password": "password", "new-password": "password",
+    "one-time-code": "one-time code", "cc-number": "card number",
+    "cc-csc": "card security code",
+}
+_SENSITIVE_NAME_RULES = (
+    (re.compile(r"\b(?:pass\s?(?:word|wd|phrase)|pwd)\b"), "password"),
+    (re.compile(r"\b(?:otp|totp|2fa|mfa|one\s?time\s?(?:pass\s?code|password|code|pin)"
+                r"|verification\s?code|verify\s?code|auth(?:entication|enticator)?\s?code"
+                r"|security\s?code|sms\s?code|access\s?code|passcode)\b"), "one-time code"),
+    (re.compile(r"\b(?:cvv2?|cvc2?|csc|card\s?verification(?:\s?(?:value|code|number))?)\b"),
+     "card security code"),
+    (re.compile(r"\b(?:card\s?(?:number|num|no)|cc\s?(?:number|num)|cardnumber)\b"),
+     "card number"),
+    (re.compile(r"\b(?:ssn|social\s?security(?:\s?(?:number|no))?|social\s?insurance\s?number)\b"),
+     "social security number"),
+    (re.compile(r"\b(?:pin|pin\s?number)\b"), "PIN"),
+)
+
+
+# Title: a field name as plain lower-case words
+def _field_words(text):
+    """camelCase, snake_case and kebab-case split into lower-case words."""
+    t = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(text or ""))
+    t = re.sub(r"[_\-.:\[\]#*()]+", " ", t)
+    return " ".join(t.lower().split())
+
+
+# Title: which sensitive kind a field is, if any
+def sensitive_field_kind(*names, input_type="", autocomplete="", is_password=False):
+    """'password' | 'PIN' | 'one-time code' | 'card security code' | 'card
+    number' | 'social security number' when the field must not be typed
+    into by MistAI, else "". ``names``: any of the field's names (label,
+    placeholder, UIA name, name/id/aria-label attributes)."""
+    if is_password or str(input_type or "").strip().lower() == "password":
+        return "password"
+    for token in str(autocomplete or "").lower().split():
+        if token in _SENSITIVE_AUTOCOMPLETE:
+            return _SENSITIVE_AUTOCOMPLETE[token]
+    for name in names:
+        words = _field_words(name)
+        if not words:
+            continue
+        for rx, kind in _SENSITIVE_NAME_RULES:
+            if rx.search(words):
+                return kind
+    return ""
+
+
+# Title: the model-facing refusal for a sensitive field
+def sensitive_field_refusal(kind, where="this field"):
+    """NOT SENT/NOT FILLED wording: nothing typed; the user types it."""
+    return (f"NOT SENT: {where} is a {kind or 'sensitive'} field; MistAI never types "
+            f"passwords, PINs, one-time codes, card numbers or security codes. Nothing was "
+            f"typed. Tell the user to type it themselves (ask_user if you need to wait for "
+            f"them), then continue.")
 
 
 # ============================================================

@@ -46,7 +46,7 @@ from collections import OrderedDict, deque
 import fnmatch
 
 from . import live_state as events
-from .config import redact_sites
+from .config import log_error, redact_sites
 
 
 # ============================================================
@@ -202,7 +202,7 @@ class Workspace:
                         return count
             return count
         except Exception as e:
-            print(f"[Workspace] scan_tree: {e}")
+            print(f"[Workspace] scan_tree: {log_error(e)}")
             return 0
 
     def directory_tree(self, max_entries=40):

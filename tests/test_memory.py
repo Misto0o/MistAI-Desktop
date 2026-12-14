@@ -2133,13 +2133,17 @@ def test_long_timeout_asks_first_and_the_card_states_it(tmp_path):
     assert "can't easily be undone" not in q
 
 
-def test_confirm_card_shows_purpose_and_a_short_command():
+def test_confirm_card_shows_purpose_and_the_command_to_300_chars():
     loop = AgentLoop(SimpleNamespace(_resolve_path_placeholders=lambda p: p), None)
     long_cmd = "Remove-Item -Recurse " + " ".join(f"C:\\tmp\\file{i}.txt" for i in range(40))
     q = loop._confirmation_question("run_command", long_cmd)
     assert q.startswith("Run a command to delete files or folders: Remove-Item")
-    assert "…" in q and len(q) < 220
+    shown = q[len("Run a command to delete files or folders: "):q.index(" (+")]
+    assert len(shown.rstrip(".")) <= 300 and long_cmd.startswith(shown.rstrip(".").rstrip())
+    assert f"(+{len(long_cmd) - 300} more characters)" in q
     assert "can't easily be undone" in q
+    short = "Remove-Item C:\\tmp\\a.txt"
+    assert short in loop._confirmation_question("run_command", short)
 
 
 @pytest.mark.parametrize("command, purpose", [

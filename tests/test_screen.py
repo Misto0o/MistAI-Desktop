@@ -749,7 +749,7 @@ def test_failed_fresh_capture_never_falls_back_to_the_stale_frame(monkeypatch, c
     monkeypatch.setattr(screen_mod.ImageGrab, "grab", boom)
     now = time.monotonic()
     assert _buffer(now - 5.0, now - 1.0).frame_for_read("read_screen_text") is None
-    assert "fresh capture failed (screen grab failed)" in capsys.readouterr().out
+    assert "fresh capture failed (OSError)" in capsys.readouterr().out   # type only (log_error)
 
 
 # -- Who marks ------------------------------------------------------------------------

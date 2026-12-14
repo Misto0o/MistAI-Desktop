@@ -1,7 +1,7 @@
 """
 core/enhanced_utils.py — MistAI Enhanced Utilities.
 
-Window management, browser automation, task scheduling, file monitoring,
+Window management, browser automation, file monitoring,
 screen control, and config management. Each capability group is imported
 defensively so a missing optional dependency only disables that one group
 instead of breaking the whole module.
@@ -10,6 +10,8 @@ instead of breaking the whole module.
 import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
+
+from .config import log_error
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -50,14 +52,6 @@ try:
     PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     PLAYWRIGHT_AVAILABLE = False
-
-# ── TASK SCHEDULING ───────────────────────────────────────────────────────────
-try:
-    from apscheduler.schedulers.background import BackgroundScheduler
-    import schedule as schedule_lib
-    SCHEDULING_AVAILABLE = True
-except ImportError:
-    SCHEDULING_AVAILABLE = False
 
 # ── FILE MONITORING ───────────────────────────────────────────────────────────
 try:
@@ -252,7 +246,7 @@ class InputController:
             self.hotkeys[hotkey] = callback
             logger.info(f"Hotkey registered: {hotkey}")
         except Exception as e:
-            logger.error(f"Failed to register hotkey {hotkey}: {e}")
+            logger.error(f"Failed to register hotkey {hotkey}: {log_error(e)}")
 
     def unregister_hotkey(self, hotkey: str) -> bool:
         if not INPUT_CONTROL_AVAILABLE:
@@ -334,7 +328,7 @@ class BrowserAutomation:
             self.driver = webdriver.Chrome(options=options)
             self.driver.get(url)
         except Exception as e:
-            logger.error(f"Failed to start browser: {e}")
+            logger.error(f"Failed to start browser: {log_error(e)}")
 
     def navigate_to(self, url: str) -> None:
         if self.driver:
@@ -380,43 +374,6 @@ class BrowserAutomation:
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# TASK SCHEDULING
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-class TaskScheduler:
-    """Advanced task scheduling with APScheduler + the `schedule` library."""
-
-    available = SCHEDULING_AVAILABLE
-
-    def __init__(self):
-        if SCHEDULING_AVAILABLE:
-            self.scheduler = BackgroundScheduler()
-            self.scheduler.start()
-            self.simple_scheduler = schedule_lib
-        else:
-            self.scheduler = None
-            self.simple_scheduler = None
-
-    def schedule_at_time(self, hour: int, minute: int, func: Callable, args: tuple = ()) -> None:
-        if not self.scheduler:
-            return
-        try:
-            self.scheduler.add_job(func, "cron", hour=hour, minute=minute, args=args)
-        except Exception as e:
-            logger.error(f"Failed to schedule task: {e}")
-
-    def schedule_every(self, interval: int, unit: str, func: Callable) -> None:
-        if not self.simple_scheduler:
-            return
-        job = getattr(self.simple_scheduler.every(interval), unit)
-        job.do(func)
-
-    def stop_scheduler(self) -> None:
-        if self.scheduler:
-            self.scheduler.shutdown()
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # FILE MONITORING
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -453,7 +410,7 @@ class FileMonitor(FileSystemEventHandler):
             self.observer.start()
             logger.info(f"Monitoring: {path}")
         except Exception as e:
-            logger.error(f"Failed to start monitoring: {e}")
+            logger.error(f"Failed to start monitoring: {log_error(e)}")
 
     def stop_monitoring(self) -> None:
         if self.observer:
@@ -488,7 +445,7 @@ class ScreenControl:
                     return save_path
                 return img
         except Exception as e:
-            logger.error(f"Failed to take screenshot: {e}")
+            logger.error(f"Failed to take screenshot: {log_error(e)}")
             return None
 
     @staticmethod
@@ -525,7 +482,7 @@ class ConfigManager:
             config.read(filepath)
             return {s: dict(config.items(s)) for s in config.sections()}
         except Exception as e:
-            logger.error(f"Failed to load INI: {e}")
+            logger.error(f"Failed to load INI: {log_error(e)}")
             return None
 
     @staticmethod
@@ -536,7 +493,7 @@ class ConfigManager:
             with open(filepath, "r") as f:
                 return toml.load(f)
         except Exception as e:
-            logger.error(f"Failed to load TOML: {e}")
+            logger.error(f"Failed to load TOML: {log_error(e)}")
             return None
 
     @staticmethod
@@ -551,7 +508,7 @@ class ConfigManager:
                 config.write(f)
             return True
         except Exception as e:
-            logger.error(f"Failed to save INI: {e}")
+            logger.error(f"Failed to save INI: {log_error(e)}")
             return False
 
     @staticmethod
@@ -563,5 +520,5 @@ class ConfigManager:
                 toml.dump(data, f)
             return True
         except Exception as e:
-            logger.error(f"Failed to save TOML: {e}")
+            logger.error(f"Failed to save TOML: {log_error(e)}")
             return False

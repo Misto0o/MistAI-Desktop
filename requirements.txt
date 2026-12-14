@@ -37,8 +37,6 @@ mouse
 selenium
 playwright
 browser-cookie3
-APScheduler
-schedule
 watchdog
 pystray
 mss

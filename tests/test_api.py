@@ -4223,12 +4223,25 @@ def test_remind_me_notes_and_the_old_argument_order(monkeypatch, tmp_path):
         api.memory.conn.close()
 
 
-def test_schedule_reminder_and_its_timer_are_gone(monkeypatch, tmp_path):
+def test_the_unused_apscheduler_task_scheduler_is_gone():
+    """No scheduler thread at launch: the class, the Api attribute, the
+    imports and the two requirements lines were removed (nothing used them)."""
     from core import enhanced_utils
+
+    assert not hasattr(enhanced_utils, "TaskScheduler")
+    assert not hasattr(enhanced_utils, "SCHEDULING_AVAILABLE")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "requirements.txt"), encoding="utf-8") as f:
+        reqs = [l.strip().lower() for l in f]
+    assert "apscheduler" not in reqs and "schedule" not in reqs
+    with open(os.path.join(root, "core", "api.py"), encoding="utf-8") as f:
+        assert "task_scheduler" not in f.read()
+
+
+def test_schedule_reminder_and_its_timer_are_gone(monkeypatch, tmp_path):
     from core.tools import SPECS
     assert "schedule_reminder" not in SPECS
     assert not hasattr(Api, "_act_schedule_reminder")
-    assert not hasattr(enhanced_utils.TaskScheduler, "schedule_once")
     root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
     for name in os.listdir(root):
         if not name.endswith(".py"):

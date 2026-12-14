@@ -54,6 +54,7 @@ import speech_recognition as sr
 
 from .agent import NOT_VISIBLE_ON_SCREEN, AgentLoop, CONTINUE_MARK, CONTINUE_OFFER, LastResult
 from .config import (
+    log_error,
     TALK_SHORTCUT_DEFAULT,
     TALK_SHORTCUT_HINT,
     TALK_SHORTCUT_KEY,
@@ -459,12 +460,31 @@ class BrowserActionsMixin:
     _BROWSER_REF_RX = re.compile(r'^\s*(?:\[?\s*#?\s*(\d{1,5})\s*\]?|\[(\d{1,5})\]\s+[a-z]+\s+".*)\s*$',
                                  re.S)
 
+    # Title: a browser_click list number's real label, for the confirmation gate
+    def browser_ref_label(self, param):
+        """(number, name) for a browser_click by list number: name is the
+        element's name in the latest list ("" when it has none), or None when
+        the number is in no current list (the gate then refuses: never a
+        guess). (None, None) when the parameter is not a list number."""
+        m = self._BROWSER_REF_RX.match(str(param or ""))
+        if not m:
+            return None, None
+        num = int(m.group(1) or m.group(2))
+        lookup = getattr(getattr(self, "browser", None), "ref_entry", None)
+        if not callable(lookup):
+            return num, None
+        try:
+            entry = lookup(num)
+        except Exception:
+            entry = None
+        return num, (None if entry is None else str(entry.get("name") or ""))
+
     @staticmethod
     def _browser_error(e):
         """One line for a failed browser call, never Playwright's call log."""
         text = str(e or "") or type(e).__name__
-        if type(e).__name__ == "BrowserStarting":
-            return text                     # one plain sentence + what to do
+        if type(e).__name__ in ("BrowserStarting", "SensitiveFieldError"):
+            return text                     # plain sentences + what to do
         if "Download is starting" in text:
             return "the URL is a file download, not a page"
         first = text.splitlines()[0].strip()
@@ -3883,11 +3903,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self.enhanced_available = ENHANCED_UTILS_AVAILABLE
         if self.enhanced_available:
             self.window_mgr = enhanced_utils.WindowManager
-            self.task_scheduler = enhanced_utils.TaskScheduler()
             self.screen_control = enhanced_utils.ScreenControl()
         else:
             self.window_mgr = None
-            self.task_scheduler = None
             self.screen_control = None
 
         self.wake_word_active = False
@@ -3941,6 +3959,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         gate"."""
         with self._agent_state_lock:
             was_running = self._agent_lock.locked()
+            self.__dict__.pop("_queued_request", None)      # Stop drops a queued request
             if was_running:
                 self._stop_requested.set()
                 # A text confirmation/question otherwise remains blocked for
@@ -4469,7 +4488,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                             f"{rec.energy_threshold:.0f}{clamped}"
                         )
                 except Exception as e:
-                    print(f"[Wake] Calibration failed: {e}")
+                    print(f"[Wake] Calibration failed: {log_error(e)}")
                     cal.failed(time.monotonic())  # retry when idle, not in a loop
                 finally:
                     self._mic_lock.release()
@@ -4495,7 +4514,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             except sr.WaitTimeoutError:
                 pass
             except Exception as e:
-                print(f"[Wake] Listen error: {e}")
+                print(f"[Wake] Listen error: {log_error(e)}")
             finally:
                 self._mic_lock.release()
 
@@ -4534,7 +4553,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 cal.heard(False, time.monotonic())
             except Exception as e:
                 error = type(e).__name__
-                print(f"[Wake] {e}")
+                print(f"[Wake] {log_error(e)}")
                 cal.heard(None, time.monotonic())
             if save_clips:
                 self._save_wake_clip(audio, text, threshold, clip_s, error=error)
@@ -4654,7 +4673,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                       encoding="utf-8") as f:
                 json.dump(meta, f, indent=2)
         except Exception as e:
-            print(f"[Wake] Could not save clip: {e}")
+            print(f"[Wake] Could not save clip: {log_error(e)}")
 
     def _detect_gender_address(self, text):
         """Scan heard speech for an explicit 'sir'/'ma'am' address and, if
@@ -4818,7 +4837,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     if stop_event is not None and stop_event.is_set():
                         self._voice_mark("stopped", end=True)
                         return None
-                    print(f"[ListenOnce] {e}")
+                    print(f"[ListenOnce] {log_error(e)}")
                     self._voice_mark(f"listen_failed ({type(e).__name__})", end=True)
                     return None
         finally:
@@ -6213,6 +6232,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     # kill this one on its first step. This is the ONLY place
                     # it is cleared, so a stop reaches every remaining phase.
                     self._stop_requested.clear()
+                    # A new request queued by a task that never reached its
+                    # end here (a hard timeout) must not end this one.
+                    self.__dict__.pop("_queued_request", None)
                     self._agent_generation += 1
                     my_gen = self._agent_generation
                     self._agent_task = message
@@ -6351,6 +6373,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self._note_last_result(speech)
             if result_holder.get("success"):
                 self._forget_unfinished()                  # nothing left to continue
+            # A confirmation answer that was a new request: it runs now, as
+            # its own task (the run gate is free again).
+            self._start_queued_request()
 
             return {
                 "success": result_holder.get("success", False),
@@ -6373,6 +6398,62 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 if minimized:
                     self._restore_after_task(my_gen)
             return {"success": False, "error": str(e)}
+
+    # ------------------------------------------------------------
+    # A NEW REQUEST DURING A CONFIRMATION
+    # ------------------------------------------------------------
+    # An answer to a pending action's confirmation that is neither a short
+    # yes nor a no (config.strict_confirmation "other") cancels the action
+    # and ends the task (AgentLoop / PlanRunner); the message is queued here
+    # and runs as a new request when that task ends, shown like a voice turn
+    # (the typed answer is already in the chat). Stop drops it. Never logs
+    # the words.
+
+    QUEUED_REQUEST_MAX_AGE_S = 600
+
+    # Title: keep a confirmation answer to run as a new request
+    def _queue_request(self, text, source):
+        text = " ".join(str(text or "").split())
+        if text:
+            self.__dict__["_queued_request"] = (text, str(source or "typed"), time.monotonic())
+            print(f"[Confirm] new request queued ({len(text)} chars, {source})")
+
+    # Title: start the queued new request on its own thread
+    def _start_queued_request(self):
+        queued = self.__dict__.pop("_queued_request", None)
+        if not queued:
+            return False
+        text, source, at = queued
+        if time.monotonic() - at > self.QUEUED_REQUEST_MAX_AGE_S:
+            print("[Confirm] queued request dropped (too old)")
+            return False
+        threading.Thread(target=self._run_queued_request, args=(text, source),
+                         daemon=True, name="QueuedRequest").start()
+        return True
+
+    # Title: run a queued request through the normal flow and show its reply
+    def _run_queued_request(self, text, source):
+        """Like a voice turn (Api._voice_ask): a spoken answer is shown first
+        (a typed one already is), then the reply."""
+        time.sleep(0.3)               # the finished task's reply reaches the page first
+        print("[Confirm] running the queued request")
+        if source == "voice":
+            self._voice_ask(text, None)
+            return
+        res = None
+        try:
+            res = self.ask_mistai(text, input_mode="text")
+        finally:
+            if not isinstance(res, dict):
+                res = {"success": False, "error": "Request failed"}
+            speech = (res.get("command") or {}).get("speech") or ""
+            try:
+                steps = int(res.get("steps") or 0)
+            except (TypeError, ValueError):
+                steps = 0
+            self._notify_js(
+                f'handleVoiceReply({"true" if res.get("success") else "false"},'
+                f'"{esc(speech)}",{steps},"{esc(res.get("error") or "")}")')
 
     # ------------------------------------------------------------
     # CONTINUE AN UNFINISHED TASK
@@ -6954,7 +7035,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 return "visible", config.safe_title(hwnd, win32gui.GetWindowText(hwnd))
             return "hidden", ""
         except Exception as e:
-            print(f"[AppState] {e}")
+            print(f"[AppState] {log_error(e)}")
             return "unknown", ""
 
     def _foreground_process_matches(self, app_name):
@@ -8344,7 +8425,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 return raw
             return None
         except Exception as e:
-            print(f"[Hotkey] LLM lookup failed: {e}")
+            print(f"[Hotkey] LLM lookup failed: {log_error(e)}")
             return None
 
     def _act_quick_message(self, param):
@@ -8686,7 +8767,32 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     def _guard_ui_context(self):
         from .guard import read_ui_context
 
-        return read_ui_context()
+        ctx = read_ui_context()
+        # MistAI's own browser in front: the focused web field's attributes,
+        # for the sensitive-field check (config SENSITIVE FIELDS).
+        try:
+            if (ctx.known and ctx.hwnd and getattr(self.browser, "running", False)
+                    and self._is_playwright_hwnd(ctx.hwnd)):
+                ctx.web_field = self.browser.focused_field() or {}
+        except Exception:
+            pass
+        return ctx
+
+    # Title: is this window MistAI's own Playwright browser?
+    @staticmethod
+    def _is_playwright_hwnd(hwnd):
+        """True when the window's process is Playwright's Firefox (one
+        process lookup, no window enumeration)."""
+        try:
+            import psutil
+            import win32process
+
+            from .live_state import PLAYWRIGHT_PATH_HINTS
+
+            exe = psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1]).exe().lower()
+            return any(h in exe for h in PLAYWRIGHT_PATH_HINTS)
+        except Exception:
+            return False
 
     def _ensure_input_target(self, what):
         """(report, on_target) for input about to be sent. When this phase
@@ -8801,7 +8907,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             time.sleep(0.8)
             return True
         except Exception as e:
-            print(f"[Scroll] Error: {e}")
+            print(f"[Scroll] Error: {log_error(e)}")
             return False
 
     def _act_organize_desktop(self, param):
@@ -9356,7 +9462,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             time.sleep(1)
             return True
         except Exception as e:
-            print(f"[Screenshot] Error: {e}")
+            print(f"[Screenshot] Error: {log_error(e)}")
             return False
 
     def _clipboard_text_full(self):
@@ -9425,7 +9531,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 if frame:
                     description = self.vision.understand_screen(frame, use_cache=False)
             except Exception as e:
-                print(f"[AnalyzeScreen] Vision error: {e}")
+                print(f"[AnalyzeScreen] Vision error: {log_error(e)}")
 
         if not description:
             description = (

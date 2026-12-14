@@ -39,8 +39,9 @@ import time
 from dataclasses import dataclass, field
 
 from .config import (
-    PROTECTED_KNOWN_FOLDERS, PROTECTED_NAME_PREFIXES, extra_protected_paths,
-    memory_db_path, unattended_mode,
+    PROTECTED_KNOWN_FOLDERS, PROTECTED_NAME_PREFIXES, RISKY_CONTROL_RX, SAFE_CONTROL_RX,
+    extra_protected_paths, is_risky_control, is_safe_control, memory_db_path,
+    risky_control_effect, sensitive_field_kind, sensitive_field_refusal, unattended_mode,
 )
 from .tools import GIT_DESTRUCTIVE_RX, command_is_mutating
 
@@ -52,16 +53,9 @@ from .tools import GIT_DESTRUCTIVE_RX, command_is_mutating
 # that asks to. Plain "Clear" (Calculator's C key), "Format" (a menu), or
 # "Replace" (find and replace) are not destructive alone.
 
-DESTRUCTIVE_NAME_RX = re.compile(
-    r"\b(?:delete|deleting|remove|erase|uninstall|discard|wipe|destroy|purge|shred"
-    r"|permanently|overwrite|recycle|trash|don'?t\s+save|do\s+not\s+save|reset"
-    r"|format\s+(?:the\s+)?(?:disk|drive|volume|partition)"
-    r"|empty\s+(?:the\s+)?(?:recycle\s*bin|trash|bin|folder)"
-    r"|clear\s+(?:all\s+)?(?:browsing\s+|site\s+|app\s+|user\s+)?data"
-    r"|clear\s+(?:everything|cache|cookies|storage)"
-    r"|replace\s+(?:the\s+)?(?:files?|existing|in\s+the\s+destination))\b",
-    re.IGNORECASE,
-)
+# Control names: the ONE shared risky-control list (config RISKY CONTROLS),
+# also used by the agent's confirmation gate (tools.is_destructive).
+DESTRUCTIVE_NAME_RX = RISKY_CONTROL_RX
 DESTRUCTIVE_TEXT_RX = re.compile(
     r"\b(?:delete|deleting|deletion|remove|removing|erase|erasing|uninstall|wipe|wiping"
     r"|permanently|and\s+(?:all\s+)?its\s+contents|recycle\s*bin|move\s+to\s+(?:the\s+)?trash"
@@ -70,12 +64,8 @@ DESTRUCTIVE_TEXT_RX = re.compile(
     r"|all\s+data\s+on)\b",
     re.IGNORECASE,
 )
-# Buttons that back out: never held, even on a delete dialog.
-SAFE_NAME_RX = re.compile(
-    r"^\s*(?:cancel|no|close|keep(?:\s+\w+){0,2}|back|not\s+now|never\s?mind|skip|abort"
-    r"|(?:don'?t|do\s+not)\s+(?:delete|remove|erase|uninstall|discard|overwrite|replace))\s*[.!]?\s*$",
-    re.IGNORECASE,
-)
+# Buttons that back out: never held, even on a delete dialog (shared list).
+SAFE_NAME_RX = SAFE_CONTROL_RX
 VERBS = ("delete", "remove", "erase", "uninstall", "discard", "overwrite", "replace",
          "format", "empty", "wipe", "reset", "clear", "move")
 
@@ -99,11 +89,12 @@ DELETE_KEYS = frozenset({"delete", "del"})
 
 
 def is_destructive_name(name):
-    return bool(name) and not is_safe_name(name) and bool(DESTRUCTIVE_NAME_RX.search(str(name)))
+    """A risky control name (config.is_risky_control: delete, send, buy, submit)."""
+    return is_risky_control(name)
 
 
 def is_safe_name(name):
-    return bool(SAFE_NAME_RX.match(str(name or "")))
+    return is_safe_control(name)
 
 
 def destructive_sentence(text):
@@ -158,6 +149,9 @@ class UIContext:
     focus_name: str = ""
     focus_password: bool = False
     never_read: bool = False          # a never-read app's window (names stay local)
+    # MistAI's own browser in front: the focused web field's attributes
+    # (type, autocomplete, name, id, label, placeholder, aria), else {}.
+    web_field: dict = field(default_factory=dict)
 
     @property
     def dialog_destructive(self):
@@ -454,11 +448,51 @@ def _key(param):
     return "+".join(p.strip().lower() for p in str(param or "").split("+") if p.strip())
 
 
+# Keys that put text into a field: a paste, or one character key.
+PASTE_KEYS = frozenset({"ctrl+v", "shift+insert", "ctrl+shift+v"})
+# Edit-like UIA types whose name is a field label (a Document's name is a
+# file or page title, so it is not read as a label).
+FIELD_TYPES = frozenset({"Edit", "ComboBox"})
+
+
+# Title: does this key action put text into the focused field?
+def _enters_text(action, key):
+    """type_text/type_search always; hotkey only a paste; press_key only one
+    character (a digit, letter or symbol: a PIN typed key by key)."""
+    if action in ("type_text", "type_search"):
+        return True
+    if action == "hotkey":
+        return key in PASTE_KEYS
+    if action == "press_key":
+        return len(key) == 1 and key.isprintable() and not key.isspace()
+    return False
+
+
+# Title: the sensitive kind of the field with keyboard focus, if any
+def focused_sensitive_kind(ctx):
+    """config.sensitive_field_kind for the guard's UI context: the UIA
+    password flag (any app), an Edit's name, and MistAI's browser's focused
+    web field attributes."""
+    web = ctx.web_field if isinstance(ctx.web_field, dict) else {}
+    names = [ctx.focus_name] if ctx.focus_type in FIELD_TYPES else []
+    names += [web.get(k) for k in ("label", "placeholder", "name", "id", "aria")]
+    return sensitive_field_kind(*[n for n in names if n], input_type=web.get("type", ""),
+                                autocomplete=web.get("autocomplete", ""),
+                                is_password=bool(ctx.focus_password))
+
+
 def _click_text(action, param):
     text = str(param or "")
     if action in ("click_on_text", "click_nth", "uia_click"):
         text = text.split("|", 1)[0]
     return text.strip()
+
+
+# Title: plain words for what a held control may do
+def _effect(name, delete_words="delete or remove something"):
+    """The shared effect wording; the delete kind keeps this rule's words."""
+    effect = risky_control_effect(name)
+    return delete_words if effect == "delete or remove something" else effect
 
 
 def _dialog_what(ctx):
@@ -475,6 +509,16 @@ def classify_ui(action, param, ctx, row=None):
     target_name = (row or {}).get("name") or (_click_text(action, param) if action in (
         "uia_click", "click_on_text", "click_nth") else "")
 
+    # Sensitive fields (config SENSITIVE FIELDS): no typing, pasting or
+    # character keys into a password, PIN, one-time code, card or SSN field,
+    # in any app or web page. Refused outright: the user types it.
+    if action in KEY_ACTIONS and _enters_text(action, key):
+        kind = focused_sensitive_kind(ctx)
+        if kind:
+            return Decision("refuse", "typing into a sensitive field", window=ctx.title,
+                            password=True, refusal=sensitive_field_refusal(
+                                kind, "the field with keyboard focus"))
+
     # (a) type_text into a file/list/tree item: its Ctrl+A + Delete (or the
     # paste) would act on the selected items, not on a text field.
     if action in ("type_text", "type_search") and ctx.known:
@@ -484,12 +528,6 @@ def classify_ui(action, param, ctx, row=None):
                 f"NOT SENT: keyboard focus is on a {ctx.focus_type} ('{ctx.focus_name[:60]}'), not "
                 "a text field; typing there would select all items and press Delete. Nothing "
                 "was typed. Click the text field first (ui_elements, then uia_click its number)."))
-        if ctx.focus_password and ctx.cls in BROWSER_WINDOW_CLASSES:
-            return Decision("refuse", "typing into a web password field", window=ctx.title,
-                            password=True, refusal=(
-                "NOT SENT: keyboard focus is on a password field in the user's own browser; "
-                "MistAI never types passwords there. Nothing was typed. Ask the user to sign "
-                "in themselves (ask_user), then continue."))
         if ctx.focus_type in BUTTON_TYPES and is_destructive_name(ctx.focus_name):
             return Decision("refuse", "typing onto a destructive button", window=ctx.title,
                             control=ctx.focus_name, refusal=(
@@ -515,19 +553,19 @@ def classify_ui(action, param, ctx, row=None):
         name = ctx.focus_name if is_destructive_name(ctx.focus_name) else ctx.destructive_buttons[0]
         return _confirm("destructive dialog button", f"press '{name[:60]}' in '{ctx.title[:50]}'",
                         ctx, control=name,
-                        question=f"Press '{name[:60]}' in '{ctx.title[:50]}'? It may delete or "
-                                 "discard something.")
+                        question=f"Press '{name[:60]}' in '{ctx.title[:50]}'? It may "
+                                 f"{_effect(name, 'delete or discard something')}.")
 
     # (b) activating a control whose name deletes/erases/overwrites.
     if action in ("uia_click", "click_on_text", "click_nth") and is_destructive_name(target_name):
         return _confirm("destructive control", f"click '{target_name[:60]}'"
                         + (f" in '{ctx.title[:50]}'" if ctx.title else ""), ctx, control=target_name,
-                        question=f"Click '{target_name[:60]}'? It may delete or remove something.")
+                        question=f"Click '{target_name[:60]}'? It may {_effect(target_name)}.")
     if (action == "press_key" and key in ACTIVATE_KEYS and ctx.focus_type in BUTTON_TYPES
             and is_destructive_name(ctx.focus_name)):
         return _confirm("destructive control focused", f"press '{ctx.focus_name[:60]}'", ctx,
                         control=ctx.focus_name,
-                        question=f"Press '{ctx.focus_name[:60]}'? It may delete or remove something.")
+                        question=f"Press '{ctx.focus_name[:60]}'? It may {_effect(ctx.focus_name)}.")
 
     # (a) Delete keys on a file/list/tree item (never in a text field).
     if action in ("press_key", "hotkey"):
@@ -732,7 +770,7 @@ def preview(api, action, param):
     try:
         d = classify(action, param, ctx, row=_row_for(api, action, param), entries=entries,
                      resolve=resolve if callable(resolve) else None)
-        d.password = bool(ctx.focus_password and action in KEY_ACTIONS)
+        d.password = bool(d.password or (ctx.focus_password and action in KEY_ACTIONS))
         return redact_never_read(d) if ctx.never_read else d
     except Exception as e:
         print(f"[Guard] check failed ({type(e).__name__}); allowed")

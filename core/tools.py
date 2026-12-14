@@ -159,11 +159,10 @@ def command_has_extra_mutation(command):
                 or _SCRIPT_DELETE_RX.search(raw))
 
 
-_DANGEROUS_CLICK_TEXT_RX = re.compile(
-    r"\b(send|submit|post|publish|buy|purchase|pay|place\s+order|"
-    r"delete|remove|discard|unsubscribe|unfollow|block|confirm)\b",
-    re.IGNORECASE,
-)
+# Click text / control names that need a confirmation: the ONE shared list
+# (config RISKY CONTROLS), also used by the destructive guard.
+from .config import RISKY_CONTROL_RX as _DANGEROUS_CLICK_TEXT_RX  # noqa: E402
+from .config import is_risky_control, log_error  # noqa: E402
 _DANGEROUS_HOTKEYS = {
     "alt+f4",
     "ctrl+w",
@@ -1142,7 +1141,7 @@ class ToolRegistry:
             self._conn = sqlite3.connect(db_path, check_same_thread=False)
             self._conn.execute("PRAGMA busy_timeout=3000")
         except Exception as e:
-            print(f"[ToolRegistry] stats db unavailable: {e}")
+            print(f"[ToolRegistry] stats db unavailable: {log_error(e)}")
 
     def get(self, name):
         return self.specs.get(name, _GENERIC)
@@ -1200,7 +1199,7 @@ class ToolRegistry:
             # Text-targeted irreversible controls are safety-critical even
             # when a model chooses the manual flow instead of quick_message.
             text = str(parameter or "").split("|", 1)[0]
-            return bool(_DANGEROUS_CLICK_TEXT_RX.search(text))
+            return is_risky_control(text)
         return self.get(action).destructive
 
     def requires_confirmation(self, action, parameter="", resolve_path=None, enter_safe=False,

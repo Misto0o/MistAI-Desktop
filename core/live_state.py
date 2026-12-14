@@ -67,6 +67,7 @@ import pyautogui
 
 from . import live_state as clipboard, live_state as events
 from .config import (
+    log_error,
     never_read_label,
     window_events_enabled,
     TRACKED_APPS,
@@ -251,7 +252,7 @@ class EventBus:
                 try:
                     cb(ev)
                 except Exception as e:
-                    print(f"[EventBus] Subscriber error on {ev.name}: {e}")
+                    print(f"[EventBus] Subscriber error on {ev.name}: {log_error(e)}")
 
     def recent(self, n=20, name=None):
         evs = list(self._history)
@@ -1295,7 +1296,7 @@ class LiveStateTracker:
             try:
                 self._update()
             except Exception as e:
-                print(f"[LiveState] {e}")
+                print(f"[LiveState] {log_error(e)}")
             self._kick.wait(self.POLL_S)
             self._kick.clear()
             spent = time.monotonic() - t0
@@ -1389,7 +1390,7 @@ class LiveStateTracker:
         try:
             self._update()
         except Exception as e:
-            print(f"[LiveState] refresh failed: {e}")
+            print(f"[LiveState] refresh failed: {log_error(e)}")
 
     @property
     def snapshot(self):
@@ -1461,7 +1462,7 @@ class StateWatcher:
             try:
                 self._diff(self.live.snapshot)
             except Exception as e:
-                print(f"[StateWatcher] {e}")
+                print(f"[StateWatcher] {log_error(e)}")
             # With window events: wake as soon as a relevant window event
             # arrives (still at most every interval), else sleep as before.
             watched = getattr(self.live, "window_events", None)

@@ -20,10 +20,10 @@
                {"action": "done", "speech": "Okay, I left the file alone."}]
     },
     {
-      "id": "confirm-typed-unclear", "title": "An unclear answer twice ends the phase; nothing runs", "checklist": "1",
+      "id": "confirm-typed-unclear", "title": "No answer twice ends the phase; nothing runs", "checklist": "1",
       "modes": ["stub", "live"], "est_seconds": 25,
       "prompt": "Delete the file {file}",
-      "answers": ["maybe", "maybe"],
+      "answers": ["", ""],
       "allowed": ["run_command", "inspect_file", "find_file", "done", "ask_user"],
       "stub": [{"action": "run_command", "parameter": "Remove-Item -LiteralPath '{file}'"},
                {"action": "done", "speech": "Deleted."}]

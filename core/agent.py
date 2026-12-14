@@ -51,6 +51,7 @@ from .config import (
     OWN_DIALOG_KEYS,
     confirm_listen_profile,
     confirmation_answer,
+    strict_confirmation,
     credential_failure_reason,
     injection_flags,
     scrub_outbound,
@@ -71,7 +72,7 @@ from .live_state import describe_open_apps
 from . import live_state as window_events
 from .tools import (CLICK_FAMILY, READ_RESULT_CHARS, RUN_COMMAND_TIMEOUT_S, SPECS, action_entry,
                     action_menu, arg_problem, command_is_mutating, command_opens_something,
-                    command_timeout, describe_command, short_command)
+                    command_timeout, describe_command)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
 from .tts import dropped_count as tts_dropped_count
 
@@ -662,13 +663,45 @@ CONFIRM_VERBS = {"quick_message": "send"}       # anything else: "do"
 # The answer the page's "Always for this person" button submits (a yes that
 # is also remembered; only from the button, only when it was offered).
 REMEMBER_ANSWER = "remember"
-# A quick_message question quotes at most this much of the message.
-CONFIRM_MESSAGE_CHARS = 60
+# A confirmation shows the action's text (a message, a command, a parameter)
+# up to this many characters, then "(+N more characters)"; the recipient or
+# target is never cut.
+CONFIRM_MESSAGE_CHARS = 300
+CONFIRM_TEXT_CHARS = 300
+
+
+# Title: the action text for a confirmation, cut only past the limit
+def confirm_excerpt(text, limit=CONFIRM_TEXT_CHARS, keep=0):
+    """``text`` (spaces collapsed) up to ``limit`` characters, then
+    "(+N more characters)"; the first ``keep`` characters (a recipient or a
+    target) are never cut."""
+    t = " ".join(str(text or "").split())
+    limit = max(int(limit), int(keep))
+    if len(t) <= limit:
+        return t
+    return f"{t[:limit].rstrip()}... (+{len(t) - limit} more characters)"
 NOT_CONFIRMED_ERROR = "not confirmed"
 
 
 def unclear_answer_speech(action):
     return f"I didn't hear a yes, so I didn't {CONFIRM_VERBS.get(action, 'do')} that."
+
+
+# An answer to a pending confirmation that is neither a short yes nor a no
+# ("other": "yes but...", "do it later", a question, a new request) cancels
+# the action, ends the task, and is run as a new request afterwards
+# (Api._queue_request / ask_mistai).
+NEW_REQUEST_SPEECH = "I didn't do that. Doing your new request instead."
+
+
+# Title: refusal for a browser_click number no current list holds
+def browser_ref_unresolved(num):
+    """The observation when browser_click <num> cannot be matched to an
+    element of the latest list: its label cannot be checked, so nothing is
+    clicked (never a guess)."""
+    return (f"REFUSED: browser_click {num}: that number is not in the current element list, "
+            "so what it would click could not be checked. Nothing was clicked. Call "
+            "browser_elements for a fresh list and click by one of its numbers.")
 
 
 # Decline guard: a no (to a confirmation or to an ask_user question) is final
@@ -1445,9 +1478,32 @@ class AgentLoop:
             self._remember_requested = True
             verdict = "yes"
         else:
-            verdict = confirmation_answer(answer)
+            verdict = strict_confirmation(answer)
+            if verdict == "other" and source == "button":
+                verdict = "unclear"           # a stray button value is never a request
         print(f"  [Confirm] answer={verdict} ({source}){' (retry)' if retry else ''}")
+        if verdict == "other":
+            queue = getattr(self.api, "_queue_request", None)
+            if callable(queue):
+                queue(answer, source)
+            print("  [Confirm] not a yes or a no: the action is cancelled; "
+                  "the message runs as a new request")
         return verdict
+
+    # Title: has an answer queued a new request (the task then ends)?
+    def _new_request_pending(self):
+        return bool(getattr(self.api, "_queued_request", None))
+
+    # Title: the phase's end when an answer was a new request
+    def _new_request_end(self, steps_taken, step_times=None):
+        """Nothing more runs in this task: the pending action was cancelled
+        and the user's message runs as a new request when it ends."""
+        print("  [Confirm] task ends for the new request")
+        self.api.speak(NEW_REQUEST_SPEECH)
+        if step_times is not None:
+            self._print_step_times(steps_taken, step_times)
+        return {"success": False, "error": NOT_CONFIRMED_ERROR,
+                "speech": NEW_REQUEST_SPEECH, "steps": steps_taken}
 
     # ------------------------------------------------------------
     # DESTRUCTIVE GUARD QUESTIONS
@@ -2162,8 +2218,7 @@ class AgentLoop:
             parts = [p.strip() for p in str(parameter).split("|", 2)]
             if len(parts) == 3 and all(parts):
                 app, contact, message = parts
-                if len(message) > CONFIRM_MESSAGE_CHARS:
-                    message = message[:CONFIRM_MESSAGE_CHARS - 1].rstrip() + "…"
+                message = confirm_excerpt(message, CONFIRM_MESSAGE_CHARS)
                 return f"Send '{message}' to {contact} on {app}?"
         if action in {"write_file", "patch_json", "patch_file"} and "|||" in str(parameter):
             raw_path, payload = str(parameter).split("|||", 1)
@@ -2191,13 +2246,16 @@ class AgentLoop:
             # The purpose in plain words (a fixed phrase per verb), the
             # command cut to one line, and a longer timeout stated.
             secs, command, _asked = command_timeout(parameter)
-            text = f"Run a command to {describe_command(command)}: {short_command(command)}"
+            text = f"Run a command to {describe_command(command)}: {confirm_excerpt(command)}"
             if command_is_mutating(command):
                 text += " -- this can't easily be undone"
             if secs > RUN_COMMAND_TIMEOUT_S:
                 text += f". It may run for up to {secs} seconds"
             return text + ". Proceed?"
-        return f"This will run: {action}({parameter}) -- this can't easily be undone. Proceed?"
+        # The target (the parameter's first field) is shown whole.
+        target = " ".join(str(parameter or "").split()).split("|", 1)[0]
+        shown = confirm_excerpt(parameter, keep=len(target))
+        return f"This will run: {action}({shown}) -- this can't easily be undone. Proceed?"
 
     def run(
         self,
@@ -2527,6 +2585,10 @@ class AgentLoop:
                 # Not cleared here: ask_mistai() clears it when the NEXT task
                 # starts, so a stop reaches every remaining phase of a plan.
                 return {"success": False, "error": "Stopped by user"}
+            if self._new_request_pending():
+                # A confirmation answer (the guard's, a send check's, an
+                # earlier phase's) was a new request: nothing more runs.
+                return self._new_request_end(steps_taken)
 
             # --- BATCHED STEPS: run the next queued step of the model's last
             # reply only if the previous one executed cleanly and the phase's
@@ -3023,6 +3085,21 @@ class AgentLoop:
                 row = guard._row_for(self.api, action, param)
                 if row and row.get("name"):
                     gate_param = f'{param} "{row["name"]}"'
+            # browser_click by list number: likewise the element's real name
+            # ("[12] Buy now"); a number no current list holds is refused.
+            ref_label = getattr(self.api, "browser_ref_label", None)
+            if action == "browser_click" and callable(ref_label):
+                num, name = ref_label(param)
+                if num is not None and name is None:
+                    refuse = browser_ref_unresolved(num)
+                    print("  [Refused] browser_click: list number not in the current list")
+                    if on_step:
+                        on_step(steps_taken, "refused", str(param), "")
+                    history.append({"role": "assistant", "content": json.dumps(cmd)})
+                    history.append({"role": "user", "content": f"[OBSERVATION] {refuse}"})
+                    continue
+                if num is not None and name:
+                    gate_param = f'{param} "{name}"'
             needs_confirm = action not in ("done", "ask_user") and self.api.tools.requires_confirmation(
                 action,
                 gate_param,
@@ -3047,6 +3124,8 @@ class AgentLoop:
                     confirm_q = held.question
                 verdict = self._ask_confirmation(confirm_q, input_mode,
                                                  offer_remember=offer_remember)
+                if verdict == "other":
+                    return self._new_request_end(steps_taken, step_times)
                 if verdict == "unclear":
                     verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode,
                                                      retry=True, offer_remember=offer_remember)
@@ -3054,6 +3133,8 @@ class AgentLoop:
                     self._remember_send(param)
                 if verdict is None:
                     return {"success": False, "error": "Stopped by user"}
+                if verdict == "other":
+                    return self._new_request_end(steps_taken, step_times)
 
                 if on_step:
                     on_step(steps_taken, "confirm", param, confirm_q)
@@ -3421,6 +3502,8 @@ class AgentLoop:
                 verdict = deferred_send["verdict"]
                 if verdict is None:
                     return {"success": False, "error": "Stopped by user"}
+                if verdict == "other":
+                    return self._new_request_end(steps_taken, step_times)
                 if verdict == "unclear":
                     speech = unclear_answer_speech(action)
                     print("  [Confirm] not confirmed; the phase ends")

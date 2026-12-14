@@ -94,7 +94,8 @@ except ImportError:
     COOKIE_IMPORT_AVAILABLE = False
 
 from .config import (SPARSE_PAGE_CHARS, verbose_logs, NEVER_READ_SITE_RESULT, browser_site,
-                     never_read_site_label, never_read_sites, set_browser_page, site_match)
+                     never_read_site_label, never_read_sites, sensitive_field_kind,
+                     sensitive_field_refusal, set_browser_page, site_match)
 
 # config NEVER-READ WEBSITES: while the worker waits for work it re-reads the
 # page address this often (only with a never-read websites list), so a page
@@ -1467,6 +1468,56 @@ class FillError(RuntimeError):
     """browser_fill found no usable field; the message names the closest ones."""
 
 
+class SensitiveFieldError(FillError):
+    """A password/PIN/one-time code/card/SSN field: nothing was typed (the
+    message is config.sensitive_field_refusal, passed to the model whole)."""
+
+
+# A form field's attributes for config.sensitive_field_kind: its type,
+# autocomplete token, name/id, label text (label elements, aria-labelledby),
+# placeholder and aria-label. Attributes and label text only, never its value.
+_FIELD_INFO_JS = """(e) => {
+  if (!e || !e.getAttribute) return null;
+  const lab = [];
+  try { if (e.labels) for (const l of e.labels) lab.push(l.textContent || ''); } catch (x) {}
+  const by = e.getAttribute('aria-labelledby');
+  if (by) for (const id of by.split(/\\s+/)) {
+    const x = document.getElementById(id); if (x) lab.push(x.textContent || '');
+  }
+  const a = (n) => String(e.getAttribute(n) || '').slice(0, 120);
+  return {type: a('type').toLowerCase(), autocomplete: a('autocomplete'), name: a('name'),
+          id: String(e.id || '').slice(0, 120), label: lab.join(' ').trim().slice(0, 200),
+          placeholder: a('placeholder'), aria: a('aria-label')};
+}"""
+# Title: keys that put text into a field (one character, or a paste)
+def _key_enters_text(key):
+    k = "+".join(p.strip().lower() for p in str(key or "").split("+") if p.strip())
+    if k in ("control+v", "ctrl+v", "shift+insert", "control+shift+v", "ctrl+shift+v"):
+        return True
+    return len(k) == 1 and k.isprintable() and not k.isspace()
+
+
+# Title: the sensitive kind of a field from _FIELD_INFO_JS's result
+def _info_kind(info, *names):
+    """config.sensitive_field_kind of one field's attributes (+ more names)."""
+    info = info if isinstance(info, dict) else {}
+    found = [info.get(k) or "" for k in ("label", "placeholder", "name", "id", "aria")]
+    return sensitive_field_kind(*names, *found, input_type=info.get("type") or "",
+                                autocomplete=info.get("autocomplete") or "")
+
+
+# The focused element of one frame (through open shadow roots): its field
+# attributes, {"frame": 1} when focus is inside a child frame, else null.
+_FOCUSED_FIELD_JS = """() => {
+  const info = """ + _FIELD_INFO_JS + """;
+  let e = document.activeElement;
+  while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
+  if (!e || e === document.body || e === document.documentElement) return null;
+  if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') return {frame: 1};
+  return info(e);
+}"""
+
+
 # ============================================================
 # BROWSER SESSION: START, WORKER, RECOVERY
 # ============================================================
@@ -2570,6 +2621,19 @@ class BrowserSession:
     # BROWSER SESSION: CLICK, FILL, SCROLL, KEYS
     # ============================================================
 
+    # Title: a list number's role and name (for the confirmation gate)
+    def ref_entry(self, num):
+        """{"role", "name"} of list number ``num`` in the latest element list,
+        else None. Any thread: reads the last list only (no page call)."""
+        try:
+            got = dict(self._refs).get(int(num))
+        except Exception:
+            return None
+        if not got or not isinstance(got[1], dict):
+            return None
+        entry = got[1]
+        return {"role": str(entry.get("r") or ""), "name": str(entry.get("n") or "")}
+
     def _locate_ref(self, num):
         """Worker thread: (locator, entry) for list number ``num``, or a
         failure sentence. Looks in the frame it was listed in, then in every
@@ -2896,6 +2960,12 @@ class BrowserSession:
                             continue
                 if loc is None:
                     raise FillError(self._no_field_message(field, fields))
+            kind = self._sensitive_kind(loc, entry)
+            if kind:
+                print("[Browser] browser_fill: sensitive field, nothing typed")
+                where = (element_line(dict(entry, c="", ad=0)) if entry.get("num")
+                         else "the field")
+                raise SensitiveFieldError(sensitive_field_refusal(kind, where))
             try:
                 loc.fill(text, timeout=FILL_TIMEOUT_MS)
             except Exception as e:
@@ -2950,12 +3020,67 @@ class BrowserSession:
 
         return self._call(_do)
 
+    # Title: press one key, refusing text keys into a sensitive field
     def press_key(self, key):
+        """Press ``key`` in the page. A character key or a paste into a
+        password/PIN/one-time code/card/SSN field is refused
+        (SensitiveFieldError): nothing is pressed."""
+
         def _do():
+            if _key_enters_text(key):
+                kind = _info_kind(self._focused_field_info())
+                if kind:
+                    print("[Browser] browser_press_key: sensitive field, nothing typed")
+                    raise SensitiveFieldError(sensitive_field_refusal(
+                        kind, "the focused field in MistAI's browser"))
             self._page.keyboard.press(key)
             return True
 
         return self._call(_do)
+
+    # Title: the sensitive kind of a located form field
+    def _sensitive_kind(self, loc, entry):
+        """Worker thread: config.sensitive_field_kind of a field about to be
+        filled: its list role (password) and its attributes."""
+        if (entry or {}).get("r") == "password":
+            return "password"
+        try:
+            info = loc.evaluate(_FIELD_INFO_JS, timeout=1000) or {}
+        except Exception:
+            info = {}
+        return _info_kind(info, (entry or {}).get("n", ""))
+
+    # Title: the focused field's attributes, through child frames
+    def _focused_field_info(self):
+        """Worker thread: _FIELD_INFO_JS of the focused element of the page,
+        looking into the child frame that holds the focus (a payment frame);
+        {} when nothing is focused or it cannot be read."""
+        page = self._page
+        try:
+            got = page.main_frame.evaluate(_FOCUSED_FIELD_JS)
+        except Exception:
+            return {}
+        if isinstance(got, dict) and got.get("frame"):
+            for fr in page.frames[1:12]:
+                try:
+                    sub = fr.evaluate(_FOCUSED_FIELD_JS)
+                except Exception:
+                    continue
+                if isinstance(sub, dict) and not sub.get("frame"):
+                    return sub
+            return {}
+        return got if isinstance(got, dict) else {}
+
+    # Title: the focused web field's attributes (for the guard)
+    def focused_field(self, timeout=1.5):
+        """The focused field's attributes in MistAI's browser ({} when the
+        browser is not running or nothing is focused; never starts it)."""
+        if not self.running:
+            return {}
+        try:
+            return self._call(self._focused_field_info, timeout=timeout) or {}
+        except Exception:
+            return {}
 
     # ============================================================
     # BROWSER SESSION: ORB GEOMETRY AND STATE

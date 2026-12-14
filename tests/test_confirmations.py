@@ -79,6 +79,9 @@
 #   72. DESTRUCTIVE GUARD CLASSIFIER
 #   73. DESTRUCTIVE GUARD GATE
 #   74. AUDIT TRAIL
+#   75. RISKY CLICKS BY NUMBER (ONE SHARED LIST)
+#   76. SENSITIVE FIELDS (ONE SHARED CHECK)
+#   77. STRICT CONFIRMATIONS AND NEW REQUESTS
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -210,7 +213,8 @@ def test_is_confirmation_stays_the_strict_yes_test(answer):
 # CONFIRMATION ANSWERS RUN
 # ============================================================
 
-def _confirmation_answers_run(monkeypatch, replies, answers, mode="voice", confirm=("quick_message", "window_close")):
+def _confirmation_answers_run(monkeypatch, replies, answers, mode="voice", confirm=("quick_message", "window_close"),
+                              extra=None):
     """One phase through the real AgentLoop. Returns a namespace with the
     executed calls, spoken lines, asked questions, stored rows, the requests
     sent to the model and the result."""
@@ -249,6 +253,7 @@ def _confirmation_answers_run(monkeypatch, replies, answers, mode="voice", confi
         stop_current_task=lambda: api._stop_requested.set(),
         _last_opened_app="",
     )
+    api.__dict__.update(extra or {})
 
     def fake_post(*_a, json=None, **_k):
         rec.requests.append(json)
@@ -279,7 +284,9 @@ def _observations(rec):
 # ============================================================
 
 def test_unclear_then_yes_runs(monkeypatch, capsys):
-    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["maybe", "yes"])
+    # Nothing heard is unclear (one retry); a non-empty other answer is a new
+    # request (STRICT CONFIRMATIONS below).
+    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["", "yes"])
     assert rec.calls == [("quick_message", CONFIRMATION_ANSWERS_SEND["parameter"])]
     assert rec.asked[1] == CONFIRM_RETRY_QUESTION and len(rec.asked) == 2
     log = capsys.readouterr().out
@@ -302,7 +309,7 @@ UNCLEAR_SEND = {"success": False, "error": "not confirmed",
 
 @pytest.mark.parametrize("mode", ["voice", "text"])
 def test_unclear_twice_fails_closed(monkeypatch, capsys, mode):
-    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], [MUMBLE, ""], mode=mode)
+    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["", None], mode=mode)
     assert rec.calls == []                                # the executor never ran
     assert rec.result == UNCLEAR_SEND and NOT_CONFIRMED_ERROR == "not confirmed"
     assert rec.spoken[-1] == "I didn't hear a yes, so I didn't send that."
@@ -333,7 +340,7 @@ def test_unclear_cannot_lead_to_another_model_call_or_route(monkeypatch, mode):
 @pytest.mark.parametrize("mode", ["voice", "text"])
 def test_enter_in_a_messaging_app_fails_closed_too(monkeypatch, mode):
     enter = {"action": "press_key", "parameter": "enter"}
-    rec = _confirmation_answers_run(monkeypatch, [enter, CONFIRMATION_ANSWERS_DONE], ["maybe", "hmm"], mode=mode,
+    rec = _confirmation_answers_run(monkeypatch, [enter, CONFIRMATION_ANSWERS_DONE], ["", None], mode=mode,
                confirm=("press_key",))
     assert rec.calls == [] and len(rec.requests) == 1
     assert rec.result == {"success": False, "error": "not confirmed",
@@ -342,7 +349,7 @@ def test_enter_in_a_messaging_app_fails_closed_too(monkeypatch, mode):
 
 def test_other_actions_name_a_generic_verb(monkeypatch):
     rec = _confirmation_answers_run(monkeypatch, [{"action": "window_close", "parameter": "Notepad"}, CONFIRMATION_ANSWERS_DONE],
-               ["maybe", "maybe"])
+               ["", ""])
     assert rec.calls == []
     assert "I didn't hear a yes, so I didn't do that." in rec.spoken
     assert unclear_answer_speech("quick_message") == "I didn't hear a yes, so I didn't send that."
@@ -365,7 +372,8 @@ def test_no_is_unchanged(monkeypatch, capsys, mode):
 
 
 def test_typed_maybe_gets_the_one_retry_then_yes_runs(monkeypatch, capsys):
-    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["maybe", "yes"], mode="text")
+    # (a typed timeout now: "maybe" is not a yes or a no, so a new request)
+    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], [None, "yes"], mode="text")
     assert rec.calls == [("quick_message", CONFIRMATION_ANSWERS_SEND["parameter"])]
     assert rec.asked[1] == CONFIRM_RETRY_QUESTION and len(rec.asked) == 2
     assert rec.result["success"] is True
@@ -374,7 +382,7 @@ def test_typed_maybe_gets_the_one_retry_then_yes_runs(monkeypatch, capsys):
 
 @pytest.mark.parametrize("mode", ["voice", "text"])
 def test_an_explicit_no_on_the_retry_is_still_the_decline_path(monkeypatch, mode):
-    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["maybe", "no"], mode=mode)
+    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["", "no"], mode=mode)
     assert rec.calls == []
     assert rec.rows == [("confirm_declined", False)]
     assert any("User explicitly declined this action" in o for o in _observations(rec))
@@ -387,7 +395,7 @@ def test_typed_yes_runs(monkeypatch):
 
 
 def test_a_voice_stop_on_the_retry_is_still_a_stop(monkeypatch):
-    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["maybe", "stop"])
+    rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["", "stop"])
     assert rec.calls == []
     assert rec.result == {"success": False, "error": "Stopped by user"}
 
@@ -413,14 +421,17 @@ def test_the_quick_message_question_names_message_contact_and_app():
         f"Send '{CONFIRMATION_ANSWERS_MESSAGE}' to {CONFIRMATION_ANSWERS_CONTACT} on Discord?")
 
 
-def test_a_long_message_is_capped_with_an_ellipsis():
-    long = "word " * 30
+def test_a_long_message_is_shown_to_300_chars_then_the_rest_is_counted():
+    long = "word " * 80                                   # 399 chars after collapsing
     q = _question("quick_message", f"Discord|Ada|{long}")
     quoted = q[len("Send '"):q.index("' to Ada")]
-    assert len(quoted) <= 60 and quoted.endswith("…")
-    assert long.startswith(quoted[:-1])
-    exact = "x" * 60
+    assert quoted.endswith("... (+99 more characters)")
+    assert long.startswith(quoted.split("... (+")[0])
+    exact = "x" * 300
     assert _question("quick_message", f"Discord|Ada|{exact}") == f"Send '{exact}' to Ada on Discord?"
+    # the recipient is never cut, however long
+    name = "Ada " + "Lovelace " * 50
+    assert f"to {name.strip()} on Discord?" in _question("quick_message", f"Discord|{name}|hi")
 
 
 @pytest.mark.parametrize("action, param, expected", [
@@ -445,7 +456,7 @@ def test_the_question_is_asked_but_never_logged(monkeypatch, capsys, mode):
 @pytest.mark.parametrize("mode", ["voice", "text"])
 @pytest.mark.parametrize("answer, expected, verdict", [
     ("continue", True, "yes"), ("yes please", True, "yes"), ("no", False, "no"),
-    (f"maybe {MUMBLE}", False, "unclear"), (None, False, "unclear")])
+    (f"maybe {MUMBLE}", False, "other"), (None, False, "unclear")])
 def test_planner_confirm_uses_the_helper(capsys, mode, answer, expected, verdict):
     api = SimpleNamespace(speak=lambda _t: None, tts=SimpleNamespace(speaking=False),
                           _listen_once=lambda timeout=10: answer,
@@ -1196,7 +1207,7 @@ def test_a_click_after_an_unclear_first_listen_answers(monkeypatch, capsys):
 
     def listen(timeout=6, stop_event=None, **_k):
         if first.pop() if first else False:
-            return "marblewood"                      # unclear speech
+            return ""                                # nothing heard: unclear
         threading.Timer(0.05, lambda: Api.submit_answer(api, "yes", "button")).start()
         stop_event.wait(2)
         return None
@@ -1744,7 +1755,7 @@ def test_a_close_match_and_a_no_types_and_sends_nothing(monkeypatch):
 
 def test_a_close_match_and_an_unclear_answer_ends_the_phase(monkeypatch):
     close = "Zorblax Quindlewip"
-    rec = _ask_before_sending_run(monkeypatch, [ASK_BEFORE_SENDING_SEND, ASK_BEFORE_SENDING_DONE], ["maybe", "hmm"], seen=[close, close])
+    rec = _ask_before_sending_run(monkeypatch, [ASK_BEFORE_SENDING_SEND, ASK_BEFORE_SENDING_DONE], ["", ""], seen=[close, close])
     assert len(rec.asked) == 2 and ASK_BEFORE_SENDING_MESSAGE not in rec.clips
     assert rec.result["error"] == "not confirmed"
 
@@ -3195,3 +3206,397 @@ def test_audit_write_failure_never_breaks_an_action(monkeypatch, tmp_path):
     api, sent, _ = _guard_api(_window("Edit"))
     res = _guard_exec(monkeypatch, api, "type_text", "x")
     assert res.success and sent == [("type_text", "x")]
+
+
+# ============================================================
+# RISKY CLICKS BY NUMBER (ONE SHARED LIST)
+# ============================================================
+# browser_click <number> is judged by the element's real name in the latest
+# list (like uia_click's numbered rows); a number no list holds is refused.
+# The gate (tools) and the guard read one shared list (config RISKY CONTROLS).
+
+from core import config as _cfg_mod
+from core import tools as _tools_mod
+
+
+def _risky_browser_loop(monkeypatch, entries, steps, answer="no"):
+    """AgentLoop with a real Api.browser_ref_label over a fake list."""
+    replies = iter(json.dumps(r) for r in steps)
+    calls, asked = [], []
+    browser = SimpleNamespace(ref_entry=lambda n: entries.get(int(n)))
+    api = SimpleNamespace(
+        task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
+        _stop_requested=threading.Event(),
+        live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
+        api_manager=SimpleNamespace(get_headers=lambda: {},
+                                    get_api_url=lambda: "https://example.invalid/a",
+                                    get_fallback_url=lambda: "https://example.invalid/b"),
+        tools=_registry(),
+        executor=SimpleNamespace(run=lambda a, p: calls.append((a, p)) or SimpleNamespace(
+            action=a, parameter=p, success=True, detail="", verified=None,
+            escalate_to_user=False, reliability_note=lambda: "", escalated_from="")),
+        memory=SimpleNamespace(add_action=lambda *a: None),
+        _resolve_path_placeholders=lambda p: p,
+        speak=lambda _s: None,
+        _get_text_answer=lambda q, timeout=60: asked.append(q) or answer,
+        enter_target_is_safe=lambda: False,
+        browser=browser,
+        _BROWSER_REF_RX=api_mod.Api._BROWSER_REF_RX,
+    )
+    api.browser_ref_label = lambda p: api_mod.Api.browser_ref_label(api, p)
+    monkeypatch.setattr("core.agent.requests.post",
+                        lambda *a, **k: SimpleNamespace(ok=True, status_code=200,
+                                                        json=lambda: {"response": next(replies)}))
+    monkeypatch.setattr("core.agent.time.sleep", lambda _s: None)
+    bind_confirmation(api)
+    loop = AgentLoop(api, None)
+    monkeypatch.setattr(loop, "_get_screen_context", lambda *a, **k: "screen")
+    monkeypatch.setattr(loop, "_current_foreground_key", lambda: (1, "W"))
+    out = loop._loop("task", "m", "none", "text", None)
+    return calls, asked, out
+
+
+_LIST = {12: {"role": "button", "name": "Buy now"}, 13: {"role": "link", "name": "Delete account"},
+         14: {"role": "button", "name": "Place order"}, 15: {"role": "link", "name": "Buyer's guide"},
+         16: {"role": "link", "name": "Next page"}}
+
+
+@pytest.mark.parametrize("num", [12, 13, 14])
+def test_browser_click_by_number_on_a_risky_item_asks_first(monkeypatch, num):
+    steps = [{"action": "browser_click", "parameter": str(num)}, {"action": "done", "speech": "ok"}]
+    calls, asked, _ = _risky_browser_loop(monkeypatch, _LIST, steps, answer="no")
+    assert calls == [] and len(asked) == 1                    # asked, the "no" declined it
+    assert _LIST[num]["name"] in asked[0]                     # the question names the real label
+    calls, asked, _ = _risky_browser_loop(monkeypatch, _LIST, steps, answer="yes")
+    assert calls == [("browser_click", str(num))] and len(asked) == 1
+
+
+@pytest.mark.parametrize("param", ["15", "16", "[16]", "#16"])
+def test_browser_click_by_number_on_a_benign_item_runs_without_asking(monkeypatch, param):
+    steps = [{"action": "browser_click", "parameter": param}, {"action": "done", "speech": "ok"}]
+    calls, asked, _ = _risky_browser_loop(monkeypatch, _LIST, steps)
+    assert calls == [("browser_click", param)] and asked == []
+
+
+def test_browser_click_number_not_in_the_list_is_refused_never_guessed(monkeypatch):
+    steps = [{"action": "browser_click", "parameter": "99"}, {"action": "done", "speech": "ok"}]
+    calls, asked, _ = _risky_browser_loop(monkeypatch, _LIST, steps)
+    assert calls == [] and asked == []
+    from core.agent import browser_ref_unresolved
+    text = browser_ref_unresolved(99)
+    assert text.startswith("REFUSED") and "Nothing was clicked" in text and "browser_elements" in text
+    # a browser with no list lookup at all: unresolvable too
+    api = SimpleNamespace(browser=SimpleNamespace(), _BROWSER_REF_RX=api_mod.Api._BROWSER_REF_RX)
+    assert api_mod.Api.browser_ref_label(api, "7") == (7, None)
+    assert api_mod.Api.browser_ref_label(api, "Buy now") == (None, None)      # not a number
+
+
+def test_browser_click_by_text_keeps_using_the_shared_list():
+    reg = ToolRegistry.__new__(ToolRegistry)
+    assert reg.is_destructive("browser_click", "Buy now")
+    assert reg.is_destructive("browser_click", "Delete account|link")
+    assert not reg.is_destructive("browser_click", "Buyer's guide")
+    assert not reg.is_destructive("browser_click", "12")                  # digits alone: not
+    assert reg.is_destructive("browser_click", '12 "Place order"')        # what the gate passes
+
+
+def test_the_session_reports_a_list_numbers_label_without_a_page_call():
+    from core.browser_session import BrowserSession
+
+    s = BrowserSession.__new__(BrowserSession)
+    s._refs = {12: (object(), {"num": 12, "r": "button", "n": "Buy now"})}
+    assert s.ref_entry(12) == {"role": "button", "name": "Buy now"}
+    assert s.ref_entry("12") == {"role": "button", "name": "Buy now"}
+    assert s.ref_entry(13) is None and s.ref_entry("x") is None
+
+
+def test_both_former_call_sites_use_the_one_shared_list():
+    assert _tools_mod._DANGEROUS_CLICK_TEXT_RX is _cfg_mod.RISKY_CONTROL_RX
+    assert guard_mod.DESTRUCTIVE_NAME_RX is _cfg_mod.RISKY_CONTROL_RX
+    assert guard_mod.SAFE_NAME_RX is _cfg_mod.SAFE_CONTROL_RX
+    import inspect
+    assert "is_risky_control(text)" in inspect.getsource(ToolRegistry.is_destructive)
+    assert "is_risky_control(name)" in inspect.getsource(guard_mod.is_destructive_name)
+    # the union: send/buy words now hold in the guard too, delete words ask in the gate
+    plain = _window("Pane", "", "Shop")
+    for name in ("Buy now", "Send", "Place order", "Delete account", "Submit"):
+        assert classify("uia_click", name, plain).verdict == "confirm", name
+    reg = ToolRegistry.__new__(ToolRegistry)
+    for text in ("Erase all", "Uninstall", "Don't save", "Empty Recycle Bin"):
+        assert reg.is_destructive("click_on_text", text), text
+
+
+def test_the_shared_list_skips_noisy_and_backing_out_names():
+    for name in ("Trash", "Recycle Bin", "Buyer's guide", "Postal code", "Published", "Removed items",
+                 "Clear", "Format", "Replace", "Cancel", "Don't delete", "Keep file", "Don't send"):
+        assert not _cfg_mod.is_risky_control(name), name
+    assert _cfg_mod.is_risky_control("Move to Recycle Bin")
+    assert _cfg_mod.risky_control_effect("Buy now") == "buy or pay for something"
+    assert _cfg_mod.risky_control_effect("Send") == "send or publish something"
+    assert _cfg_mod.risky_control_effect("Delete") == "delete or remove something"
+    d = classify("uia_click", "Buy now", _window("Pane", "", "Shop"))
+    assert d.question == "Click 'Buy now'? It may buy or pay for something."
+
+
+# ============================================================
+# SENSITIVE FIELDS (ONE SHARED CHECK)
+# ============================================================
+# No typing, pasting or character keys into a password, PIN, one-time code,
+# card security code, card number or SSN field, in any Windows app (UIA
+# IsPassword or the field's name) or MistAI's browser (the focused web
+# field's attributes); normal fields are unaffected.
+
+from core.config import sensitive_field_kind, sensitive_field_refusal
+
+
+def _field(name="", password=False, cls="Credential Dialog Xaml Host", focus_type="Edit", web=None):
+    return UIContext(known=True, hwnd=5, title="Sign in", cls=cls, focus_type=focus_type,
+                     focus_name=name, focus_password=password, web_field=web or {})
+
+
+TEXT_INPUTS = (("type_text", "123456"), ("type_search", "123456"), ("hotkey", "ctrl+v"),
+               ("hotkey", "shift+insert"), ("press_key", "5"), ("press_key", "a"))
+
+
+def test_a_password_field_in_any_windows_app_is_refused():
+    for cls in ("Credential Dialog Xaml Host", "Notepad", "Chrome_WidgetWin_1", "MozillaWindowClass"):
+        for action, param in TEXT_INPUTS:
+            d = classify(action, param, _field("Password", password=True, cls=cls))
+            assert d.verdict == "refuse", (cls, action, param)
+            assert d.refusal.startswith("NOT SENT") and "type it themselves" in d.refusal
+            assert d.password                                     # the audit keeps a length only
+
+
+@pytest.mark.parametrize("name, kind", [
+    ("PIN", "PIN"), ("Enter your PIN", "PIN"), ("One-time code", "one-time code"),
+    ("Verification code", "one-time code"), ("OTP", "one-time code"),
+    ("Security code", "one-time code"), ("CVV", "card security code"),
+    ("CVC", "card security code"), ("Card number", "card number"),
+    ("SSN", "social security number"), ("Social Security Number", "social security number"),
+])
+def test_a_native_field_named_like_a_secret_is_refused(name, kind):
+    assert sensitive_field_kind(name) == kind
+    for action, param in TEXT_INPUTS:
+        d = classify(action, param, _field(name, cls="Notepad"))
+        assert d.verdict == "refuse", (name, action)
+        assert kind in d.refusal
+
+
+@pytest.mark.parametrize("web, kind", [
+    ({"type": "password"}, "password"), ({"autocomplete": "current-password"}, "password"),
+    ({"autocomplete": "one-time-code"}, "one-time code"), ({"name": "cardnumber"}, "card number"),
+    ({"autocomplete": "cc-csc"}, "card security code"), ({"id": "cvc"}, "card security code"),
+    ({"placeholder": "Enter OTP"}, "one-time code"), ({"label": "Social security number"},
+                                                      "social security number"),
+    ({"name": "user_pin"}, "PIN"), ({"aria": "verificationCode"}, "one-time code"),
+])
+def test_a_sensitive_field_in_mistais_browser_is_refused(web, kind):
+    ctx = _field("", cls="MozillaWindowClass", focus_type="Document", web=web)
+    for action, param in TEXT_INPUTS:
+        d = classify(action, param, ctx)
+        assert d.verdict == "refuse", (web, action)
+        assert kind in d.refusal
+
+
+def test_normal_fields_and_non_text_keys_are_unaffected():
+    for name in ("Search", "Email", "Username", "Message", "Postal code", "Shipping address",
+                 "Spinner", "Company", "Pinned notes", "Passenger name", "Code editor"):
+        assert sensitive_field_kind(name) == "", name
+        for action, param in TEXT_INPUTS:
+            assert classify(action, param, _field(name, cls="Notepad")).verdict == "allow", name
+    # a document named after a file is not a field label
+    doc = _field("pin_codes.txt - Notepad", cls="Notepad", focus_type="Document")
+    assert classify("type_text", "hello", doc).verdict == "allow"
+    # keys that only move or submit are not typing
+    pw = _field("Password", password=True)
+    for key in ("tab", "enter", "escape", "backspace", "space"):
+        assert classify("press_key", key, pw).verdict == "allow", key
+    assert classify("hotkey", "ctrl+a", pw).verdict == "allow"
+    assert classify("uia_click", "Sign in", pw).verdict == "allow"
+    # a normal web field
+    web = _field("", cls="MozillaWindowClass", focus_type="Document",
+                 web={"type": "email", "name": "email", "label": "Email address"})
+    assert classify("type_text", "a@b.c", web).verdict == "allow"
+
+
+def test_the_refusal_tells_the_user_to_type_it_and_the_api_reads_the_web_field(monkeypatch):
+    text = sensitive_field_refusal("PIN", "the field")
+    assert text.startswith("NOT SENT") and "PIN" in text and "Nothing was typed" in text
+    # Api._guard_ui_context adds the focused web field only for MistAI's browser
+    ctx = UIContext(known=True, hwnd=9)
+    monkeypatch.setattr(guard_mod, "read_ui_context", lambda: ctx)
+    browser = SimpleNamespace(running=True, focused_field=lambda: {"type": "password"})
+    api = SimpleNamespace(browser=browser, _is_playwright_hwnd=lambda h: h == 9)
+    assert api_mod.Api._guard_ui_context(api).web_field == {"type": "password"}
+    ctx2 = UIContext(known=True, hwnd=4)
+    monkeypatch.setattr(guard_mod, "read_ui_context", lambda: ctx2)
+    assert api_mod.Api._guard_ui_context(api).web_field == {}
+
+
+def test_fill_refuses_by_role_and_attributes_without_typing():
+    from core import browser_session as bsm
+
+    filled = []
+    loc = SimpleNamespace(fill=lambda t, timeout=None: filled.append(t),
+                          evaluate=lambda js, timeout=None: {"autocomplete": "cc-number"})
+    s = bsm.BrowserSession.__new__(bsm.BrowserSession)
+    s._nr = lambda *a: ""
+    s._call = lambda fn, timeout=None: fn()
+    s._locate_ref = lambda n: (loc, {"num": n, "r": "textbox", "n": "Number"})
+    with pytest.raises(bsm.SensitiveFieldError) as e:
+        s.fill("3", "4111111111111111")
+    assert "card number" in str(e.value) and filled == []
+    s._locate_ref = lambda n: (loc, {"num": n, "r": "password", "n": "Key"})
+    with pytest.raises(bsm.SensitiveFieldError):
+        s.fill("4", "x")
+    loc.evaluate = lambda js, timeout=None: {"type": "text", "name": "city"}
+    s._locate_ref = lambda n: (loc, {"num": n, "r": "textbox", "n": "City"})
+    assert s.fill("5", "Oslo") and filled == ["Oslo"]
+
+
+# ============================================================
+# STRICT CONFIRMATIONS AND NEW REQUESTS
+# ============================================================
+# A pending action runs only on a short, whole-message yes; a no cancels it;
+# nothing said gets the one retry; anything else cancels it, ends the task and
+# runs as a new request afterwards (Api._queue_request / _start_queued_request).
+
+from core.config import strict_confirmation
+from core.agent import NEW_REQUEST_SPEECH, confirm_excerpt
+
+
+@pytest.mark.parametrize("answer, verdict", [
+    ("yes", "yes"), ("Yes please.", "yes"), ("go ahead", "yes"), ("do it", "yes"),
+    ("Yes, go ahead", "yes"), ("sure", "yes"), ("yep, confirm", "yes"), ("yes do it please", "yes"),
+    ("confirmed", "yes"), ("yeah", "yes"),
+    ("no", "no"), ("nope", "no"), ("no thanks", "no"), ("not now", "no"), ("cancel", "no"),
+    ("yes but don't send it", "no"),
+    ("", "unclear"), (None, "unclear"), ("   ", "unclear"), ("...", "unclear"),
+    ("yes but send it to Sam instead", "other"), ("yes but wait", "other"),
+    ("do it later", "other"), ("sure, after lunch", "other"), ("yes?", "other"),
+    ("can you do it?", "other"), ("what will it send?", "other"), ("open Spotify", "other"),
+    ("maybe", "other"), ("ok", "other"), ("yes yes yes yes yes", "other"), ("yesterday", "other"),
+])
+def test_strict_confirmation_phrases(answer, verdict):
+    assert strict_confirmation(answer) == verdict
+
+
+def test_strict_extra_yes_words_and_whole_words_only():
+    assert strict_confirmation("continue", extra_yes=("continue",)) == "yes"
+    assert strict_confirmation("discontinued", extra_yes=("continue",)) == "other"
+    assert strict_confirmation("continue") == "other"
+
+
+@pytest.mark.parametrize("answer", ["yes but wait", "do it later", "sure, after lunch",
+                                    "open Spotify", "is that the right file?"])
+@pytest.mark.parametrize("mode", ["voice", "text"])
+def test_any_other_answer_cancels_and_queues_a_new_request(monkeypatch, capsys, answer, mode):
+    queued = []
+    rec = _confirmation_answers_run(
+        monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], [answer], mode=mode,
+        extra={"_queue_request": lambda text, source: queued.append((text, source))})
+    assert rec.calls == []                                   # the pending action never ran
+    assert len(rec.asked) == 1                               # no retry question
+    assert len(rec.requests) == 1                            # no model call after the answer
+    assert rec.rows == []                                    # not recorded as a decline
+    assert rec.result == {"success": False, "error": "not confirmed",
+                          "speech": NEW_REQUEST_SPEECH, "steps": 1}
+    assert queued == [(answer, "voice" if mode == "voice" else "typed")]
+    log = capsys.readouterr().out
+    assert "[Confirm] answer=other" in log and answer not in log
+
+
+def test_a_queued_request_ends_the_task_at_the_next_step(monkeypatch):
+    """The guard's or a send check's question answered with a new request:
+    the action is not approved and the loop ends at its next step."""
+    rec = _confirmation_answers_run(
+        monkeypatch, [{"action": "press_key", "parameter": "a"}, CONFIRMATION_ANSWERS_DONE], [],
+        extra={"_queued_request": ("open Spotify", "typed", 0.0)}, confirm=())
+    assert rec.calls == [] and rec.result["speech"] == NEW_REQUEST_SPEECH
+
+
+def test_the_guard_question_gets_no_retry_on_a_new_request(monkeypatch):
+    loop = AgentLoop(SimpleNamespace(), None)
+    seen = []
+
+    def ask(q, mode, retry=False, offer_remember=False):
+        seen.append(q)
+        return "other"
+    monkeypatch.setattr(loop, "_ask_confirmation", ask)
+    assert loop._guard_answer("Delete 'x'?", "text") == "other" and len(seen) == 1
+
+
+def test_planner_confirm_queues_a_new_request():
+    queued = []
+    api = SimpleNamespace(speak=lambda _t: None, tts=SimpleNamespace(speaking=False),
+                          _listen_once=lambda timeout=10: "open Spotify",
+                          _get_text_answer=lambda _q, timeout=60: "open Spotify",
+                          _stop_requested=threading.Event(),
+                          _queue_request=lambda t, s: queued.append((t, s)))
+    bind_confirmation(api)
+    runner = PlanRunner.__new__(PlanRunner)
+    runner.api = api
+    assert runner._confirm("Continue with the independent phases?", "text") is False
+    assert queued == [("open Spotify", "typed")]
+
+
+def _queued_api(monkeypatch):
+    calls, notes = [], []
+    api = SimpleNamespace(QUEUED_REQUEST_MAX_AGE_S=600, _notify_js=notes.append,
+                          ask_mistai=lambda text, input_mode="text": calls.append(
+                              ("ask", text, input_mode)) or {"success": True, "steps": 2,
+                                                             "command": {"speech": "Opened."}},
+                          _voice_ask=lambda text, gender: calls.append(("voice", text)))
+    api._queue_request = lambda t, s: Api._queue_request(api, t, s)
+    api._run_queued_request = lambda t, s: Api._run_queued_request(api, t, s)
+
+    class Inline:
+        def __init__(self, target=None, args=(), **_k):
+            self.target, self.args = target, args
+
+        def start(self):
+            self.target(*self.args)
+    monkeypatch.setattr(api_mod.threading, "Thread", Inline)
+    monkeypatch.setattr(api_mod.time, "sleep", lambda _s: None)
+    return api, calls, notes
+
+
+def test_a_queued_typed_request_runs_as_a_new_task_and_shows_its_reply(monkeypatch, capsys):
+    api, calls, notes = _queued_api(monkeypatch)
+    Api._queue_request(api, "  open   Spotify ", "typed")
+    assert Api._start_queued_request(api) is True
+    assert calls == [("ask", "open Spotify", "text")]
+    assert notes and notes[-1].startswith("handleVoiceReply(true,") and "Opened." in notes[-1]
+    assert "_queued_request" not in api.__dict__                       # taken once
+    assert Api._start_queued_request(api) is False
+    assert "Spotify" not in capsys.readouterr().out                     # never the words
+
+
+def test_a_queued_spoken_request_is_shown_like_a_voice_turn(monkeypatch):
+    api, calls, _ = _queued_api(monkeypatch)
+    Api._queue_request(api, "open Spotify", "voice")
+    Api._start_queued_request(api)
+    assert calls == [("voice", "open Spotify")]
+
+
+def test_an_old_queued_request_is_dropped_and_stop_drops_it(monkeypatch):
+    import inspect
+
+    api, calls, _ = _queued_api(monkeypatch)
+    api.__dict__["_queued_request"] = ("open Spotify", "typed", -10_000.0)
+    assert Api._start_queued_request(api) is False and calls == []
+    assert 'self.__dict__.pop("_queued_request", None)' in inspect.getsource(Api.stop_current_task)
+    src = inspect.getsource(Api.ask_mistai)
+    assert "self._start_queued_request()" in src                 # after the task's result
+    assert src.index("self._start_queued_request()") > src.index("finished = done_event.wait")
+
+
+def test_confirmation_text_is_full_to_300_chars_and_never_cuts_the_target():
+    assert confirm_excerpt("a b") == "a b"
+    text = "x" * 350
+    assert confirm_excerpt(text) == "x" * 300 + "... (+50 more characters)"
+    target = "T" * 320
+    q = _question("browser_click", target)
+    assert target in q and "more characters" not in q
+    q = _question("browser_fill", "Comment|" + "y" * 400)        # the text is cut, not the field
+    assert "browser_fill(Comment|yyy" in q and "(+108 more characters)" in q

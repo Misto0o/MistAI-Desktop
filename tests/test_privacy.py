@@ -67,6 +67,7 @@
 #   60. RUN LOG FILE
 #   61. NEVER-READ APPS CANARIES
 #   62. NEVER-READ WEBSITES CANARIES
+#   63. EXCEPTION TEXT IN LOGS
 # ============================================================
 
 """Content-free logs, verbose logs, privacy canaries, outbound scrub, injection notes, credential hints and the secret guard."""
@@ -3221,3 +3222,57 @@ def test_a_screen_question_frame_is_always_a_fresh_capture(monkeypatch):
     api.screen = ww
     assert Api._vision_frame(api, "screen question", fresh=True) is not buffered
     assert shots == [1, 1]
+
+
+# ============================================================
+# EXCEPTION TEXT IN LOGS
+# ============================================================
+# An exception's message can echo a request, page text, a screen read, a
+# window title or a path. Log lines show only its type and HTTP status code
+# (config.log_error) unless MISTAI_VERBOSE_LOGS=1.
+
+import pathlib as _pathlib
+import re as _re
+
+
+class _FakeApiError(Exception):
+    status_code = 429
+
+
+def test_the_vision_call_error_line_is_content_free(monkeypatch, capsys):
+    from core import screen as screen_mod
+
+    monkeypatch.delenv("MISTAI_VERBOSE_LOGS", raising=False)
+    v = screen_mod.CohereVision.__new__(screen_mod.CohereVision)
+
+    def boom(**_k):
+        raise _FakeApiError("echo: the user's quillfeather page text and prompt")
+    v._client = SimpleNamespace(chat=boom)
+    assert v._call("what does the quillfeather page say?") == ""
+    out = capsys.readouterr().out
+    assert "[Vision] call error: _FakeApiError (HTTP 429)" in out
+    assert "quillfeather" not in out
+
+
+def test_log_error_shows_the_message_only_under_verbose_logs(monkeypatch):
+    from core.config import log_error
+
+    monkeypatch.delenv("MISTAI_VERBOSE_LOGS", raising=False)
+    e = OSError("C:\\Users\\someone\\secret notes.txt")
+    assert log_error(e) == "OSError"
+    resp_err = RuntimeError("body text")
+    resp_err.response = SimpleNamespace(status_code=503)
+    assert log_error(resp_err) == "RuntimeError (HTTP 503)"
+    monkeypatch.setenv("MISTAI_VERBOSE_LOGS", "1")
+    assert "secret notes.txt" in log_error(e)
+
+
+def test_no_log_line_in_core_prints_raw_exception_text():
+    root = _pathlib.Path(__file__).resolve().parent.parent / "core"
+    bad = []
+    for path in sorted(root.glob("*.py")):
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if ("print(f" in line or "logger." in line) and _re.search(r"\{(e|err|exc|ex|e2)(!r|!s)?\}", line) \
+                    and "verbose_logs()" not in line:
+                bad.append(f"{path.name}:{n}")
+    assert bad == []

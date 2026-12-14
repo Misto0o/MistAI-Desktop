@@ -41,7 +41,7 @@ import threading
 
 import pyautogui
 
-from .config import log_text, verbose_logs, vision_y_nudge, mask_never_read, never_read
+from .config import log_error, log_text, verbose_logs, vision_y_nudge, mask_never_read, never_read
 
 
 # ============================================================
@@ -78,7 +78,7 @@ def _get_dxcam_camera():
         try:
             _dxcam_camera = dxcam.create(output_idx=0)
         except Exception as e:
-            print(f"[OCR] dxcam camera creation failed: {e}")
+            print(f"[OCR] dxcam camera creation failed: {log_error(e)}")
     return _dxcam_camera
 
 
@@ -323,7 +323,7 @@ class ImprovedClickHandler:
         try:
             target = self.target_rect_fn()
         except Exception as e:
-            print(f"[Click] target window rect unavailable ({e}); not checking")
+            print(f"[Click] target window rect unavailable ({log_error(e)}); not checking")
             return ""
         if not target:
             return ""
@@ -363,7 +363,7 @@ class ImprovedClickHandler:
             text = pytesseract.image_to_string(gray, config="--oem 3 --psm 7").strip()
             return text
         except Exception as e:
-            print(f"[OCR] Recheck error: {e}")
+            print(f"[OCR] Recheck error: {log_error(e)}")
             return ""
 
     def _get_mistai_window_rect(self):
@@ -517,7 +517,7 @@ class ImprovedClickHandler:
                     pass
             return None
         except Exception as e:
-            print(f"[UIA] Error: {e}")
+            print(f"[UIA] Error: {log_error(e)}")
             return None
 
     def _try_uia_nth(self, item_type: str, n: int):
@@ -566,7 +566,7 @@ class ImprovedClickHandler:
                     return (x, y)
             return None
         except Exception as e:
-            print(f"[UIA] Nth error: {e}")
+            print(f"[UIA] Nth error: {log_error(e)}")
             return None
 
     def _vision_frame(self, label):
@@ -589,7 +589,7 @@ class ImprovedClickHandler:
                     return (x, y)
             return None
         except Exception as e:
-            print(f"[Vision] Error: {e}")
+            print(f"[Vision] Error: {log_error(e)}")
             return None
 
     def _try_vision_nth(self, item_type: str, n: int):
@@ -607,7 +607,7 @@ class ImprovedClickHandler:
                     return (x, y)
             return None
         except Exception as e:
-            print(f"[Vision] Nth error: {e}")
+            print(f"[Vision] Nth error: {log_error(e)}")
             return None
 
     # -- OCR -------------------------------------------------------------
@@ -753,20 +753,20 @@ class ImprovedClickHandler:
                     if frame is not None:
                         return mask_never_read(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
                 except Exception as e:
-                    print(f"[OCR] dxcam grab failed ({e}) -- falling back")
+                    print(f"[OCR] dxcam grab failed ({log_error(e)}) -- falling back")
 
         try:
             shot = pyautogui.screenshot()
             return mask_never_read(cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR))
         except Exception as e:
-            print(f"[OCR] Direct pyautogui capture failed ({e}) -- "
+            print(f"[OCR] Direct pyautogui capture failed ({log_error(e)}) -- "
                  f"falling back to WindowWatch")
         try:
             cv_frame = self.screen.cv_frame
             if cv_frame is not None:
                 return mask_never_read(cv_frame)
         except Exception as e:
-            print(f"[OCR] WindowWatch.cv_frame also failed: {e}")
+            print(f"[OCR] WindowWatch.cv_frame also failed: {log_error(e)}")
         return None
 
     # -- Button-region detection ------------------------------------------
@@ -921,7 +921,7 @@ class ImprovedClickHandler:
                      f"tab bar), not at text-matching.")
             return None
         except Exception as e:
-            print(f"[OCR] Error: {e}")
+            print(f"[OCR] Error: {log_error(e)}")
             return None
 
     def _try_ocr_nth(self, item_type: str, n: int):
@@ -965,7 +965,7 @@ class ImprovedClickHandler:
                     return (x, y)
             return None
         except Exception as e:
-            print(f"[OCR] Nth error: {e}")
+            print(f"[OCR] Nth error: {log_error(e)}")
             return None
 
     def _execute_click(self, coords, wait_before: float = 0.15) -> bool:
@@ -1031,7 +1031,7 @@ class ImprovedClickHandler:
             print(f"[ClickIndicator] Marker requested at ({x}, {y}) "
                   f"method={self.last_method}")
         except Exception as e:
-            print(f"[ClickIndicator] Could not show debug marker: {e}")
+            print(f"[ClickIndicator] Could not show debug marker: {log_error(e)}")
 
 
 # ============================================================
@@ -1240,7 +1240,7 @@ class EnhancedUIANavigator:
                     pass
             return results
         except Exception as e:
-            print(f"[UIANav] Walk error: {e}")
+            print(f"[UIANav] Walk error: {log_error(e)}")
             return []
 
     # -- Public lookup API -------------------------------------------------
