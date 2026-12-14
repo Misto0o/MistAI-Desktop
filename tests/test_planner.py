@@ -37,6 +37,7 @@
 #   30. CONTINUE ROUTE
 #   31. ROUTINE PLANS
 #   32. SCREEN ROUTE
+#   33. BACKEND WEB SEARCH RESULTS
 # ============================================================
 
 """The planner, the tool registry and the conversation router."""
@@ -849,6 +850,53 @@ def test_busy_agent_skips_the_router_and_keeps_the_busy_reply(monkeypatch):
 
     assert result["error"] == "busy"
     assert api.rec["router"] == [] and api.agent.runs == []
+
+
+# A background job running on a routing Api (live_state JOB RUNNER)
+def _with_running_job(api):
+    go, started = threading.Event(), threading.Event()
+
+    def work(job):
+        started.set()
+        while not go.is_set():
+            job.sleep(0.01)
+        return "x"
+
+    api.memory.job_add = api.memory.job_set_state = lambda *a, **k: None
+    api._deliver_job = lambda job: None
+    assert api._submit_job("test", "Bg", work)["ok"] and started.wait(5)
+    return go
+
+
+def test_a_background_job_never_blocks_the_router_or_a_task(monkeypatch):
+    api = _routing_api(monkeypatch, CHAT)
+    go = _with_running_job(api)
+    try:
+        assert not api._agent_lock.locked()
+        result = Api.ask_mistai(api, "tell me a joke")
+        assert len(api.rec["router"]) == 1 and result["command"]["speech"] == "Ha."
+        api2 = _routing_api(monkeypatch, '{"route": "task", "reply": ""}')
+        api2.__dict__["_jobs"] = api._job_runner()          # the same running job
+        Api.ask_mistai(api2, "open notepad")
+        assert [kind for kind, _ in api2.agent.runs] == ["run"]
+        _finish(api2)
+    finally:
+        go.set()
+        api.stop_job_runner()
+
+
+def test_a_busy_agent_still_skips_the_router_while_a_job_runs(monkeypatch):
+    api = _routing_api(monkeypatch, CHAT)
+    go = _with_running_job(api)
+    try:
+        api._agent_lock.acquire()
+        api._agent_task = "open calculator"
+        result = Api.ask_mistai(api, "tell me a joke")
+        assert result["error"] == "busy"
+        assert api.rec["router"] == [] and api.agent.runs == []
+    finally:
+        go.set()
+        api.stop_job_runner()
 
 
 def test_filler_shortcut_never_calls_the_router(monkeypatch):
@@ -2064,3 +2112,69 @@ def test_a_screen_question_that_gets_no_answer_says_so(monkeypatch):
     api, calls = _screen_api(monkeypatch, ['{"route": "screen", "reply": ""}', ""])
     result = Api.ask_mistai(api, "what's on my screen?")
     assert result["command"]["speech"] == Api.SCREENQ_FAILED and result["success"] is False
+
+
+# ============================================================
+# BACKEND WEB SEARCH RESULTS
+# ============================================================
+
+# planner.tavily_results: the backend /tavily result list when present, []
+# for an older backend or any failure; never raises; logs counts only.
+
+class _TvReply:
+    def __init__(self, data, status=200):
+        self.data, self.status_code = data, status
+
+    def json(self):
+        if isinstance(self.data, Exception):
+            raise self.data
+        return self.data
+
+
+def _tv_post(reply, sent):
+    def post(url, json=None, timeout=None):
+        sent.append((url, json, timeout))
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+    return post
+
+
+def test_tavily_results_returns_the_list_when_the_backend_sends_one(capsys):
+    sent = []
+    data = {"query": "q", "grounding": "G", "results": [
+        {"title": " A \n title ", "url": "https://a.com/x", "snippet": "s " * 400},
+        {"title": "Bad", "url": "javascript:alert(1)", "snippet": "x"},
+        {"title": "File", "url": "file:///C:/secret", "snippet": "x"},
+        "junk",
+        {"title": "B", "url": "http://b.org/", "snippet": "b"}]}
+    got = planner.tavily_results("secret query words", max_results=50,
+                                 post=_tv_post(_TvReply(data), sent))
+    assert [g["url"] for g in got] == ["https://a.com/x", "http://b.org/"]
+    assert got[0]["title"] == "A title" and len(got[0]["snippet"]) == planner.TAVILY_SNIPPET_MAX
+    assert sent == [(config.TAVILY_URL, {"query": "secret query words",
+                                         "max_results": planner.TAVILY_RESULTS_MAX},
+                     planner.TAVILY_TIMEOUT_S)]
+    assert config.TAVILY_URL.startswith("https://")
+    out = capsys.readouterr().out
+    assert "[Tavily] results: 2" in out and "secret" not in out and "a.com" not in out
+
+
+@pytest.mark.parametrize("reply", [
+    _TvReply({"query": "q", "grounding": "old backend"}),        # no "results": older backend
+    _TvReply({"results": "nope"}),
+    _TvReply(["not", "a", "dict"]),
+    _TvReply(ValueError("not json")),
+    _TvReply({"results": []}, status=500),
+    _TvReply({"error": "Missing query"}, status=400),
+    ConnectionError("down"),
+    TimeoutError("slow"),
+])
+def test_tavily_results_is_empty_for_an_older_backend_or_any_failure(reply):
+    assert planner.tavily_results("q", post=_tv_post(reply, [])) == []
+
+
+def test_tavily_results_sends_nothing_for_an_empty_query():
+    sent = []
+    assert planner.tavily_results("   ", post=_tv_post(_TvReply({"results": []}), sent)) == []
+    assert sent == []

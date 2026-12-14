@@ -41,6 +41,7 @@
 #   34. GOOGLE SIGN-IN GUIDANCE
 #   35. BROWSER RECOVERY, FAILURE CATEGORIES AND SPARSE PAGES
 #   36. NEVER-READ WEBSITES (LIVE FIXTURE)
+#   37. HEADLESS BACKGROUND BROWSER
 # ============================================================
 
 """browser_search engines and fallback, search/process matching and timing."""
@@ -3491,3 +3492,190 @@ def test_live_never_read_site_is_published_on_navigation_and_while_idle(live, mo
         live.navigate(live.base + "/links.html")
         cfg.set_browser_page("")
 
+
+# ============================================================
+# HEADLESS BACKGROUND BROWSER
+# ============================================================
+
+# browser_session HEADLESS BACKGROUND BROWSER: the background jobs' own
+# headless, signed-out session (fake sessions here; one optional real-Firefox
+# check at the end): reused while busy, closed after the idle time, closed at
+# exit with its temp profile, and repeated open/close leaves nothing behind.
+
+import time as _hl_time
+from core import browser_session as _hl_bs
+
+
+class _FakeHeadlessSession:
+    def __init__(self, profile_dir, log):
+        self.profile_dir, self.log, self.closed = profile_dir, log, 0
+        with open(os.path.join(profile_dir, "prefs.js"), "w") as f:
+            f.write("x")                            # a profile file to remove
+
+    def close(self):
+        self.closed += 1
+        self.log.append(("close", self.profile_dir))
+
+
+def _hl_manager(tmp_path, idle=60.0):
+    log = []
+    m = _hl_bs.HeadlessBrowser(factory=lambda d: _FakeHeadlessSession(d, log),
+                               idle_close_s=idle, temp_root=str(tmp_path))
+    return m, log
+
+
+def _hl_wait(pred, timeout=5.0):
+    end = _hl_time.monotonic() + timeout
+    while _hl_time.monotonic() < end and not pred():
+        _hl_time.sleep(0.01)
+    return pred()
+
+
+def test_headless_default_session_is_signed_out_headless_and_never_publishes(tmp_path):
+    m = _hl_bs.HeadlessBrowser(temp_root=str(tmp_path))
+    s = m.acquire()
+    try:
+        assert isinstance(s, _hl_bs.BrowserSession)
+        assert s.headless and s.publish_page is False and not s.seeding_enabled()
+        assert s.profile_dir.startswith(str(tmp_path)) and s._explicit_dir == s.profile_dir
+        assert os.path.basename(s.profile_dir).startswith(_hl_bs.HEADLESS_PROFILE_PREFIX)
+        assert s.profile_dir not in (_hl_bs.clean_profile_dir(), _hl_bs.seeded_profile_dir())
+        assert _hl_bs.HEADLESS_IDLE_CLOSE_S == 120.0
+    finally:
+        m.release()
+        m.close("test")                             # never started: close is instant
+    assert os.listdir(tmp_path) == []
+
+
+def test_headless_is_reused_while_busy_and_closed_after_the_idle_time(tmp_path):
+    m, log = _hl_manager(tmp_path, idle=0.15)
+    a = m.acquire()
+    b = m.acquire(stop_fn=lambda: False)            # a second user: the same session
+    assert a is b and m.opened == 1 and callable(b.stop_fn)
+    m.release()
+    _hl_time.sleep(0.3)
+    assert a.closed == 0 and m.is_open              # still in use
+    m.release()
+    assert _hl_wait(lambda: m.closed == 1) and a.closed == 1
+    assert not m.is_open and m.closed == 1 and os.listdir(tmp_path) == []
+    c = m.acquire()                                 # a new one after the idle close
+    assert c is not a and m.opened == 2
+    m.release()
+    assert _hl_wait(lambda: m.closed == 2) and c.closed == 1
+
+
+def test_headless_taken_again_before_the_idle_time_is_not_closed(tmp_path):
+    m, log = _hl_manager(tmp_path, idle=0.2)
+    a = m.acquire()
+    m.release()
+    _hl_time.sleep(0.05)
+    with m.use() as b:                              # back within the idle time
+        assert b is a
+        _hl_time.sleep(0.35)
+        assert a.closed == 0
+    assert _hl_wait(lambda: m.closed == 1) and log == [("close", a.profile_dir)]
+    assert os.listdir(tmp_path) == []
+
+
+def test_headless_closes_at_exit_with_its_temp_profile_even_while_busy(tmp_path, capsys):
+    m, log = _hl_manager(tmp_path)
+    s = m.acquire()
+    profile = s.profile_dir
+    assert os.path.isdir(profile)
+    assert m.close("exit") is True
+    assert s.closed == 1 and not os.path.exists(profile) and not m.is_open
+    assert m.close("exit") is False                 # nothing left to close
+    m.release()                                     # a late release starts no timer
+    assert m._timer is None
+    out = capsys.readouterr().out
+    assert "[Headless] session closed (exit; temp profile removed)" in out
+    assert str(tmp_path) not in out                 # never a path in the log
+
+
+def test_headless_repeated_open_and_close_leaves_nothing_behind(tmp_path):
+    m, log = _hl_manager(tmp_path, idle=0.05)
+    sessions = []
+    for i in range(5):
+        with m.use() as s:
+            sessions.append(s)
+        if i % 2:
+            m.close("exit")
+        else:                                       # the idle close, fully finished
+            assert _hl_wait(lambda: m.closed == i + 1)
+    assert m.opened == 5 and m.closed == 5
+    assert [s.closed for s in sessions] == [1] * 5
+    assert os.listdir(tmp_path) == []
+
+
+def test_headless_only_removes_a_folder_it_made(tmp_path):
+    m, _log = _hl_manager(tmp_path)
+    foreign = tmp_path / "keep_me"
+    foreign.mkdir()
+    assert m._remove_profile(str(foreign)) is False and foreign.exists()
+    outside = tmp_path / "sub"
+    outside.mkdir()
+    nested = outside / (_hl_bs.HEADLESS_PROFILE_PREFIX + "x")
+    nested.mkdir()
+    assert m._remove_profile(str(nested)) is False and nested.exists()
+
+
+def test_exit_cancels_the_job_first_then_closes_the_headless_browser(tmp_path):
+    order = []
+    api = Api.__new__(Api)
+    api.__dict__["_jobs"] = SimpleNamespace(stop=lambda timeout: order.append("job stopped"))
+    m, log = _hl_manager(tmp_path)
+    m.acquire()
+    real_close = m.close
+    m.close = lambda reason="exit": order.append("headless closed") or real_close(reason)
+    api.__dict__["_headless"] = m
+    visible = SimpleNamespace(close=lambda: order.append("VISIBLE CLOSED"))
+    api.browser = visible
+    Api.stop_job_runner(api)
+    assert order == ["job stopped", "headless closed"]      # the visible browser untouched
+    assert os.listdir(tmp_path) == []
+    api2 = Api.__new__(Api)
+    Api.stop_job_runner(api2)                                  # nothing started: no error
+    assert isinstance(Api._headless_browser(api2), _hl_bs.HeadlessBrowser)
+    assert Api._headless_browser(api2) is Api._headless_browser(api2)
+
+
+def _hl_firefox_procs(profile):
+    import psutil
+    found = []
+    key = os.path.normcase(os.path.realpath(profile))
+    for p in psutil.process_iter(["name", "cmdline"]):
+        try:
+            if "firefox" not in (p.info["name"] or "").lower():
+                continue
+            cmd = os.path.normcase(" ".join(p.info["cmdline"] or []))
+            if key in cmd or os.path.normcase(profile) in cmd:
+                found.append(p.pid)
+        except Exception:
+            continue
+    return found
+
+
+def test_real_headless_firefox_leaves_no_process_after_close(tmp_path):
+    """Optional REAL check (Playwright's Firefox, headless, a temp profile):
+    skipped when Playwright or its Firefox is missing, when it cannot start,
+    or when its processes cannot be told apart; only a leftover process or
+    profile after close fails."""
+    if not _hl_bs.PLAYWRIGHT_AVAILABLE:
+        pytest.skip("Playwright not installed")
+    m = _hl_bs.HeadlessBrowser(temp_root=str(tmp_path), idle_close_s=600)
+    try:
+        with m.use() as s:
+            try:
+                s.ensure_started()
+            except Exception as e:
+                pytest.skip(f"Playwright Firefox could not start ({type(e).__name__})")
+            if s._start_error:
+                pytest.skip("Playwright Firefox is not installed or could not start")
+            profile = s.profile_dir
+            if not _hl_wait(lambda: _hl_firefox_procs(profile), timeout=5):
+                pytest.skip("could not identify this Firefox's processes")
+    finally:
+        m.close("test")
+    assert _hl_wait(lambda: not _hl_firefox_procs(profile), timeout=15), \
+        "Playwright Firefox still running after close"
+    assert not os.path.exists(profile)

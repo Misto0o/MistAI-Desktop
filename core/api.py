@@ -2041,7 +2041,8 @@ class WelcomeHomeActionsMixin:
             missed = self._take_missed_reminders() if parts["reminders"] else None
             if missed and missed["line"]:           # merged: one recap, not two notices
                 recap = "\n".join(x for x in (missed["line"], recap) if x)
-                print(f"[Reminder] missed {missed['count']} merged into the Welcome home recap")
+                if missed["count"]:
+                    print(f"[Reminder] missed {missed['count']} merged into the Welcome home recap")
             chat = speech + (" " + problem if problem else "")
             self._welcome_show(chat, recap, source)
             vscode = ("off" if not any(i["kind"] == "vscode" for i in items)
@@ -3390,7 +3391,8 @@ class InitiativeActionsMixin:
             lines = greeting.briefing_lines(notes, reminders, unfinished, paused, now)
             if missed["line"]:
                 lines = [missed["line"]] + lines
-                print(f"[Reminder] missed {missed['count']} merged into the briefing")
+                if missed["count"]:
+                    print(f"[Reminder] missed {missed['count']} merged into the briefing")
             if not lines:
                 print("[Briefing] skipped (nothing to show)")
                 return "nothing"
@@ -3578,13 +3580,23 @@ class InitiativeActionsMixin:
             if self.complete_reminder(rid, fired_at=now)["claimed"]:
                 rows.append((text, due_at))
                 ids.append(str(rid))
-        if not rows:
+        jobs = self._take_interrupted_jobs()     # BACKGROUND JOBS: same one notice
+        if not rows and not jobs:
             return empty
-        print(f"[Reminder] missed {len(rows)} while closed (ids {', '.join(ids)})")
-        short = ("You missed a reminder while Mist was closed." if len(rows) == 1
-                 else f"You missed {len(rows)} reminders while Mist was closed.")
-        return {"line": memory_mod.missed_reminders_line(rows, now), "short": short,
-                "count": len(rows)}
+        lines, shorts = [], []
+        if rows:
+            print(f"[Reminder] missed {len(rows)} while closed (ids {', '.join(ids)})")
+            lines.append(memory_mod.missed_reminders_line(rows, now))
+            shorts.append("You missed a reminder while Mist was closed." if len(rows) == 1
+                          else f"You missed {len(rows)} reminders while Mist was closed.")
+        if jobs:
+            print(f"[Job] interrupted {len(jobs)} merged into the missed notice")
+            lines.extend(f"{title or 'A background job'} was interrupted when Mist closed."
+                         for _jid, title in jobs)
+            shorts.append(lines[-1] if len(jobs) == 1 else
+                          f"{len(jobs)} background jobs were interrupted when Mist closed.")
+        return {"line": "\n".join(lines), "short": " ".join(shorts),
+                "count": len(rows), "jobs": len(jobs)}
 
     # ------------------------------------------------------------
     # The checker's missed-at-launch notice (when nothing merged it)
@@ -3598,7 +3610,8 @@ class InitiativeActionsMixin:
             waited += self.NOTICE_POLL_S
         missed = self._take_missed_reminders()
         if missed["line"]:
-            print(f"[Reminder] missed {missed['count']} shown as one notice")
+            if missed["count"]:
+                print(f"[Reminder] missed {missed['count']} shown as one notice")
             self._deliver_reminder_notice(missed["line"], missed["line"], missed["short"])
 
     # ------------------------------------------------------------
@@ -3632,6 +3645,120 @@ class InitiativeActionsMixin:
             ok = False
         print(f"[Reminder] cancelled ({1 if ok else 0})")
         return {"success": ok, **self.get_upcoming_reminders()}
+
+    # ------------------------------------------------------------
+    # BACKGROUND JOBS
+    # ------------------------------------------------------------
+
+    # One generic background job at a time (live_state JOB RUNNER), next to
+    # the user's tasks: a job never takes the run gate (_agent_lock), so the
+    # router, tasks and Stop work as before while it runs. start_job_runner
+    # (main()) turns rows a closed run left "running" into "interrupted";
+    # they ride along ONCE with the missed-reminder notice
+    # (_take_missed_reminders), never a second popup. A finished job is
+    # delivered by notify_user only (the card and the orb note at once, the
+    # speech when idle): never handleAgentStep / showResult. Cancel: Stop
+    # with no task running (stop_current_task), or Settings > Assistant
+    # "Cancel job". At exit stop_job_runner (_cleanup) cancels it.
+    JOB_SPEECH_WAIT_S = 300.0
+
+    # The one JobRunner of this Api (created on first use)
+    def _job_runner(self):
+        runner = self.__dict__.get("_jobs")
+        if runner is None:
+            runner = self.__dict__["_jobs"] = clip.JobRunner(
+                store=getattr(self, "memory", None), on_finish=self._deliver_job)
+        return runner
+
+    # main(): mark jobs a closed run left running as interrupted; start the thread
+    def start_job_runner(self):
+        try:
+            rows = self.memory.jobs_mark_interrupted()
+        except Exception as e:
+            print(f"[Job] launch check failed ({type(e).__name__})")
+            rows = []
+        self.__dict__["_jobs_interrupted"] = list(rows)
+        if rows:
+            print(f"[Job] interrupted {len(rows)} at launch (ids {', '.join(r[0] for r in rows)})")
+        return self._job_runner().start()
+
+    # Exit (_cleanup): cancel the running job, stop the runner, close the headless browser
+    def stop_job_runner(self, timeout=2.0):
+        """In this order: the job is cancelled and the runner stopped (it
+        waits up to ``timeout``), then the jobs' headless browser and its
+        temp profile are closed. The visible browser is not touched."""
+        runner = self.__dict__.get("_jobs")
+        if runner is not None:
+            runner.stop(timeout)
+        headless = self.__dict__.get("_headless")
+        if headless is not None:
+            try:
+                headless.close("exit")
+            except Exception as e:
+                print(f"[Headless] exit close failed ({type(e).__name__})")
+
+    # The jobs' headless, signed-out browser manager (created on first use)
+    def _headless_browser(self):
+        """browser_session HEADLESS BACKGROUND BROWSER: a job uses
+        ``with api._headless_browser().use(job.cancelled) as session:``."""
+        manager = self.__dict__.get("_headless")
+        if manager is None:
+            from .browser_session import HeadlessBrowser
+            manager = self.__dict__["_headless"] = HeadlessBrowser()
+        return manager
+
+    # Submit a background job (Python only): {"ok", "id", "reason"}
+    def _submit_job(self, kind, title, fn):
+        """fn(job) does the work, calling job.check() between steps, and
+        returns {"text", "spoken"} (or a string) for the finish notice."""
+        return self._job_runner().submit(kind, title, fn)
+
+    # Cancel the running job, quietly; True when one was asked to stop
+    def _cancel_running_job(self):
+        runner = self.__dict__.get("_jobs")
+        return bool(runner is not None and runner.cancel())
+
+    # Claim (once per launch) the jobs interrupted when Mist last closed
+    def _take_interrupted_jobs(self):
+        lock = self.__dict__.setdefault("_missed_lock", threading.Lock())
+        with lock:
+            rows = self.__dict__.get("_jobs_interrupted") or []
+            self.__dict__["_jobs_interrupted"] = []
+        return rows
+
+    # Deliver a finished job through notify_user only
+    def _deliver_job(self, job):
+        title = job.title or "The background job"
+        result = job.result
+        if job.state == "done":
+            if isinstance(result, dict):
+                text = str(result.get("text") or "").strip()
+                spoken = str(result.get("spoken") or "").strip()
+            else:
+                text, spoken = str(result or "").strip(), ""
+            text = text or f"{title} is done."
+            spoken = spoken or f"{title} is done."
+        elif job.state == "failed":
+            text = spoken = f"{title} failed."
+        else:
+            text, spoken = f"{title} was cancelled.", ""
+        try:
+            text = config.redact_sites(text)
+            spoken = config.redact_sites(spoken)
+        except Exception:
+            pass
+        return self.notify_user("job", text, spoken, show_now=True,
+                                speech_wait_s=self.JOB_SPEECH_WAIT_S)
+
+    # Settings > Assistant: the running background job (or None)
+    def get_current_job(self):
+        runner = self.__dict__.get("_jobs")
+        return {"job": runner.current() if runner is not None else None}
+
+    # Settings > Assistant "Cancel job"
+    def cancel_job(self):
+        ok = self._cancel_running_job()
+        return {"success": ok, **self.get_current_job()}
 
 
 # ============================================================
@@ -3808,7 +3935,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         """Request the running agent loop to halt at its next step boundary
         and cut off speech immediately. The loop cannot be pre-empted
         mid-LLM-call, so `busy` stays true until it actually exits -- the
-        UI keeps showing 'Stopping...' until is_agent_busy() flips."""
+        UI keeps showing 'Stopping...' until is_agent_busy() flips. With no
+        task running, Stop cancels the background job instead, if one runs
+        (``job_cancelled``); ``was_running`` still means "a task held the
+        gate"."""
         with self._agent_state_lock:
             was_running = self._agent_lock.locked()
             if was_running:
@@ -3820,8 +3950,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     if self._awaiting_text_answer.is_set():
                         self._pending_answer = "__mistai_stop_requested__"
                         self._answer_event.set()
+        job_cancelled = (not was_running) and self._cancel_running_job()
         self.tts.interrupt()  # drops the queue AND aborts current playback
-        return {"success": True, "was_running": was_running}
+        out = {"success": True, "was_running": was_running}
+        if job_cancelled:
+            out["job_cancelled"] = True
+        return out
 
     # -- Speech / Captions ----------------------------------------------------
 
@@ -5970,8 +6104,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             # filler, when another agent currently owns the desktop.
             if self._normalize_utterance(message) in self._VOICE_STOP_WORDS:
                 stopped = self.stop_current_task()
-                if stopped["was_running"]:
-                    msg = "Stopping."                   # stop_current_task cut all speech
+                if stopped["was_running"] or stopped.get("job_cancelled"):
+                    msg = ("Stopping." if stopped["was_running"]   # stop_current_task cut all speech
+                           else "Cancelling the background job.")
                     self.speak_answer(msg)
                     return {
                         "success": True,

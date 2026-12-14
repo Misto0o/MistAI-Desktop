@@ -2926,6 +2926,98 @@ def test_nrs_canary_a_redirect_during_a_read_drops_what_was_read(nrs):
     assert _nrs_session(page2).page_text() == (NRS_LABEL, config.NEVER_READ_SITE_RESULT)
 
 
+# A real BrowserSession (no Firefox started) with an inline worker and a fake thread
+def _nrs_real_session(page, **kw):
+    from core.browser_session import BrowserSession
+
+    bs = BrowserSession(**kw)
+    bs._page, bs._context = page, object()
+    bs._call = lambda fn, timeout=None: fn()
+    bs._thread = SimpleNamespace(join=lambda timeout=None: None, is_alive=lambda: False)
+    return bs
+
+
+class _NrsFrame:
+    parent_frame = None
+
+    def __init__(self, url):
+        self.url = url
+
+
+def test_nrs_a_headless_session_never_changes_what_the_guard_sees(nrs, monkeypatch):
+    from core.browser_session import BrowserSession
+
+    monkeypatch.setattr(BrowserSession, "running", property(lambda self: True))
+    visible = _nrs_real_session(_NrsPage(NRS_URL))
+    assert visible.publish_page and visible.never_read_site() == NRS_HOST
+    assert config.never_read(NRS_BROWSER) and config.browser_site() == NRS_HOST
+
+    def guard_still_sees_it():
+        assert config.browser_site() == NRS_HOST
+        assert config.never_read(NRS_BROWSER)
+        assert config.never_read_label(NRS_BROWSER) == NRS_LABEL
+
+    page = _NrsPage("https://example.org/")
+    bg = _nrs_real_session(page, headless=True, publish_page=False)
+    assert not bg.publish_page and bg.headless
+    assert bg._nr() == "" and bg.page_site == ""          # opens an allowed page
+    guard_still_sees_it()
+    bg._on_frame_nav(page, _NrsFrame("https://example.net/next"))   # navigates
+    guard_still_sees_it()
+    page.url = NRS_URL                                    # lands on a listed site itself
+    assert bg._nr() == NRS_HOST and bg.page_site == NRS_HOST
+    assert bg.never_read_site() == NRS_HOST
+    guard_still_sees_it()
+    page.url = "https://example.org/"
+    bg._nr()
+    guard_still_sees_it()
+    bg._mark_closed("window closed")                      # went away
+    assert bg.page_site == ""
+    guard_still_sees_it()
+    bg.close()                                            # closed by MistAI
+    guard_still_sees_it()
+    for _ in range(3):                                    # repeated open/close
+        bg._thread = SimpleNamespace(join=lambda timeout=None: None, is_alive=lambda: False)
+        bg._page = _NrsPage("https://example.org/")
+        bg._nr()
+        bg.close()
+        guard_still_sees_it()
+
+
+def test_nrs_a_headless_session_falls_back_to_its_own_state_when_unreadable(nrs):
+    class _Broken:
+        @property
+        def url(self):
+            raise RuntimeError("gone")
+
+    config.set_browser_page("https://example.org/")      # the visible page is allowed
+    bg = _nrs_real_session(_Broken(), headless=True, publish_page=False)
+    bg.page_site = NRS_HOST
+    assert bg._nr() == NRS_HOST                           # its own last state, not the slot
+    assert config.browser_site() == ""
+    bg.page_site = ""
+    config.set_browser_page(NRS_URL)
+    assert bg._nr() == ""                                 # never the visible browser's state
+
+
+def test_nrs_the_default_session_still_publishes_and_clears_on_close(nrs):
+    from core.browser_session import BrowserSession
+
+    assert BrowserSession().publish_page is True
+    visible = _nrs_real_session(_NrsPage(NRS_URL))
+    visible._nr()
+    assert config.browser_site() == NRS_HOST and visible.page_site == NRS_HOST
+    visible.close()                                       # as before: the slot is cleared
+    assert config.browser_site() == "" and not config.never_read(NRS_BROWSER)
+    visible2 = _nrs_real_session(_NrsPage(NRS_URL))
+    visible2._nr()
+    visible2._mark_closed("window closed")
+    assert config.browser_site() == ""
+    visible3 = _nrs_real_session(_NrsPage("https://example.org/"))
+    visible3._on_frame_nav(visible3._page, _NrsFrame(NRS_URL))   # a redirect publishes
+    assert config.browser_site() == NRS_HOST
+
+
 class _NrsBrowser:
     """A stand-in browser whose page moves to NRS_URL on navigate/click."""
     running, _start_error, last_download, last_nav_download = True, "", None, None

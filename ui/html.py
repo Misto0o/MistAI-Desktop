@@ -393,6 +393,10 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
             <div class="set-text"><span class="set-name">Upcoming reminders</span><span class="set-hint">Say 'remind me in 10 minutes to stretch'.</span><span class="card-note" id="reminders-note" role="status"></span></div>
           </div>
           <ul class="set-list" id="reminders-list" aria-label="Upcoming reminders"></ul>
+          <div class="set-row" data-label="Background job running cancel stop">
+            <div class="set-text"><span class="set-name">Background job</span><span class="set-hint" id="job-hint">Nothing running in the background.</span><span class="card-note" id="job-note" role="status"></span></div>
+            <button class="btn-cancel set-btn" id="btn-job-cancel" hidden>Cancel job</button>
+          </div>
           <h3 class="set-group">Daily briefing</h3>
           <div class="set-row" data-label="Daily briefing at first launch summary">
             <div class="set-text"><span class="set-name">Briefing at first launch</span><span class="set-hint">A short summary the first time you open Mist each day.</span><span class="card-note" id="briefing-note" role="status"></span></div>
@@ -1053,7 +1057,7 @@ function openAPIModal(){
   apiModal.classList.add('open');
   showCategory(settingsCat);
   setSearch.focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('briefing',loadBriefing);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
@@ -1372,6 +1376,23 @@ async function loadReminders(){
   try{showReminders(await pywebview.api.get_upcoming_reminders());}
   catch(e){console.error('[reminders] could not load:',e);showReminders(null);}
 }
+// ASSISTANT > BACKGROUND JOB: the running job (Api.get_current_job) and its
+// Cancel job button (Api.cancel_job). Stop with no task running cancels it too.
+const jobHint=document.getElementById('job-hint'),jobNote=document.getElementById('job-note'),btnJobCancel=document.getElementById('btn-job-cancel');
+function showJob(r){
+  const job=(r&&r.job)?r.job:null;
+  jobHint.textContent=job?('Running: '+String(job.title)):'Nothing running in the background.';
+  btnJobCancel.hidden=!job;
+}
+async function loadJob(){
+  try{showJob(await pywebview.api.get_current_job());jobNote.textContent='';}
+  catch(e){console.error('[job] could not load:',e);showJob(null);}
+}
+btnJobCancel.onclick=async()=>{
+  if(!ready)return;
+  try{const r=await pywebview.api.cancel_job();jobNote.textContent=(r&&r.success)?'Cancelling...':'';showJob(r&&r.success?null:r);}
+  catch(e){console.error('[job] cancel failed:',e);}
+};
 // ASSISTANT > DAILY BRIEFING (Api.get_briefing_setting / set_briefing_setting).
 const swBriefing=document.getElementById('sw-briefing'),briefingNote=document.getElementById('briefing-note');
 async function loadBriefing(){
@@ -2187,6 +2208,9 @@ btnStop.onclick = async () => {
     stopping = true;
     setBusy(true);
     addMsg('Stopping after the current step...', 'system');
+  } else if (r && r.job_cancelled) {
+    addMsg('Cancelling the background job...', 'system');
+    setBusy(false);
   } else {
     addMsg('Nothing running.', 'system');
     setBusy(false);

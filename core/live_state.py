@@ -44,6 +44,7 @@
 #   35. FILE WATCHER
 #   36. WINDOW IN FRONT FOR READING
 #   37. TALK SHORTCUT HOTKEY
+#   38. JOB RUNNER
 # ============================================================
 
 """
@@ -1852,3 +1853,226 @@ class TalkHotkey:
                 self._u.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
         except Exception:
             pass
+
+
+# ============================================================
+# JOB RUNNER
+# ============================================================
+
+# Generic background jobs, ONE at a time, on their own daemon thread (the
+# reminder checker's pattern: a stop Event and a wake Event). A job is a
+# function fn(job) that does its work in steps and calls job.check() (or
+# job.sleep(s)) between them: a set cancel event raises JobCancelled there.
+# States: queued -> running -> done | failed | cancelled; "interrupted" is a
+# job MistAI closed under (stop() at exit leaves its row "running", and the
+# next launch turns every such row into "interrupted": Memory
+# jobs_mark_interrupted). A second submit while one is queued or running is
+# refused with JOB_BUSY_REASON (no queue, like the run gate). The runner
+# never touches the agent's run gate (_agent_lock), the agent, the visible
+# browser or the task's chat block; the owner delivers results through
+# on_finish(job) (Api: notify_user only). Logs ids, kinds, states, seconds.
+JOB_STATES = ("queued", "running", "done", "cancelled", "failed", "interrupted")
+JOB_ACTIVE_STATES = ("queued", "running")
+JOB_TITLE_MAX = 60
+JOB_BUSY_REASON = ("A background job is already running. Cancel it first "
+                   "(Stop, or Settings > Assistant > Cancel job).")
+JOB_STOPPING_REASON = "Mist is closing; no new background job can start."
+
+
+class JobCancelled(Exception):
+    """Raised inside a job by Job.check() / Job.sleep() once it is cancelled."""
+
+
+class Job:
+    """One background job: its id, kind (a code label), short title, the
+    function to run, its state and its own cancel event."""
+
+    def __init__(self, job_id, kind, title, fn):
+        self.id = job_id
+        self.kind = str(kind or "job")
+        self.title = title
+        self.fn = fn
+        self.state = "queued"
+        self.cancel_event = threading.Event()
+        self.created_at = time.time()
+        self.started_at = None
+        self.ended_at = None
+        self.result = None
+        self.error = ""
+
+    # Has a cancel been requested?
+    def cancelled(self):
+        return self.cancel_event.is_set()
+
+    # Raise JobCancelled when cancelled (call between steps)
+    def check(self):
+        if self.cancel_event.is_set():
+            raise JobCancelled()
+
+    # Wait up to `seconds`; raise JobCancelled as soon as it is cancelled
+    def sleep(self, seconds):
+        if self.cancel_event.wait(max(0.0, float(seconds))):
+            raise JobCancelled()
+
+    # A plain dict for the UI (no function, no result)
+    def info(self):
+        start = self.started_at or self.created_at
+        end = self.ended_at or time.time()
+        return {"id": self.id, "kind": self.kind, "title": self.title, "state": self.state,
+                "elapsed": round(max(0.0, end - start), 1)}
+
+
+class JobRunner:
+    """Runs at most one Job at a time on a daemon thread. ``store`` (the
+    Memory object, optional) gets job_add / job_set_state; ``on_finish(job)``
+    is called after done, failed or cancelled (never for a job left
+    unfinished at exit)."""
+
+    def __init__(self, store=None, on_finish=None, name="JobRunner"):
+        self._store = store
+        self._on_finish = on_finish
+        self._name = name
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._job = None                 # the newest job (active or finished)
+        self._thread = None
+        self._exiting = False
+
+    # Start the runner thread (idempotent)
+    def start(self):
+        t = self._thread
+        if t is not None and t.is_alive():
+            return t
+        self._stop.clear()
+        self._exiting = False
+        t = threading.Thread(target=self._loop, daemon=True, name=self._name)
+        self._thread = t
+        t.start()
+        return t
+
+    # Submit a job: {"ok", "id", "reason"}; refused while another is active
+    def submit(self, kind, title, fn):
+        title = " ".join(str(title or "").split())[:JOB_TITLE_MAX] or str(kind or "job")
+        with self._lock:
+            if self._exiting:
+                print("[Job] refused (closing)")
+                return {"ok": False, "id": "", "reason": JOB_STOPPING_REASON}
+            job = self._job
+            if job is not None and job.state in JOB_ACTIVE_STATES:
+                print(f"[Job] refused (job {job.id} is {job.state})")
+                return {"ok": False, "id": "", "reason": JOB_BUSY_REASON}
+            import uuid
+            job = Job(uuid.uuid4().hex[:8], kind, title, fn)
+            self._job = job
+        self._persist("add", job)
+        print(f"[Job] {job.id} queued ({job.kind})")
+        self.start()
+        self._wake.set()
+        return {"ok": True, "id": job.id, "reason": ""}
+
+    # Request cancel of the active job (or that id); True when one was asked
+    def cancel(self, job_id=None):
+        with self._lock:
+            job = self._job
+            if job is None or job.state not in JOB_ACTIVE_STATES:
+                return False
+            if job_id and str(job_id) != job.id:
+                return False
+            job.cancel_event.set()
+        print(f"[Job] {job.id} cancel requested")
+        self._wake.set()
+        return True
+
+    # The active job's info dict, or None
+    def current(self):
+        with self._lock:
+            job = self._job
+            return job.info() if job is not None and job.state in JOB_ACTIVE_STATES else None
+
+    # Is a job queued or running?
+    def busy(self):
+        return self.current() is not None
+
+    # Exit: cancel the active job, stop the thread, wait briefly
+    def stop(self, timeout=2.0):
+        """The active job is cancelled; one that ends within ``timeout`` is
+        recorded as interrupted in memory, and its row is left "running" so
+        the next launch reports it once (a job that does not end in time is
+        killed with the process: same row, same report)."""
+        with self._lock:
+            self._exiting = True
+            job = self._job
+            active = job is not None and job.state in JOB_ACTIVE_STATES
+            if active:
+                job.cancel_event.set()
+        self._stop.set()
+        self._wake.set()
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout)
+        print("[Job] runner stopped" + (f" (job {job.id} left unfinished)" if active else ""))
+
+    # Write the job row (store failures never stop the job)
+    def _persist(self, what, job):
+        store = self._store
+        if store is None:
+            return
+        try:
+            if what == "add":
+                store.job_add(job.id, job.kind, job.title, state=job.state,
+                              created_at=job.created_at)
+            else:
+                store.job_set_state(job.id, job.state, started_at=job.started_at,
+                                    ended_at=job.ended_at)
+        except Exception as e:
+            print(f"[Job] row not saved ({type(e).__name__})")
+
+    # The runner thread: wait for a queued job, run it, repeat
+    def _loop(self):
+        while not self._stop.is_set():
+            self._wake.wait()
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            with self._lock:
+                job = self._job
+                if job is None or job.state != "queued":
+                    continue
+            self._run(job)
+
+    # Run one job through its states and hand it to on_finish
+    def _run(self, job):
+        outcome = "cancelled"
+        if not job.cancelled():
+            job.state = "running"
+            job.started_at = time.time()
+            self._persist("state", job)
+            print(f"[Job] {job.id} running")
+            try:
+                job.result = job.fn(job)
+                job.check()                      # a cancel during the last step wins
+                outcome = "done"
+            except JobCancelled:
+                outcome = "cancelled"
+            except Exception as e:
+                outcome = "cancelled" if job.cancelled() else "failed"
+                job.error = type(e).__name__
+        if self._exiting and outcome == "cancelled":
+            with self._lock:
+                job.state = "interrupted"        # the row stays "running" (see stop)
+                job.ended_at = time.time()
+            print(f"[Job] {job.id} interrupted (closing)")
+            return
+        with self._lock:
+            job.state = outcome
+            job.ended_at = time.time()
+        self._persist("state", job)
+        secs = job.ended_at - (job.started_at or job.created_at)
+        print(f"[Job] {job.id} {outcome} in {secs:.1f}s"
+              + (f" ({job.error})" if outcome == "failed" else ""))
+        if self._on_finish is not None:
+            try:
+                self._on_finish(job)
+            except Exception as e:
+                print(f"[Job] delivery failed ({type(e).__name__})")

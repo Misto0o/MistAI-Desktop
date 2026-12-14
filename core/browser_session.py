@@ -24,6 +24,7 @@
 #   15. BROWSER SESSION: CLICK, FILL, SCROLL, KEYS
 #   16. BROWSER SESSION: ORB GEOMETRY AND STATE
 #   17. BROWSER SESSION: COOKIES, RE-SEED, CLOSE
+#   18. HEADLESS BACKGROUND BROWSER
 # ============================================================
 
 # ============================================================
@@ -1476,13 +1477,22 @@ class BrowserSession:
     start (chosen by the seeding setting, or ``profile_dir`` when given)."""
 
     REOPENED_NOTE = "the browser had been closed; reopened"
+    publish_page = True    # class defaults: sessions built without __init__ (tests)
+    page_site = ""
     TAB_NOTE = "the browser tab had been closed; continued in another tab"
 
-    def __init__(self, profile_dir=None, firefox_signins=None, headless=False):
+    def __init__(self, profile_dir=None, firefox_signins=None, headless=False,
+                 publish_page=True):
         """profile_dir: an explicit profile folder (scripts and tests); else the
         clean or seeded folder, chosen at each start. firefox_signins: a callable
         -> bool, "seed from Firefox" (browser sign-ins on + Firefox chosen), read at each start
-        (None = never seed)."""
+        (None = never seed). publish_page: only the user-visible session (the
+        default) writes its page address into config's one shared slot that
+        the never-read guard reads; a background (headless) session passes
+        False and keeps its never-read site state on the instance only, so it
+        can never change what the guard sees for the visible browser."""
+        self.publish_page = bool(publish_page)
+        self.page_site = ""          # this session's never-read entry ("" = none)
         self._explicit_dir = profile_dir
         self.profile_dir = profile_dir or clean_profile_dir()
         self._seed_fn = firefox_signins
@@ -1654,12 +1664,31 @@ class BrowserSession:
             pass
 
     # -- Never-read websites (config NEVER-READ WEBSITES) -------------------
+    # Publish this session's page address (the one writer of the shared slot)
+    def _publish(self, url):
+        """Record the page address: always on the instance (``page_site``),
+        and in config's shared slot only when this session publishes
+        (``publish_page``). A non-publishing session never calls
+        set_browser_page, so it cannot clear or change the visible browser's
+        never-read state. Its Firefox is headless (no top-level windows), so
+        config's PID-based window match never sees it either."""
+        url = url or ""
+        self.page_site = site_match(url) if url else ""
+        if self.publish_page:
+            set_browser_page(url)
+
+    # This session's last known never-read entry (fallback when unreadable)
+    def _known_site(self):
+        """The last known never-read entry: the shared slot for the
+        publishing session (as before), the instance field otherwise."""
+        return browser_site() if self.publish_page else self.page_site
+
     def _on_frame_nav(self, page, frame):
         """Worker thread: a main-frame navigation (a redirect included) of the
         current page publishes its new address at once."""
         try:
             if page is self._page and frame.parent_frame is None:
-                set_browser_page(frame.url or "")
+                self._publish(frame.url or "")
         except Exception:
             pass
 
@@ -1671,8 +1700,8 @@ class BrowserSession:
         try:
             url = (page.url or "") if page is not None else ""
         except Exception:
-            return browser_site()
-        set_browser_page(url)
+            return self._known_site()
+        self._publish(url)
         return site_match(url)
 
     def _guarded(self, read, refusal):
@@ -1695,7 +1724,7 @@ class BrowserSession:
         try:
             return self._call(self._nr, timeout=3)
         except Exception:
-            return browser_site()
+            return self._known_site()
 
     def _idle_url_check(self, gen):
         """Worker thread, while idle with a never-read websites list: let
@@ -1753,7 +1782,7 @@ class BrowserSession:
             self.closed_reason = reason
             self._closed_at = time.monotonic()
             print(f"[Browser] the browser went away ({reason}; not closed by MistAI)")
-            set_browser_page("")
+            self._publish("")
 
     # Firefox preferences of MistAI's browser. None of them hides that the
     # browser is automated (no navigator.webdriver or user-agent changes):
@@ -3072,4 +3101,152 @@ class BrowserSession:
             self._dead = False
             self._closed_at = 0.0
             self._reset_page_state()
-            set_browser_page("")
+            self._publish("")
+
+
+# ============================================================
+# HEADLESS BACKGROUND BROWSER
+# ============================================================
+
+# One headless, signed-out BrowserSession for background jobs (live_state JOB
+# RUNNER), separate from the user's visible browser (Api.browser): its own
+# temporary profile folder (Firefox locks a profile, and nothing of the
+# user's sign-ins or cookies is used: firefox_signins=None, an explicit
+# profile_dir is never seeded) and publish_page=False, so it never changes
+# the never-read state the guard reads for the visible browser. acquire()
+# starts or reuses it (reused while busy or idle); release() starts the idle
+# clock; HEADLESS_IDLE_CLOSE_S after the last release it is closed and its
+# temp profile removed; close() does the same at once (app exit). Logs
+# counts and labels only, never addresses or paths.
+HEADLESS_IDLE_CLOSE_S = 120.0
+HEADLESS_PROFILE_PREFIX = "mist_headless_"
+
+
+class HeadlessBrowser:
+    """Owner of the background jobs' headless session (see the section note).
+    ``factory(profile_dir)`` builds the session (tests pass a fake);
+    ``temp_root`` is where the temp profile goes (default: the system temp
+    folder)."""
+
+    def __init__(self, factory=None, idle_close_s=HEADLESS_IDLE_CLOSE_S, temp_root=None):
+        self._factory = factory or (lambda d: BrowserSession(
+            profile_dir=d, firefox_signins=None, headless=True, publish_page=False))
+        self.idle_close_s = float(idle_close_s)
+        self._temp_root = temp_root
+        self._lock = threading.Lock()
+        self._session = None
+        self._profile = ""
+        self._users = 0
+        self._timer = None
+        self._gen = 0
+        self.opened = 0          # sessions created (for tests and logs)
+        self.closed = 0
+
+    # Start or reuse the headless session; the caller must release() it
+    def acquire(self, stop_fn=None):
+        """The session (not started yet: its first browser call starts it).
+        ``stop_fn`` (a job's cancel check) ends its start wait early."""
+        with self._lock:
+            self._cancel_timer()
+            if self._session is None:
+                import tempfile
+                self._profile = tempfile.mkdtemp(prefix=HEADLESS_PROFILE_PREFIX,
+                                                 dir=self._temp_root)
+                self._session = self._factory(self._profile)
+                self.opened += 1
+                print(f"[Headless] session opened (#{self.opened})")
+            self._users += 1
+            if stop_fn is not None:
+                self._session.stop_fn = stop_fn
+            return self._session
+
+    # Done with the session for now: the idle clock starts at the last release
+    def release(self):
+        with self._lock:
+            self._users = max(0, self._users - 1)
+            if self._users or self._session is None:
+                return
+            self._gen += 1
+            gen = self._gen
+            t = threading.Timer(self.idle_close_s, self._idle_close, args=(gen,))
+            t.daemon = True
+            self._timer = t
+            t.start()
+
+    # A context manager: with manager.use(stop_fn) as session: ...
+    def use(self, stop_fn=None):
+        import contextlib
+
+        @contextlib.contextmanager
+        def _cm():
+            s = self.acquire(stop_fn)
+            try:
+                yield s
+            finally:
+                self.release()
+        return _cm()
+
+    # Is a session open (started or not)?
+    @property
+    def is_open(self):
+        return self._session is not None
+
+    # The idle timer fired: close only if nobody took it again meanwhile
+    def _idle_close(self, gen):
+        with self._lock:
+            if gen != self._gen or self._users or self._session is None:
+                return
+            session, profile = self._detach()
+        self._shutdown(session, profile, "idle")
+
+    # Close now (app exit): the session and its temp profile
+    def close(self, reason="exit"):
+        with self._lock:
+            self._cancel_timer()
+            self._users = 0
+            if self._session is None:
+                return False
+            session, profile = self._detach()
+        self._shutdown(session, profile, reason)
+        return True
+
+    # Under the lock: take the session and profile out and forget them
+    def _detach(self):
+        session, profile = self._session, self._profile
+        self._session, self._profile = None, ""
+        self._gen += 1
+        return session, profile
+
+    # Under the lock: cancel a pending idle close
+    def _cancel_timer(self):
+        t, self._timer = self._timer, None
+        if t is not None:
+            t.cancel()
+
+    # Close the session, then remove the temp profile this manager created
+    def _shutdown(self, session, profile, reason):
+        try:
+            session.close()
+        except Exception as e:
+            print(f"[Headless] close failed ({type(e).__name__})")
+        removed = self._remove_profile(profile)
+        self.closed += 1
+        print(f"[Headless] session closed ({reason}; temp profile "
+              + ("removed" if removed else "not removed") + ")")
+
+    # Remove only a folder this manager made (its prefix, under the temp root)
+    def _remove_profile(self, profile):
+        import tempfile
+        if not profile:
+            return False
+        root = os.path.realpath(self._temp_root or tempfile.gettempdir())
+        real = os.path.realpath(profile)
+        if (os.path.dirname(real) != root
+                or not os.path.basename(real).startswith(HEADLESS_PROFILE_PREFIX)):
+            return False
+        for _ in range(3):                  # Firefox may hold a file a moment after exit
+            shutil.rmtree(real, ignore_errors=True)
+            if not os.path.exists(real):
+                return True
+            time.sleep(0.5)
+        return False

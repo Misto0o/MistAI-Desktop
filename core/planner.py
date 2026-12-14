@@ -32,6 +32,7 @@
 #   23. ROUTER MODEL CHOICE
 #   24. CHAT OR TASK DECISION
 #   25. TASK END MESSAGE
+#   26. BACKEND WEB SEARCH RESULTS
 # ============================================================
 
 """
@@ -1561,3 +1562,64 @@ def _with_summary(api, result, input_mode):
         print(f"[Task] end summary failed ({type(e).__name__})")
     return result
 
+
+# ============================================================
+# BACKEND WEB SEARCH RESULTS
+# ============================================================
+
+# The backend's POST /tavily answers {"query", "grounding"} and, on newer
+# backends, "results": [{title, url, snippet}] (http/https only, at most 8).
+# tavily_results returns that list, re-checked here (http/https only, the
+# caps below), or [] for an older backend (no "results"), an error, a
+# timeout or a non-JSON reply: it never raises. TLS is always verified. No
+# existing caller uses it. Logs counts and labels only, never the query or
+# a result.
+TAVILY_RESULTS_MAX = 8
+TAVILY_SNIPPET_MAX = 300
+TAVILY_TITLE_MAX = 200
+TAVILY_TIMEOUT_S = 10.0
+
+
+# The backend's search result list for `query`, or [] (never raises)
+def tavily_results(query, max_results=5, timeout=TAVILY_TIMEOUT_S, post=None):
+    """[{title, url, snippet}] from the backend /tavily route; [] when the
+    backend is older (no result list) or the call fails. ``post`` stands in
+    for requests.post in tests."""
+    from .config import TAVILY_URL
+
+    query = " ".join(str(query or "").split())[:400]
+    if not query:
+        return []
+    try:
+        n = max(1, min(int(max_results), TAVILY_RESULTS_MAX))
+    except (TypeError, ValueError):
+        n = 5
+    post = post or requests.post
+    try:
+        r = post(TAVILY_URL, json={"query": query, "max_results": n}, timeout=timeout)
+        if getattr(r, "status_code", 0) != 200:
+            print(f"[Tavily] no results (HTTP {getattr(r, 'status_code', '?')})")
+            return []
+        data = r.json()
+    except Exception as e:
+        print(f"[Tavily] no results ({type(e).__name__})")
+        return []
+    raw = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        print("[Tavily] no result list (older backend)")
+        return []
+    items = []
+    for it in raw:
+        if len(items) >= n:
+            break
+        if not isinstance(it, dict):
+            continue
+        url = str(it.get("url") or "").strip()
+        low = url.lower()
+        if not (low.startswith("https://") or low.startswith("http://")) or len(url) < 10:
+            continue
+        items.append({"title": " ".join(str(it.get("title") or "").split())[:TAVILY_TITLE_MAX],
+                      "url": url,
+                      "snippet": " ".join(str(it.get("snippet") or "").split())[:TAVILY_SNIPPET_MAX]})
+    print(f"[Tavily] results: {len(items)}")
+    return items

@@ -63,6 +63,7 @@
 #   56. DAILY BRIEFING TESTS
 #   57. SUBTITLES
 #   58. REMINDERS THAT FIRE
+#   59. BACKGROUND JOBS
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -4448,3 +4449,312 @@ def test_settings_lists_upcoming_reminders_and_cancels_one(monkeypatch, tmp_path
     assert "runStep('reminders',loadReminders)" in HTML
     assert "pywebview.api.cancel_reminder(it.id)" in HTML
     assert "pywebview.api.get_upcoming_reminders()" in HTML
+
+
+# ============================================================
+# BACKGROUND JOBS
+# ============================================================
+
+# live_state JOB RUNNER + Api BACKGROUND JOBS: one job at a time, its own
+# cancel event polled between steps, the states and their rows, interrupted
+# rows merged into the missed-reminder notice, delivery through notify_user
+# only (never the task's chat block), Stop with no task cancels the job.
+
+from core import live_state as _jobs_ls
+
+
+def _job_api(monkeypatch, tmp_path):
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "memory.db"))
+    api = Api.__new__(Api)
+    api.memory = Memory()
+    api.noticed, api.js = [], []
+    api.speech_level = lambda: "normal"
+    api.notify_user = lambda kind, text, spoken="", **k: api.noticed.append((kind, text, spoken, k))
+    api._notify_js = lambda js: api.js.append(js)
+    return api
+
+
+def _job_wait(pred, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return pred()
+
+
+def _job_row(api, job_id):
+    return {r["id"]: r for r in api.memory.list_jobs()}.get(job_id)
+
+
+def test_jobs_run_one_at_a_time_and_a_second_submit_is_refused(monkeypatch, tmp_path, capsys):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        release, started = threading.Event(), threading.Event()
+
+        def slow(job):
+            started.set()
+            while not release.is_set():
+                job.sleep(0.01)
+            return {"text": "Result A", "spoken": "A is ready."}
+
+        first = api._submit_job("test", "Job A secret title", slow)
+        assert first["ok"] and first["id"]
+        assert started.wait(5)
+        second = api._submit_job("test", "Job B", lambda job: "B")
+        assert second == {"ok": False, "id": "", "reason": _jobs_ls.JOB_BUSY_REASON}
+        assert api.get_current_job()["job"]["title"] == "Job A secret title"
+        release.set()
+        assert _job_wait(lambda: api.get_current_job()["job"] is None)
+        assert _job_wait(lambda: len(api.noticed) == 1)
+        third = api._submit_job("test", "Job C", lambda job: "C done")
+        assert third["ok"]
+        assert _job_wait(lambda: len(api.noticed) == 2)
+        out = capsys.readouterr().out
+        assert "secret title" not in out and "Result A" not in out       # ids and counts only
+        assert f"[Job] {first['id']} done in" in out and "[Job] refused (job" in out
+    finally:
+        api.stop_job_runner()
+        api.memory.conn.close()
+
+
+def test_a_job_moves_through_its_states_and_each_is_saved(monkeypatch, tmp_path):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        seen, go = [], threading.Event()
+
+        def steps(job):
+            seen.append(_job_row(api, job.id)["state"])
+            go.wait(5)
+            return "ok"
+
+        jid = api._submit_job("test", "States", steps)["id"]
+        assert _job_wait(lambda: seen)
+        assert seen == ["running"] and api.get_current_job()["job"]["state"] == "running"
+        go.set()
+        assert _job_wait(lambda: _job_row(api, jid)["state"] == "done")
+        row = _job_row(api, jid)
+        assert row["kind"] == "test" and row["title"] == "States"
+        assert row["started_at"] and row["ended_at"] >= row["started_at"]
+
+        def boom(job):
+            raise ValueError("private detail")
+
+        jid2 = api._submit_job("test", "Breaks", boom)["id"]
+        assert _job_wait(lambda: _job_row(api, jid2)["state"] == "failed")
+        assert _job_wait(lambda: len(api.noticed) == 2)
+        assert api.noticed[1][1] == "Breaks failed."
+        assert set(_jobs_ls.JOB_STATES) == {"queued", "running", "done", "cancelled",
+                                            "failed", "interrupted"}
+    finally:
+        api.stop_job_runner()
+        api.memory.conn.close()
+
+
+def test_a_queued_job_row_is_saved_before_it_runs(monkeypatch, tmp_path):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        runner = _jobs_ls.JobRunner(store=api.memory)
+        runner.start = lambda: None                 # no thread: it stays queued
+        jid = runner.submit("test", "Waiting", lambda job: "x")["id"]
+        assert _job_row(api, jid)["state"] == "queued"
+        assert runner.current()["state"] == "queued"
+        assert runner.cancel(jid) and not runner.cancel("other")
+    finally:
+        api.memory.conn.close()
+
+
+def test_cancel_stops_a_job_between_its_steps(monkeypatch, tmp_path):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        steps, in_step = [], threading.Event()
+
+        def work(job):
+            for i in range(1000):
+                job.check()
+                steps.append(i)
+                in_step.set()
+                time.sleep(0.005)                   # one step of work
+            return "never"
+
+        jid = api._submit_job("test", "Long job", work)["id"]
+        assert in_step.wait(5)
+        got = api.cancel_job()
+        assert got["success"] is True
+        assert _job_wait(lambda: _job_row(api, jid)["state"] == "cancelled")
+        n = len(steps)
+        time.sleep(0.05)
+        assert len(steps) == n < 1000               # no step after the cancel
+        assert _job_wait(lambda: api.noticed)
+        kind, text, spoken, k = api.noticed[0]
+        assert (kind, text, spoken) == ("job", "Long job was cancelled.", "")
+        assert api.cancel_job()["success"] is False and api.get_current_job() == {"job": None}
+    finally:
+        api.stop_job_runner()
+        api.memory.conn.close()
+
+
+def test_stop_with_no_task_running_cancels_the_job_and_a_task_stop_does_not(monkeypatch, tmp_path):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        api._agent_lock, api._agent_state_lock = threading.Lock(), threading.Lock()
+        api._stop_requested = threading.Event()
+        api._answer_lock, api._awaiting_text_answer = threading.Lock(), threading.Event()
+        api._answer_event, api._pending_answer = threading.Event(), None
+        api.tts = SimpleNamespace(interrupt=lambda: None)
+        assert Api.stop_current_task(api) == {"success": True, "was_running": False}
+
+        jid = api._submit_job("test", "Bg", lambda job: [job.sleep(0.01) for _ in iter(int, 1)])["id"]
+        assert _job_wait(lambda: (api.get_current_job()["job"] or {}).get("state") == "running")
+        api._agent_lock.acquire()                   # a task is running: Stop is the task's
+        assert Api.stop_current_task(api) == {"success": True, "was_running": True}
+        assert api.get_current_job()["job"]["state"] == "running"
+        api._agent_lock.release()
+        api._stop_requested.clear()
+        assert Api.stop_current_task(api) == {"success": True, "was_running": False,
+                                              "job_cancelled": True}
+        assert not api._stop_requested.is_set()     # the task flag is untouched
+        assert _job_wait(lambda: _job_row(api, jid)["state"] == "cancelled")
+    finally:
+        api.stop_job_runner()
+        api.memory.conn.close()
+
+
+def test_a_job_never_takes_the_run_gate(monkeypatch, tmp_path):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        api._agent_lock = threading.Lock()
+        held = []
+
+        def work(job):
+            held.append(api._agent_lock.locked())
+            return "x"
+
+        api._submit_job("test", "Gate", work)
+        assert _job_wait(lambda: held) and held == [False]
+        api._agent_lock.acquire()                   # a task running never blocks a submit
+        assert api._submit_job("test", "During a task", lambda job: "y")["ok"]
+        api._agent_lock.release()
+    finally:
+        api.stop_job_runner()
+        api.memory.conn.close()
+
+
+def test_a_finished_job_goes_through_notify_user_only(monkeypatch, tmp_path):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        del api.notify_user                         # the real notify_user
+        api._orb, api.spoken = None, []
+        api._notice_idle = lambda: True
+        api.speak_answer = lambda text, **_k: api.spoken.append(text)
+        api.speak = lambda text, **_k: api.spoken.append(("speak", text))
+        calls = []
+        real = Api.notify_user
+        monkeypatch.setattr(Api, "notify_user",
+                            lambda self, *a, **k: calls.append((a, k)) or real(self, *a, **k))
+        api._submit_job("test", "Report", lambda job: {"text": "Line 1\nLine 2",
+                                                        "spoken": "Your report is ready."})
+        assert _job_wait(lambda: api.spoken)
+        assert calls[0][0][:3] == ("job", "Line 1\nLine 2", "Your report is ready.")
+        assert calls[0][1]["show_now"] is True
+        assert api.spoken == ["Your report is ready."]          # speak_answer (budgeted)
+        assert len(api.js) == 1 and api.js[0].startswith('handleNotice("job",')
+        assert not any("handleAgentStep" in j or "showResult" in j for j in api.js)
+    finally:
+        api.stop_job_runner()
+        api.memory.conn.close()
+
+
+def test_exit_leaves_a_running_job_for_the_launch_check(monkeypatch, tmp_path, capsys):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        started = threading.Event()
+
+        def work(job):
+            started.set()
+            while True:
+                job.sleep(0.01)
+
+        jid = api._submit_job("test", "Exit job", work)["id"]
+        assert started.wait(5)
+        api.stop_job_runner()
+        assert _job_row(api, jid)["state"] == "running"         # left for the next launch
+        assert api.noticed == []                                # never a finish notice
+        assert not api._submit_job("test", "Late", lambda job: "x")["ok"]
+        out = capsys.readouterr().out
+        assert f"[Job] {jid} interrupted (closing)" in out
+        assert f"[Job] runner stopped (job {jid} left unfinished)" in out
+    finally:
+        api.memory.conn.close()
+
+
+def test_interrupted_jobs_merge_into_the_one_missed_reminder_notice(monkeypatch, tmp_path, capsys):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        api.memory.job_add("aa11", "test", "Research tea prices", state="running", created_at=1)
+        api.memory.job_add("bb22", "test", "Done earlier", state="done", created_at=2)
+        api.memory.add_reminder("water the plants", "x", due_at=time.time() - 60)
+        api.start_job_runner()
+        assert _job_row(api, "aa11")["state"] == "interrupted"
+        assert _job_row(api, "bb22")["state"] == "done"
+        api.__dict__["_reminder_launch"] = time.time()
+        api._welcome_ran_recently = lambda: False
+        api._deliver_missed_reminders()
+        assert len(api.noticed) == 1                            # ONE notice for both
+        kind, text, spoken, k = api.noticed[0]
+        assert kind == "alert" and k["show_now"] is True
+        assert "water the plants" in text
+        assert "Research tea prices was interrupted when Mist closed." in text
+        assert "Research tea prices was interrupted" in spoken
+        assert api._take_missed_reminders()["line"] == ""      # once per launch
+        assert api.memory.jobs_mark_interrupted() == []         # and the row only once
+        out = capsys.readouterr().out
+        assert "[Job] interrupted 1 at launch (ids aa11)" in out and "tea" not in out
+    finally:
+        api.stop_job_runner()
+        api.memory.conn.close()
+
+
+def test_an_interrupted_job_alone_still_gets_the_missed_notice(monkeypatch, tmp_path):
+    api = _job_api(monkeypatch, tmp_path)
+    try:
+        api.memory.job_add("cc33", "test", "Long scan", state="running", created_at=1)
+        api.start_job_runner()
+        api.__dict__["_reminder_launch"] = time.time()
+        missed = api._take_missed_reminders()
+        assert missed["line"] == "Long scan was interrupted when Mist closed."
+        assert missed["count"] == 0 and missed["jobs"] == 1
+    finally:
+        api.stop_job_runner()
+        api.memory.conn.close()
+
+
+def test_the_jobs_table_is_created_safely_on_an_older_database(monkeypatch, tmp_path):
+    import sqlite3
+
+    db = tmp_path / "memory.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, "
+                 "due_time TEXT, done INTEGER DEFAULT 0, created TEXT)")
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("MISTAI_DB_PATH", str(db))
+    mem = Memory()
+    try:
+        assert mem.list_jobs() == [] and mem.jobs_mark_interrupted() == []
+        for i in range(mem.JOB_ROWS_KEEP + 5):
+            mem.job_add(f"j{i}", "test", "t", created_at=i)
+        assert len(mem.list_jobs(limit=100)) == mem.JOB_ROWS_KEEP   # oldest pruned
+    finally:
+        mem.conn.close()
+
+
+def test_settings_shows_the_running_job_with_a_cancel_button():
+    modal = _modal_html()
+    for el in ("job-hint", "job-note", "btn-job-cancel"):
+        assert modal.count(f'id="{el}"') == 1, el
+    assert modal.index('id="reminders-list"') < modal.index('id="btn-job-cancel"') \
+        < modal.index('id="pane-voice"')
+    assert "runStep('job',loadJob)" in HTML
+    assert "pywebview.api.cancel_job()" in HTML and "pywebview.api.get_current_job()" in HTML
+    assert "r.job_cancelled" in HTML                     # the Stop button's message

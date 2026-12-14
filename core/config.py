@@ -107,6 +107,8 @@ import time
 
 VERSION = "2.0"
 STATUS_URL = "https://mist-ai.fly.dev/api/status"
+# The backend's web search route (planner BACKEND WEB SEARCH RESULTS).
+TAVILY_URL = "https://mist-ai.fly.dev/tavily"
 MODEL = "gemini"
 
 # ── API CONFIGURATION ─────────────────────────────────────────────────────────

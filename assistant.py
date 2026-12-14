@@ -105,6 +105,9 @@ def main():
     # Welcome home's work notes (only while it is on): VS Code's project and
     # its git state, read while VS Code is in front; no screenshots.
     api.start_work_notes()
+    # Background jobs (one at a time): jobs a closed run left running become
+    # "interrupted" and ride along once with the missed-reminder notice.
+    api.start_job_runner()
     # Settings > Assistant "Briefing at first launch" (off by default): the
     # day's first launch shows a short local summary 3 s after the page loads.
     api.start_briefing_when_ready(window)
@@ -112,7 +115,13 @@ def main():
     # once the page loads, shows the ones missed while Mist was closed.
     api.start_reminder_checker(window)
     def _cleanup():
-        # Signal all background loops to stop before interpreter teardown
+        # Signal all background loops to stop before interpreter teardown.
+        # The background job first: cancel it, then close its headless browser
+        # and temp profile (the visible browser is left as before).
+        try:
+            api.stop_job_runner()
+        except Exception:
+            pass
         try:
             api.shutdown_wake_word_detection()
         except Exception:

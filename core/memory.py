@@ -2,7 +2,8 @@
 # MEMORY MODULE
 # ============================================================
 #
-# SQLite storage: conversation, facts, reminders, usage and routines (Memory),
+# SQLite storage: conversation, facts, reminders, usage, routines and
+# background job rows (Memory),
 # per-task operational hints (TaskMemory) and resumable tasks (TaskStore).
 #
 # SECTION INDEX
@@ -936,6 +937,73 @@ class Memory:
                 "UPDATE routines SET run_count=run_count+1, last_run=? WHERE name=?",
                 (datetime.now().isoformat(), str(name or "")))
             self.conn.commit()
+
+    # ------------------------------------------------------------
+    # BACKGROUND JOBS (STORAGE)
+    # ------------------------------------------------------------
+    # One small row per background job (live_state JOB RUNNER): id, kind, a
+    # short title, state and times (epoch seconds). Created on first use
+    # (CREATE TABLE IF NOT EXISTS: an older database gains it safely); only
+    # the newest JOB_ROWS_KEEP rows are kept.
+    JOB_ROWS_KEEP = 20
+
+    # Create the jobs table when it is missing (safe on any older database)
+    def _jobs_table(self):
+        with self._lock:
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT, title TEXT, "
+                "state TEXT, created_at REAL, started_at REAL, ended_at REAL)")
+            self.conn.commit()
+
+    # Insert a new job row (state "queued") and prune the oldest rows
+    def job_add(self, job_id, kind, title, state="queued", created_at=None):
+        self._jobs_table()
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO jobs (id,kind,title,state,created_at) VALUES (?,?,?,?,?)",
+                (str(job_id), str(kind or "")[:40], str(title or "")[:80], str(state),
+                 float(created_at if created_at is not None else datetime.now().timestamp())))
+            self.conn.execute(
+                "DELETE FROM jobs WHERE id NOT IN (SELECT id FROM jobs ORDER BY created_at DESC "
+                "LIMIT ?)", (self.JOB_ROWS_KEEP,))
+            self.conn.commit()
+
+    # Change a job row's state (and its start/end time when given)
+    def job_set_state(self, job_id, state, started_at=None, ended_at=None):
+        self._jobs_table()
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE jobs SET state=?, started_at=COALESCE(?, started_at), "
+                "ended_at=COALESCE(?, ended_at) WHERE id=?",
+                (str(state), started_at, ended_at, str(job_id)))
+            self.conn.commit()
+            return cur.rowcount == 1
+
+    # At launch: every job still running (or queued) becomes interrupted
+    def jobs_mark_interrupted(self, now=None):
+        """Rows left "running" or "queued" by a run that ended mid-job
+        (MistAI closed or crashed) become "interrupted". Returns them as
+        [(id, title)], oldest first; a second call finds none."""
+        self._jobs_table()
+        now = datetime.now().timestamp() if now is None else now
+        with self._lock, self.conn:
+            rows = self.conn.execute(
+                "SELECT id, title FROM jobs WHERE state IN ('running','queued') "
+                "ORDER BY created_at").fetchall()
+            self.conn.executemany(
+                "UPDATE jobs SET state='interrupted', ended_at=? WHERE id=? "
+                "AND state IN ('running','queued')", [(now, r[0]) for r in rows])
+        return [(r[0], r[1] or "") for r in rows]
+
+    # The newest job rows, as dicts
+    def list_jobs(self, limit=10):
+        self._jobs_table()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id,kind,title,state,created_at,started_at,ended_at FROM jobs "
+                "ORDER BY created_at DESC LIMIT ?", (int(limit),)).fetchall()
+        keys = ("id", "kind", "title", "state", "created_at", "started_at", "ended_at")
+        return [dict(zip(keys, r)) for r in rows]
 
 
 # ============================================================
