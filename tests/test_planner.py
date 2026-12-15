@@ -38,6 +38,7 @@
 #   31. ROUTINE PLANS
 #   32. SCREEN ROUTE
 #   33. BACKEND WEB SEARCH RESULTS
+#   34. RESEARCH ROUTE
 # ============================================================
 
 """The planner, the tool registry and the conversation router."""
@@ -1994,7 +1995,9 @@ def test_the_screen_rule_is_small_and_says_task_otherwise():
                                       message=json.dumps("what's on my screen?"))
     assert '"route": "chat", "task" or "screen"' in p and p.endswith(conversation._SCREEN_RULE)
     assert 'else "task"' in conversation._SCREEN_RULE and "nothing to do" in conversation._SCREEN_RULE
-    assert len(p) - len(old) <= 110, len(p) - len(old)
+    # The research rule (RESEARCH ROUTE) is counted on its own below.
+    grown = len(p) - len(old) - len(conversation._RESEARCH_RULE)
+    assert grown <= 110, grown
 
 
 @pytest.mark.parametrize("message, ok", [
@@ -2178,3 +2181,107 @@ def test_tavily_results_sends_nothing_for_an_empty_query():
     sent = []
     assert planner.tavily_results("   ", post=_tv_post(_TvReply({"results": []}), sent)) == []
     assert sent == []
+
+
+# ============================================================
+# RESEARCH ROUTE
+# ============================================================
+
+# The router's "research" route (planner RESEARCH ROUTE): an explicit
+# {"route": "research", "topic": ...} starts one background research job
+# with a fixed reply (Api.start_research, no extra model call); anything
+# else (no topic, doubt) stays a task. Chat and tasks are unchanged, and a
+# busy agent still skips the router.
+
+def test_the_research_rule_is_in_the_router_prompt_and_small():
+    p = conversation.build_prompt("research mics in the background", NOW)
+    assert conversation._RESEARCH_RULE in p and p.endswith(conversation._SCREEN_RULE)
+    assert '"research"' in conversation._RESEARCH_RULE and '"topic"' in conversation._RESEARCH_RULE
+    assert "in the background" in conversation._RESEARCH_RULE
+    assert len(conversation._RESEARCH_RULE) <= 150, len(conversation._RESEARCH_RULE)
+    # The template itself is untouched (the rule is appended).
+    assert "research" not in conversation._PROMPT
+
+
+@pytest.mark.parametrize(("raw", "topic"), [
+    ('{"route": "research", "topic": "best budget microphone"}', "best budget microphone"),
+    ('```json\n{"route": "research", "topic": "  solar  panels?  "}\n```', "solar panels"),
+    ('{"route": "research", "topic": "' + "x" * 200 + '"}', "x" * conversation.RESEARCH_TOPIC_MAX),
+    ('{"route": "research"}', ""), ('{"route": "research", "topic": ""}', ""),
+    ('{"route": "research", "topic": 5}', ""), ('{"route": "task", "topic": "mics"}', ""),
+    ('{"route": "Research", "topic": "mics"}', ""), ("research mics", ""), ("", ""), (None, ""),
+])
+def test_parse_research_needs_an_explicit_route_and_a_topic(raw, topic):
+    assert conversation.parse_research(raw) == topic
+
+
+def test_try_chat_sets_the_research_topic_and_logs_no_text(monkeypatch, capsys):
+    api = _routing_api(monkeypatch, '{"route": "research", "topic": "secret mic topic", "reply": ""}')
+    api.agent = SimpleNamespace(_recent_conversation_block=lambda _m: "")
+    assert conversation.try_chat(api, "research secret mic topic in the background") is None
+    assert api._router_research == "secret mic topic"
+    assert not api._router_screen and not api._router_continue and api._single_shot_goal is None
+    out = capsys.readouterr().out
+    assert "route=research" in out and "secret" not in out
+
+
+@pytest.mark.parametrize("raw", ['{"route": "research", "reply": ""}', '{"route": "task"}',
+                                 '{"route": "chat", "reply": "Ha."}', "", "garbage"])
+def test_try_chat_without_an_explicit_topic_never_starts_research(monkeypatch, raw):
+    api = _routing_api(monkeypatch, raw)
+    api.agent = SimpleNamespace(_recent_conversation_block=lambda _m: "")
+    conversation.try_chat(api, "look into mics and tell me when you're done")
+    assert api._router_research == ""
+
+
+def _research_api(monkeypatch, raw):
+    api = _routing_api(monkeypatch, raw)
+    started = []
+
+    def start(topic, message="", input_mode="text"):
+        started.append((topic, message, input_mode))
+        return {"success": True, "command": {"action": "done", "parameter": "",
+                                             "speech": "Researching."}, "steps": 0, "error": ""}
+
+    api.start_research = start
+    return api, started
+
+
+@pytest.mark.parametrize("message", ["research the best budget microphone in the background",
+                                     "look into heat pumps and tell me when you're done"])
+def test_a_research_route_starts_the_job_and_never_the_agent(monkeypatch, message):
+    api, started = _research_api(monkeypatch, '{"route": "research", "topic": "the topic"}')
+    result = Api.ask_mistai(api, message)
+    assert started == [("the topic", message, "text")]
+    assert result["command"]["speech"] == "Researching."
+    assert api.agent.runs == [] and api.rec["minimized"] == 0
+    assert not api._agent_lock.locked() and len(api.rec["router"]) == 1
+
+
+def test_chat_and_tasks_are_unaffected_by_the_research_route(monkeypatch):
+    api, started = _research_api(monkeypatch, CHAT)
+    assert Api.ask_mistai(api, "tell me a joke")["command"]["speech"] == "Ha."
+    api2, started2 = _research_api(monkeypatch, '{"route": "task", "reply": ""}')
+    Api.ask_mistai(api2, "open notepad")
+    assert [kind for kind, _ in api2.agent.runs] == ["run"]
+    _finish(api2)
+    assert started == [] and started2 == []
+
+
+def test_a_busy_agent_skips_the_router_for_a_research_request(monkeypatch):
+    api, started = _research_api(monkeypatch, '{"route": "research", "topic": "mics"}')
+    api._agent_lock.acquire()
+    api._agent_task = "open calculator"
+    result = Api.ask_mistai(api, "research mics in the background")
+    assert result["error"] == "busy" and api.rec["router"] == [] and started == []
+
+
+def test_a_running_job_does_not_count_as_busy_for_the_router(monkeypatch):
+    api, started = _research_api(monkeypatch, '{"route": "research", "topic": "mics"}')
+    go = _with_running_job(api)
+    try:
+        Api.ask_mistai(api, "research mics in the background")
+        assert len(api.rec["router"]) == 1 and started and started[0][0] == "mics"
+    finally:
+        go.set()
+        api.stop_job_runner()

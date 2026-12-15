@@ -1109,6 +1109,14 @@ _ROUTE_FIELD_SCREEN_CONTINUE = '"route": "chat", "task", "screen" or "continue"'
 _SCREEN_RULE = ('\nUse "screen" only to ask what is visible on screen now, with nothing to do '
                 'or change; else "task".')
 
+# The "research" route: "research X in the background" / "look into X and
+# tell me when you're done" starts ONE background research job (Api
+# BACKGROUND RESEARCH) with the topic the router extracted. Fail closed: no
+# topic, or doubt = "task".
+_RESEARCH_RULE = ('\nUse "research" (add "topic": the subject in a few words) only when asked to '
+                  'research or look into something in the background and report back later.')
+RESEARCH_TOPIC_MAX = 80
+
 # MISTAI_SINGLE_SHOT (default on; 0 = off): the extra field and its rule.
 _REPLY_FIELD = '"reply": "your spoken answer, empty for task"}'
 _SINGLE_RULE = ('\nFor "task", "single" is true only when the message asks for ONE deliverable '
@@ -1138,6 +1146,7 @@ def build_prompt(message, now, history="", title="", single=False, unfinished=""
         history=history,
         message=json.dumps(str(message)),
     )
+    text += _RESEARCH_RULE
     text += _SCREEN_RULE
     if unfinished:
         text += _CONTINUE_RULE
@@ -1189,6 +1198,24 @@ def parse_continue(raw):
 def parse_screen(raw):
     """True only for an explicit {"route": "screen"} (doubt = task)."""
     return _route_value(raw) == "screen"
+
+
+# The topic of an explicit {"route": "research", "topic": "..."}, else ""
+def parse_research(raw):
+    """"" for anything else, a missing or empty topic, or doubt (= task)."""
+    if _route_value(raw) != "research":
+        return ""
+    try:
+        cleaned = (raw or "").strip()
+        for fence in ("```json", "```"):
+            if fence in cleaned:
+                cleaned = cleaned.split(fence)[1].split("```")[0]
+        topic = json.loads(cleaned.strip()).get("topic")
+    except Exception:
+        return ""
+    if not isinstance(topic, str):
+        return ""
+    return " ".join(topic.split()).strip(" .?!")[:RESEARCH_TOPIC_MAX]
 
 
 # Fail-closed check on a "screen" verdict: a message with any action verb
@@ -1372,11 +1399,13 @@ def try_chat(api, message, gender="none", model=None):
     unfinished = _unfinished_goal(api)
     cont = False
     screen = False
+    topic = ""
     raw = ""
     try:
         api._single_shot_goal = None    # a hint is only ever for this message
         api._router_continue = False
         api._router_screen = False
+        api._router_research = ""
     except Exception:
         pass
     try:
@@ -1409,7 +1438,13 @@ def try_chat(api, message, gender="none", model=None):
                 screen, reply, reason = True, None, ""
             else:
                 print("[Conversation] screen route not taken (action word) -- task")
-        if single and reply is None and not cont and not screen:
+        if not cont and not screen and _route_value(raw) == "research":
+            topic = parse_research(raw)
+            if topic:
+                reply, reason = None, ""
+            else:
+                print("[Conversation] research route without a topic -- task")
+        if single and reply is None and not cont and not screen and not topic:
             one = parse_single(raw)
             print(f"[Conversation] single deliverable: {'yes' if one else 'no'}")
             if one:
@@ -1429,6 +1464,7 @@ def try_chat(api, message, gender="none", model=None):
     try:
         api._router_continue = cont
         api._router_screen = screen
+        api._router_research = topic
     except Exception:
         pass
     elapsed = time.monotonic() - t0
@@ -1443,7 +1479,7 @@ def try_chat(api, message, gender="none", model=None):
     elif path == "retry":
         label = f"retry, {label}"
     print(
-        f"[Conversation] route={'continue' if cont else 'screen' if screen else 'chat' if reply else 'task'} "
+        f"[Conversation] route={'continue' if cont else 'screen' if screen else 'research' if topic else 'chat' if reply else 'task'} "
         f"in {elapsed:.2f}s" + (f" ({label})" if label else "")
     )
     return reply

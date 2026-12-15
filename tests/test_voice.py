@@ -89,6 +89,7 @@
 #   82. SPEECH NARRATION TESTS
 #   83. PAGE UPDATES AND PUSH-TO-TALK HANDOFF MARKS
 #   84. INPUT CLIPPING
+#   85. SPEECH SANITIZER TESTS
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -3831,8 +3832,9 @@ def _multi_step_script(api, now):
     ("quiet", []),
     ("brief", ["On it."]),
     ("normal", ["On it.", "Searching for lofi beats", "Still working."]),
-    ("full", ["On it.", f"Navigating to {_VIDEO_URL}", "Clipboard: hello",
-              "Searching for lofi beats", f"Navigating to {_VIDEO_URL}", "Still working."]),
+    # Full says every line, but never a raw link (clean_for_speech).
+    ("full", ["On it.", "Navigating to a link", "Clipboard: hello",
+              "Searching for lofi beats", "Navigating to a link", "Still working."]),
 ])
 def test_each_level_narrates_a_multi_step_task_by_its_rules(monkeypatch, level, narration):
     api, now = _narr_api(monkeypatch, level)
@@ -3845,7 +3847,7 @@ def test_each_level_narrates_a_multi_step_task_by_its_rules(monkeypatch, level, 
     if level == "quiet":
         assert answer == []
     elif level == "full":
-        assert answer == [f"Playing Lofi Girl. The link is {_VIDEO_URL}"]
+        assert answer == ["Playing Lofi Girl. The link is a link"]
     else:
         assert answer[0].startswith("Playing Lofi Girl.") and "http" not in answer[0]
 
@@ -3897,9 +3899,9 @@ def test_below_full_no_spoken_line_carries_a_url_or_path(monkeypatch):
     api._reset_narration()
     assert api.speak_narration(f"Navigating to {_VIDEO_URL}", major=True) == \
         "Navigating to Youtube"
-    api, _ = _narr_api(monkeypatch, "full")                    # Full: word for word
+    api, _ = _narr_api(monkeypatch, "full")    # Full: word for word, but no raw link
     api.speak(f"Should I open {_VIDEO_URL}?")
-    assert api.tts.said("say") == [f"Should I open {_VIDEO_URL}?"]
+    assert api.tts.said("say") == ["Should I open a link?"]
 
 
 def test_normal_rate_limits_narration_and_never_repeats_a_step():
@@ -4212,3 +4214,262 @@ def test_settings_shows_the_clip_hint_under_listening():
     assert 'id="clip-hint"' in voice and HTML.count('id="clip-hint"') == 1
     assert "runStep('clip',loadClipHint)" in HTML
     assert "pywebview.api.get_input_clipping()" in HTML
+
+
+# ============================================================
+# SPEECH SANITIZER TESTS
+# ============================================================
+# tts.clean_for_speech is the last step before any voice: symbols, code,
+# links, paths and markup are never read aloud, plain sentences in any
+# language pass unchanged, and every speech path goes through it.
+
+import ast as _san_ast  # noqa: E402
+import inspect  # noqa: E402
+import random as _san_random  # noqa: E402
+from pathlib import Path as _SanPath  # noqa: E402
+
+from core.tts import NeuralTTS, clean_for_speech  # noqa: E402
+
+_SAN_CASES = [
+    # money
+    ("$5.00", "5 dollars"),
+    ("Costs $5.50 today.", "Costs 5 dollars and 50 cents today."),
+    ("The total is $1,234.56.", "The total is 1,234 dollars and 56 cents."),
+    ("$1 and $2.5 million", "1 dollar and 2.5 million dollars"),
+    ("$5M budget", "5 million dollars budget"),
+    ("\u00a31.01", "1 pound and 1 penny"),
+    ("Price: 5 \u20ac", "Price: 5 euros"),
+    # percent and connectors
+    ("50% off", "50 percent off"),
+    ("R&D", "R and D"),
+    ("Tom &amp; Jerry", "Tom and Jerry"),
+    ("#3 item", "number 3 item"),
+    ("2 + 2 = 4", "2 plus 2 equals 4"),
+    ("3 * 4", "3 times 4"),
+    ("C# and F#", "C sharp and F sharp"),
+    # links
+    ("https://x.com/a?b=1 and https://y.org/c", "a link and"),
+    ("Visit www.example.com/page.", "Visit a link."),
+    ("![img](http://a/b.png) [docs](https://d.com/x)", "docs"),
+    # paths
+    ("C:\\Users\\me\\Documents\\report.pdf", "report"),
+    ('Path: "C:\\Program Files\\App\\app.exe"', 'Path: "app"'),
+    ("Saved to {desktop}\\notes.txt", "Saved to notes"),
+    ("~/projects/mist/README.md", "README"),
+    ("src/core/tts.py changed", "tts changed"),
+    # code
+    ("Run `npm i` now", "Run now"),
+    ("```\nx=1\n```", ""),
+    ("Here:\n```python\nprint('$x')\n```\nDone.", "Here: Done."),
+    ("x = foo(bar); y = [1, 2]; z = {a: $b}", ""),
+    ("Use --verbose flag", "Use verbose flag"),
+    ("A -> B", "A B"),
+    ("<b>bold</b> text", "bold text"),
+    # shell / PowerShell variables
+    ("$env:USERNAME is set", "is set"),
+    ("Set $name to %APPDATA%", "Set to"),
+    ("The value of ${HOME} is fine", "The value of is fine"),
+    # emoji
+    ("Hello \U0001F600 world \U0001F44D\U0001F3FD", "Hello world"),
+    ("\U0001F468\u200d\U0001F469\u200d\U0001F467 family", "family"),
+    ("Done \u2705", "Done"),
+    # markdown and lists
+    ("**Bold** _x_", "Bold x"),
+    ("# Title", "Title."),
+    ("- apples\n- pears", "apples. pears."),
+    ("> quoted text", "quoted text"),
+    ("| Name | Price |\n|---|---|\n| Tea | $3 |", "Name, Price. Tea, 3 dollars."),
+    ("see [1] and [2]", "see and"),
+    ("snake_case_name", "snake case name"),
+    # hashes, ids, long numbers
+    ("commit 9ebe9be done", "commit done"),
+    ("id 123e4567-e89b-12d3-a456-426614174000", "id"),
+    ("Call 5551234567 now", "Call now"),
+    ("Token sk-abc123def456ghi789jkl012mno ok", "Token ok"),
+    # lone symbols
+    ("this\\that and a/b", "this that and a b"),
+    ("@user hi", "user hi"),
+    ("~5 minutes", "5 minutes"),
+    # nothing speakable
+    ("$", ""), ("***", ""), ("---", ""), ("   ", ""), ("", ""), (None, ""),
+]
+
+_SAN_UNCHANGED = [
+    "I opened Notepad, typed your note, and saved it.",
+    "Version 3.13.1 on 2026-12-14 at 10:30.",
+    "e.g. this (see above).",
+    'He said "hi" \u2014 then left\u2026',
+    "It is 20\u00b0C.",
+    "Caf\u00e9 cr\u00e8me \u00e0 Z\u00fcrich, na\u00efve r\u00e9sum\u00e9.",
+    "\u041f\u0440\u0438\u0432\u0435\u0442, \u043a\u0430\u043a \u0434\u0435\u043b\u0430?",
+    "\u6771\u4eac\u306f\u6674\u308c\u3067\u3059\u3002",
+    "Bonjour !",
+    "\u00bfD\u00f3nde est\u00e1? \u00a1Aqu\u00ed!",
+    "\u0645\u0631\u062d\u0628\u0627 \u0628\u0627\u0644\u0639\u0627\u0644\u0645",
+    "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e",
+    "Email me at a@b.com or call 555-123-4567.",
+    "The score was 3/4 on 12/14/2026.",
+    "A state-of-the-art approach.",
+]
+
+_SAN_SYMBOL_NAMES = re.compile(r"(?i)dollar ?sign|back ?slash|\bslash\b|asterisk|underscore|"
+                               r"backtick|ampersand|percent sign|\bhash\b|\btilde\b|\bpipe\b")
+
+
+@pytest.mark.parametrize("text, expected", _SAN_CASES)
+def test_clean_for_speech_examples(text, expected):
+    assert clean_for_speech(text) == expected
+
+
+@pytest.mark.parametrize("text", _SAN_UNCHANGED)
+def test_clean_for_speech_leaves_plain_sentences_alone(text):
+    assert clean_for_speech(text) == text
+
+
+def test_clean_for_speech_collapses_whitespace_only_in_plain_text():
+    assert clean_for_speech("  Hello   there.\n\nHow are you?  ") == "Hello there. How are you?"
+
+
+def test_clean_for_speech_says_a_link_once_per_message():
+    out = clean_for_speech("Open https://a.com/x then https://b.com/y and https://c.com/z.")
+    assert out.count("a link") == 1 and "http" not in out
+
+
+def test_clean_for_speech_never_speaks_a_symbol_or_its_name():
+    noisy = [text for text, _ in _SAN_CASES if text] + [
+        "Total: $12.99 + tax = $14.03 (8% of #2) & more \\ / * _ ^ | ~ { } [ ] < > = $",
+        "PS> Get-ChildItem $env:TEMP | Where {$_.Length -gt 1MB} > out.txt",
+    ]
+    for text in noisy:
+        out = clean_for_speech(text)
+        assert not set(out) & set("$\\*_#^`|~{}[]<>=+%&"), (text, out)
+        assert not _SAN_SYMBOL_NAMES.search(out), (text, out)
+
+
+def test_clean_for_speech_is_idempotent():
+    rng = _san_random.Random(7)
+    alphabet = list("ab1 .,$%&#*_/\\`~|{}[]<>=+-:;!?\"'()@\n") + ["\u00e9", "\U0001F600", "\u200d",
+                                                                        "https://x.com/a ", "C:\\x\\y.txt "]
+    samples = [t for t, _ in _SAN_CASES if t] + _SAN_UNCHANGED + [
+        "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 80))) for _ in range(400)]
+    for text in samples:
+        once = clean_for_speech(text)
+        assert clean_for_speech(once) == once, repr(text)
+
+
+def test_clean_for_speech_is_fast_on_pathological_input():
+    for text in ["$" * 200000, "`" * 100000, "[" * 50000 + "](" * 50000, "-" * 100000 + ">",
+                 "a1" * 100000, "/a" * 100000, "\\a" * 100000, "http://" + "a." * 50000,
+                 "\U0001F600\u200d" * 50000, "$(" * 50000, "#" * 100000, "1," * 100000, "x." * 100000]:
+        t0 = time.perf_counter()
+        clean_for_speech(text)
+        assert time.perf_counter() - t0 < 1.0, repr(text[:8])
+
+
+def _san_engine():
+    eng = NeuralTTS.__new__(NeuralTTS)
+    eng._cv = threading.Condition()
+    eng._q = __import__("queue").Queue()
+    eng._generation = eng._outstanding = eng._seq = 0
+    return eng
+
+
+def test_the_engine_cleans_every_line_for_both_voices():
+    eng = _san_engine()
+    eng.say("It costs $5.00 at https://shop.com/x")
+    eng.say_narration("Reading C:\\Users\\me\\notes.txt")
+    eng.say("`$env:PATH`")                                # nothing speakable: not queued
+    queued = [item[1] for item in list(eng._q.queue)]
+    assert queued == ["It costs 5 dollars at a link", "Reading notes"]
+    assert eng._outstanding == 2
+
+
+@pytest.mark.parametrize("level", ["brief", "normal", "full"])
+def test_api_speech_and_subtitle_are_the_same_cleaned_line(monkeypatch, level):
+    api, _ = _narr_api(monkeypatch, level)
+    shown = []
+    api._show_subtitle = shown.append
+    api._reset_narration()
+    api.speak("Delete **$HOME\\old**? It costs $5.00 (50%).")
+    api.speak_narration("Searching for `rm -rf` & more", major=True)
+    spoken = api.tts.said("say") + api.tts.said("narr")
+    assert spoken and shown == spoken
+    for line in spoken:
+        assert clean_for_speech(line) == line
+        assert not set(line) & set("$*`%&\\")
+
+
+def test_api_speak_says_nothing_when_nothing_is_speakable(monkeypatch):
+    api, _ = _narr_api(monkeypatch, "full")
+    shown = []
+    api._show_subtitle = shown.append
+    api.speak("```\nx = 1\n```")
+    assert api.tts.said("say") == [] and shown == []
+
+
+_SAN_ROOT = _SanPath(__file__).resolve().parent.parent
+# (file, function) pairs allowed to hand text to a voice engine directly.
+_SAN_ENGINE_CALLERS = {("core/tts.py", "_synth"), ("core/tts.py", "_fallback"),
+                       ("core/api.py", "speak"), ("core/api.py", "speak_narration")}
+_SAN_ENGINE_ATTRS = {"say", "say_narration", "runAndWait", "Communicate", "speak_text"}
+
+
+def _san_engine_calls(path):
+    """(function name, what) for every voice-engine call in one file: a
+    method call named like an engine's (say, say_narration, runAndWait,
+    Communicate), a getattr that fetches one, and a bare-name call in a
+    function that did such a getattr (say = getattr(tts, "say_narration"))."""
+    tree = _san_ast.parse(path.read_text(encoding="utf-8"))
+    found, bare, fetched = [], [], set()
+
+    def walk(node, fn):
+        for child in _san_ast.iter_child_nodes(node):
+            name = child.name if isinstance(child, (_san_ast.FunctionDef,
+                                                    _san_ast.AsyncFunctionDef)) else fn
+            if isinstance(child, _san_ast.Call):
+                f = child.func
+                if isinstance(f, _san_ast.Attribute) and f.attr in _SAN_ENGINE_ATTRS:
+                    found.append((fn, f.attr))
+                elif isinstance(f, _san_ast.Name) and f.id == "getattr":
+                    if any(isinstance(a, _san_ast.Constant) and a.value in _SAN_ENGINE_ATTRS
+                           for a in child.args):
+                        found.append((fn, "getattr"))
+                        fetched.add(fn)
+                elif isinstance(f, _san_ast.Name):
+                    bare.append((fn, f.id))
+            walk(child, name)
+    walk(tree, "")
+    return found + [(fn, what) for fn, what in bare if fn in fetched]
+
+
+def test_no_voice_call_can_skip_the_sanitizer():
+    files = [p for d in ("core", "ui", "tools") for p in (_SAN_ROOT / d).rglob("*.py")]
+    files.append(_SAN_ROOT / "assistant.py")
+    bad = []
+    for path in files:
+        rel = path.relative_to(_SAN_ROOT).as_posix()
+        for fn, what in _san_engine_calls(path):
+            if (rel, fn) not in _SAN_ENGINE_CALLERS:
+                bad.append(f"{rel}:{fn} {what}")
+    assert bad == []
+    # The four doors clean first: the engine's queue entries and Api's speech.
+    assert "clean_for_speech(text)" in inspect.getsource(NeuralTTS.say)
+    assert "clean_for_speech(text)" in inspect.getsource(NeuralTTS.say_narration)
+    assert "_clean_spoken(" in inspect.getsource(Api.speak)
+    assert "_clean_spoken(" in inspect.getsource(Api.speak_narration)
+    assert "clean_for_speech(" in inspect.getsource(Api._clean_spoken)
+    # Only say/say_narration put text on the engine's queue.
+    src = (_SAN_ROOT / "core" / "tts.py").read_text(encoding="utf-8")
+    assert src.count("self._q.put(") == 2
+
+
+def test_the_sanitizer_never_touches_chat_or_answer_text():
+    users = []
+    for d in ("core", "ui"):
+        for path in (_SAN_ROOT / d).rglob("*.py"):
+            if "clean_for_speech" in path.read_text(encoding="utf-8"):
+                users.append(path.relative_to(_SAN_ROOT).as_posix())
+    assert sorted(users) == ["core/api.py", "core/tts.py"]
+    api_src = (_SAN_ROOT / "core" / "api.py").read_text(encoding="utf-8")
+    assert api_src.count("clean_for_speech(") == 1        # only inside _clean_spoken
+

@@ -17,6 +17,7 @@
 #   9. NOISE RECALIBRATION POLICY
 #   10. SPOKEN ANSWER BUDGET
 #   11. NARRATION BUDGET
+#   12. SPEECH SANITIZER
 # ============================================================
 
 """
@@ -264,9 +265,12 @@ class NeuralTTS:
         """Queue `text`. With interrupt=True, everything queued is dropped and
         the current utterance is cut off first. Note the ordering: interrupt
         is honoured even when `text` is empty, so say("", interrupt=True)
-        is a valid "shut up" call (it used to be a silent no-op)."""
+        is a valid "shut up" call (it used to be a silent no-op). The text
+        is cleaned for the voice first (clean_for_speech), for edge-tts and
+        the pyttsx3 fallback alike."""
         if interrupt:
             self.interrupt()
+        text = clean_for_speech(text)
         if not text:
             return
         with self._cv:
@@ -276,7 +280,9 @@ class NeuralTTS:
 
     def say_narration(self, text):
         """Queue ``text`` as narration: spoken like say(), but dropped (or
-        cut off mid-word) by the next cut_narration()."""
+        cut off mid-word) by the next cut_narration(). Cleaned for the voice
+        first, like say()."""
+        text = clean_for_speech(text)
         if not text:
             return
         with self._cv:
@@ -1022,3 +1028,236 @@ class NarrationGate:
         if start:
             self._started = True
         return said, "said"
+
+
+# ============================================================
+# SPEECH SANITIZER
+# ============================================================
+# The last step before text reaches a voice: NeuralTTS.say/say_narration (so
+# edge-tts and the pyttsx3 fallback alike), and first in Api.speak /
+# speak_narration so the subtitle shows exactly what is said. The chat and
+# the answer card never pass through it. General rules, no phrase lists:
+#   dropped   markdown markers, list bullets, code blocks and inline code,
+#             code-dense lines, HTML tags, emoji, citation marks [n], shell /
+#             PowerShell variables, UUIDs, hashes, long hex / digit strings,
+#             long letter+digit tokens; every link after the first,
+#   replaced  the first link -> "a link", a path -> its file or folder name,
+#             $5.00 -> 5 dollars, 50% -> 50 percent, & -> and, #3 -> number 3,
+#             2 + 2 = 4 -> 2 plus 2 equals 4, C# -> C sharp,
+#   dropped   every other lone symbol (never read by its name).
+# Letters, digits and ordinary punctuation of any language pass unchanged; a
+# text with nothing to clean only has its whitespace collapsed. Every pattern
+# is bounded or anchored (no nested open repeats), the input is capped at
+# CLEAN_MAX_CHARS, and clean_for_speech(clean_for_speech(x)) == clean_for_speech(x).
+
+import unicodedata as _ud
+
+CLEAN_MAX_CHARS = 20000            # nobody listens past this; keeps the work bounded
+LINK_WORDS = "a link"              # said for the first link of a message
+CODE_LINE_MIN_SYMBOLS = 4          # a line with this many code symbols ...
+CODE_LINE_MIN_SHARE = 0.10         # ... making up this share of it is code: dropped
+LONG_DIGITS = 9                    # an unbroken digit run this long is an id
+HEX_MIN = 7                        # a hex run (letters and digits) this long is a hash
+LONG_TOKEN = 20                    # a letter+digit token this long is an id / key
+
+_CURRENCY = {"$": ("dollar", "dollars", "cent", "cents"),
+             "\u20ac": ("euro", "euros", "cent", "cents"),
+             "\u00a3": ("pound", "pounds", "penny", "pence"),
+             "\u00a5": ("yen", "yen", "", "")}
+_SCALE = {"k": "thousand", "m": "million", "b": "billion", "bn": "billion",
+          "thousand": "thousand", "million": "million", "billion": "billion",
+          "trillion": "trillion"}
+_MATH_WORDS = {"+": "plus", "=": "equals", "*": "times", "\u00d7": "times",
+               "\u00f7": "divided by", "<": "less than", ">": "greater than",
+               "\u2264": "at most", "\u2265": "at least"}
+_KEEP_SYMBOLS = "\u00b0"           # degrees: voices say it well
+_DROP_PUNCT = "\u2022\u25e6\u25aa\u2023\u2043\u00b6\u2020\u2021"   # bullets, pilcrow, daggers
+
+_FENCE_RX = _re.compile(r"(?:```|~~~).*?(?:```|~~~|\Z)", _re.S)
+_INLINE_CODE_RX = _re.compile(r"`[^`\n]*`")
+_TAG_RX = _re.compile(r"</?[A-Za-z][^<>\n]{0,200}>")
+_MD_IMAGE_RX = _re.compile(r"!\[[^\]\n]{0,200}\]\([^)\s]{0,500}\)")
+_MD_LINK_RX = _re.compile(r"\[([^\]\n]{1,200})\]\([^)\s]{0,500}\)")
+_CITE_RX = _re.compile(r"\[\d{1,3}(?:\s?[,\u2013-]\s?\d{1,3}){0,5}\]")
+_LINE_QUOTE_RX = _re.compile(r"^\s{0,3}(?:>\s?){1,6}")
+_LINE_HEAD_RX = _re.compile(r"^\s{0,3}#{1,6}\s+")
+_LINE_BULLET_RX = _re.compile(r"^\s*[-*+\u2022\u25e6\u25aa\u2023\u2043\u00b7]\s+")
+_LINK_RX = _re.compile(r"(?i)\b(?:[a-z][a-z0-9+.-]{1,15}://|www\.)[^\s<>\"'`]+"
+                       r"|(?<![\w@.-])(?:[a-z0-9-]+\.)+(?:com|org|net|io|dev|edu|gov|co|ai|app|"
+                       r"me|uk|de|tv|be)/[^\s<>\"'`]*")
+_REL_PATH_RX = _re.compile(r"(?i)(?<![\w./\\:-])(?:[\w.-]+[\\/])+[\w.-]*\.[a-z][a-z0-9]{0,4}\b")
+_SHELL_VAR_RX = _re.compile(r"(?i)\$env:[a-z_]\w*|\$\{[^}\s]{1,64}\}|\$\([^)\n]{0,200}\)"
+                            r"|\$[a-z_]\w*(?::[a-z_]\w*)?|%[a-z_]\w*%")
+_CODE_CHAR_RX = _re.compile(r"[{}\[\]<>=;|\\`^~]|\$(?![\d\s])")
+_ARROW_RX = _re.compile(r"-+>|=+>|<-+|<=+(?![\d\s])")
+_MONEY_RX = _re.compile(r"(?i)([$\u20ac\u00a3\u00a5])\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?(?![\d.]\d)"
+                        r"(?:\s?(bn|k|m|b|thousand|million|billion|trillion)\b)?")
+_MONEY_AFTER_RX = _re.compile(r"(\d(?:[\d,.]{0,20}\d)?)\s?([$\u20ac\u00a3\u00a5])(?!\w)")
+_PERCENT_RX = _re.compile(r"(\d)\s?%")
+_UUID_RX = _re.compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+_HEX_RX = _re.compile(r"(?i)\b(?:0x)?(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{%d,}\b" % HEX_MIN)
+_DIGITS_RX = _re.compile(r"\b\d{%d,}\b" % LONG_DIGITS)
+_TOKEN_RX = _re.compile(r"\b(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{%d,}" % LONG_TOKEN)
+_EMOJI = (r"\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u2300-\u23FF\u2190-\u21FF"
+          r"\u25A0-\u25FF")
+_EMOJI_MOD = r"\ufe0e\ufe0f\U0001F3FB-\U0001F3FF\U000E0020-\U000E007F"
+_KEYCAP_RX = _re.compile(r"([0-9#*])\ufe0f?\u20e3")
+_EMOJI_RX = _re.compile("[" + _EMOJI + "][" + _EMOJI_MOD + "]*(?:\u200d[" + _EMOJI + "]["
+                        + _EMOJI_MOD + "]*)*")
+_INVISIBLE_RX = _re.compile("[\u200b\u00ad\ufeff\u2060\ufe0e\ufe0f\U000E0020-\U000E007F"
+                            "\x00-\x08\x0b-\x1f\x7f]")
+_AMP_RX = _re.compile(r"\s*&(?:amp;)?\s*")
+_NUMBER_SIGN_RX = _re.compile(r"#\s?(?=\d)")
+_SHARP_RX = _re.compile(r"(?<=\b[A-Ga-g])#(?![\w#])")
+_MATH_RX = _re.compile("(\\d)\\s?([+=*\u00d7\u00f7<>\u2264\u2265])\\s?(?=-?\\d)")
+_FLAG_RX = _re.compile(r"(?<![\w-])--(?=[A-Za-z])")
+_LONE_RX = _re.compile(r"[\\*_#^`|~{}\[\]<>=+$%&]|(?<!\d)/|/(?!\d)|(?<!\w)@|@(?!\w)")
+_EMPTY_PARENS_RX = _re.compile(r"[(\[]\s*[)\]]")
+_SPACE_PUNCT_RX = _re.compile(r"\s+([.,;:!?)])")
+_OPEN_SPACE_RX = _re.compile(r"\(\s+")
+_PUNCT_RUN_RX = _re.compile(r"([,;:])(?:\s*[,;:])+")
+_COMMA_STOP_RX = _re.compile(r"[,;:]\s*(?=[.!?])")
+_STOP_COMMA_RX = _re.compile(r"([.!?])\s*[,;:]+")
+_LEAD_PUNCT_RX = _re.compile(r"^[\s,;:.!?)-]+")
+
+
+# -- money and connectors in words --------------------------------------------
+
+def _money_words(m):
+    """One "$5.50" / "\u00a33 million" match in words: "5 dollars and 50 cents"."""
+    one, many, cent, cents = _CURRENCY[m.group(1)]
+    whole, frac, scale = m.group(2), m.group(3) or "", (m.group(4) or "").lower()
+    if scale:
+        amount = whole + ("." + frac if frac and int(frac) else "")
+        return f"{amount} {_SCALE[scale]} {many}"
+    out = f"{whole} {one if whole == '1' else many}"
+    frac = (frac + "0")[:2] if frac else ""
+    if frac and int(frac) and cent:
+        out += f" and {int(frac)} {cent if int(frac) == 1 else cents}"
+    return out
+
+
+def _money_after_words(m):
+    """A number followed by its currency sign ("5 \u20ac"): "5 euros"."""
+    one, many = _CURRENCY[m.group(2)][:2]
+    return f"{m.group(1)} {one if m.group(1) == '1' else many}"
+
+
+def _math_words(m):
+    """An operator between two numbers in words: "2+2" -> "2 plus 2 "."""
+    return f"{m.group(1)} {_MATH_WORDS[m.group(2)]} "
+
+
+# -- one line ------------------------------------------------------------------
+
+def _is_code_line(line):
+    """True when a line is dense with code symbols (braces, =, ;, $var ...)."""
+    found = len(_CODE_CHAR_RX.findall(line))
+    if found < CODE_LINE_MIN_SYMBOLS:
+        return False
+    size = len(line) - line.count(" ")
+    return size > 0 and found / size >= CODE_LINE_MIN_SHARE
+
+
+def _drop_symbols(text):
+    """Emoji, invisible marks and every symbol (Unicode S*) but the kept ones
+    become spaces; ordinary punctuation and letters of any script stay."""
+    text = _KEYCAP_RX.sub(r"\1", text)
+    text = _EMOJI_RX.sub(" ", text)
+    text = _INVISIBLE_RX.sub("", text)
+    if text.isascii():
+        return text
+    return "".join(" " if (c in _DROP_PUNCT or (_ud.category(c)[0] == "S"
+                                                 and c not in _KEEP_SYMBOLS))
+                   else c for c in text)
+
+
+def _clean_line(line, links):
+    """One line cleaned for speech; ``links`` (a one-item list) counts the
+    links already replaced in this message. Returns (text, is_block_item)."""
+    block = False
+    line = _LINE_QUOTE_RX.sub("", line)
+    for rx in (_LINE_HEAD_RX, _LINE_BULLET_RX):
+        if rx.match(line):
+            line, block = rx.sub("", line, count=1), True
+    if line.lstrip().startswith("|"):
+        cells = line.strip().strip("|").split("|")          # a table row: its cells
+        line, block = ", ".join(x.strip() for x in cells if x.strip()), True
+    line = _INLINE_CODE_RX.sub(" ", line)
+    line = _TAG_RX.sub(" ", line)
+    line = _MD_IMAGE_RX.sub(" ", line)
+    line = _MD_LINK_RX.sub(r"\1", line)
+    line = _CITE_RX.sub(" ", line)
+
+    def _link(m):
+        url = m.group(0)
+        tail = url[len(url.rstrip(".,;:!?)]")):]
+        links[0] += 1
+        return (LINK_WORDS if links[0] == 1 else "") + tail
+    line = _LINK_RX.sub(_link, line)
+    line = _QUOTED_PATH_RX.sub(lambda m: _file_name(m.group(0)), line)
+    line = _SPEAK_PATH_RX.sub(lambda m: _file_name(m.group(0)), line)
+    line = _REL_PATH_RX.sub(lambda m: _file_name(m.group(0)), line)
+    if _is_code_line(line):
+        return "", block
+    line = _SHELL_VAR_RX.sub(" ", line)
+    line = _MONEY_RX.sub(_money_words, line)
+    line = _MONEY_AFTER_RX.sub(_money_after_words, line)
+    line = _PERCENT_RX.sub(r"\1 percent", line)
+    line = _UUID_RX.sub(" ", line)
+    line = _HEX_RX.sub(" ", line)
+    line = _DIGITS_RX.sub(" ", line)
+    line = _TOKEN_RX.sub(" ", line)
+    line = _ARROW_RX.sub(" ", line)
+    line = _AMP_RX.sub(" and ", line)
+    line = _SHARP_RX.sub(" sharp", line)
+    line = _NUMBER_SIGN_RX.sub("number ", line)
+    line = _MATH_RX.sub(_math_words, line)
+    line = _FLAG_RX.sub("", line)
+    line = _drop_symbols(line)
+    line = _LONE_RX.sub(" ", line)
+    line = _EMPTY_PARENS_RX.sub(" ", line)
+    line = " ".join(line.split())
+    if not any(c.isalnum() for c in line):
+        return "", block
+    return line, block
+
+
+def _tidy(text):
+    """Punctuation left orphaned by what was dropped ("word , ." -> "word.")."""
+    text = _SPACE_PUNCT_RX.sub(r"\1", text)
+    text = _OPEN_SPACE_RX.sub("(", text)
+    text = _PUNCT_RUN_RX.sub(r"\1", text)
+    text = _COMMA_STOP_RX.sub("", text)
+    text = _STOP_COMMA_RX.sub(r"\1", text)
+    text = _LEAD_PUNCT_RX.sub("", text)
+    return " ".join(text.split())
+
+
+# Clean one message for the voice (see SPEECH SANITIZER above).
+def clean_for_speech(text):
+    """``text`` as it should be SPOKEN: markdown, code, emoji, links, paths,
+    shell variables, hashes and lone symbols dropped or put into words (see
+    SPEECH SANITIZER). "" when nothing speakable remains. Pure and
+    idempotent; ordinary sentences in any language come back unchanged
+    (whitespace collapsed)."""
+    text = str(text or "")
+    if not text.strip():
+        return ""
+    if len(text) > CLEAN_MAX_CHARS:
+        text = text[:CLEAN_MAX_CHARS].rsplit(None, 1)[0]
+    plain = " ".join(text.split())
+    text = _FENCE_RX.sub("\n", text)
+    links, parts = [0], []
+    for raw in text.splitlines():
+        line, block = _clean_line(raw, links)
+        if not line:
+            continue
+        if block and line[-1].isalnum():
+            line += "."                       # a list item / heading ends like a sentence
+        parts.append(line)
+    out = " ".join(parts)
+    if out == plain:
+        return out                            # nothing was cleaned: leave it exactly
+    out = _tidy(out)
+    return out if any(c.isalnum() for c in out) else ""

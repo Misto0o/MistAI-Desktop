@@ -43,6 +43,7 @@
 #   36. NEVER-READ WEBSITES (LIVE FIXTURE)
 #   37. HEADLESS BACKGROUND BROWSER
 #   38. SENSITIVE FIELDS (LIVE FIXTURE)
+#   39. BACKGROUND RESEARCH FETCHING
 # ============================================================
 
 """browser_search engines and fallback, search/process matching and timing."""
@@ -433,13 +434,13 @@ def test_navigate_marks_a_block_page_and_suggests_browser_search():
 
 def test_navigate_to_a_normal_page_is_untouched():
     api = _block_fallback_api([("https://example.org/", "Example", "Hello world")])
-    api.speech_level = lambda: "full"            # Full: the status line, URL and all, as before
+    api.speech_level = lambda: "full"            # Full: the status line, but never a raw link
     assert Api._act_browser_navigate(api, "example.org") is True
     assert api.last_result_text == (
         "Navigated to https://example.org/ (Example). PAGE TEXT (already read -- do NOT "
         "navigate again; use browser_get_text with a selector only if you need more): "
         "Hello world")
-    assert api.spoken == ["Navigating to https://example.org/"]
+    assert api.spoken == ["Navigating to a link"]
 
 
 def test_navigate_and_search_status_lines_follow_the_speech_level():
@@ -3727,3 +3728,317 @@ def test_live_press_key_refuses_text_keys_into_a_sensitive_field(live):
     live._call(lambda: live._page.focus("#u"))
     assert Api._act_browser_press_key(api, "k") is True
     assert live._call(lambda: live._page.input_value("#u")) == "k"
+
+
+# ============================================================
+# BACKGROUND RESEARCH FETCHING
+# ============================================================
+
+# core/research.py: fetch_page_text over plain HTTPS (fake responses, fake
+# DNS), one URL check for every request and redirect hop (no private,
+# loopback or link-local addresses, no credentials, http/https only, never
+# a never-read website), size and text caps, TLS errors reported and never
+# bypassed, and the headless escalation for pages that need JavaScript.
+
+import requests as _rq_requests
+from core import research as _rs
+
+_RS_PUBLIC = ["93.184.216.34"]
+
+
+# A fake streamed response
+class _RsResp:
+    def __init__(self, status=200, headers=None, chunks=(b"",), ctype="text/html; charset=utf-8"):
+        self.status_code = status
+        self.headers = dict(headers or {})
+        if ctype and "Content-Type" not in self.headers:
+            self.headers["Content-Type"] = ctype
+        self._chunks = list(chunks)
+        self.read_chunks = 0
+        self.closed = False
+
+    def iter_content(self, size):
+        for c in self._chunks:
+            self.read_chunks += 1
+            if isinstance(c, Exception):
+                raise c
+            yield c
+
+    def close(self):
+        self.closed = True
+
+
+# A fake requests.get: replies in order, records each call
+def _rs_get(replies, calls):
+    replies = list(replies)
+
+    def get(url, **kw):
+        calls.append((url, kw))
+        r = replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    return get
+
+
+# A fake DNS: host -> addresses (public unless listed)
+def _rs_dns(table=None):
+    table = dict(table or {})
+    return lambda host, port: table.get(host, _RS_PUBLIC)
+
+
+_RS_PAGE = (b"<html><head><title>Mic guide</title><style>.x{color:red}</style>"
+            b"<script>var secret = 'js code';</script></head><body><nav>Home | About</nav>"
+            b"<main><h1>Best mics</h1><p>The   Acme   M1 is\n\n a good budget pick.</p>"
+            + b"<p>" + b"More words here. " * 40 + b"</p>"
+            b"</main><footer>Copyright footer</footer></body></html>")
+
+
+def test_fetch_page_text_reads_clean_text_with_an_honest_client(capsys):
+    calls = []
+    out = _rs.fetch_page_text("https://example.com/mics", get=_rs_get([_RsResp(chunks=[_RS_PAGE])], calls),
+                              resolve=_rs_dns())
+    assert out["ok"] and out["url"] == "https://example.com/mics" and out["title"] == "Mic guide"
+    assert "The Acme M1 is a good budget pick." in out["text"]
+    for gone in ("js code", "color:red", "Home | About", "Copyright footer"):
+        assert gone not in out["text"]
+    url, kw = calls[0]
+    assert kw["allow_redirects"] is False and kw["stream"] is True
+    assert "MistAI/" in kw["headers"]["User-Agent"] and "Mozilla" not in kw["headers"]["User-Agent"]
+    assert kw["timeout"] == (_rs.CONNECT_TIMEOUT_S, _rs.READ_TIMEOUT_S)
+    assert "verify" not in kw                       # requests' default: TLS verified
+    assert "example.com" not in capsys.readouterr().out
+
+
+def test_fetch_page_text_caps_the_text_and_plain_text_pages():
+    calls = []
+    big = b"<html><body><p>" + b"word " * 5000 + b"</p></body></html>"
+    out = _rs.fetch_page_text("https://example.com/", get=_rs_get([_RsResp(chunks=[big])], calls),
+                              resolve=_rs_dns())
+    assert out["ok"] and len(out["text"]) == _rs.PAGE_TEXT_MAX
+    plain = _RsResp(chunks=[b"just   plain\ntext"], ctype="text/plain")
+    out = _rs.fetch_page_text("https://example.com/a.txt", get=_rs_get([plain], []), resolve=_rs_dns())
+    assert out["ok"] and out["text"] == "just plain text"
+
+
+def test_fetch_page_text_stops_reading_at_the_size_cap():
+    chunk = b"<p>" + b"a" * 99_993 + b"</p>"           # 100,000 bytes a chunk
+    resp = _RsResp(chunks=[chunk] * 40)                 # 4 MB offered
+    out = _rs.fetch_page_text("https://example.com/", get=_rs_get([resp], []), resolve=_rs_dns())
+    assert out["ok"] and out["truncated"] is True
+    assert resp.read_chunks == _rs.MAX_PAGE_BYTES // len(chunk)    # nothing read past the cap
+    assert resp.closed
+
+
+@pytest.mark.parametrize("target, dns", [
+    ("http://10.0.0.5/admin", {}),
+    ("http://127.0.0.1:8080/", {}),
+    ("http://169.254.169.254/latest/meta-data", {}),
+    ("http://[::1]/", {}),
+    ("http://localhost/", {}),
+    ("https://internal.example/", {"internal.example": ["192.168.1.20"]}),
+    ("https://mixed.example/", {"mixed.example": ["93.184.216.34", "10.1.2.3"]}),
+])
+def test_a_redirect_to_a_private_address_is_refused_before_it_is_requested(target, dns):
+    calls = []
+    first = _RsResp(status=302, headers={"Location": target})
+    out = _rs.fetch_page_text("https://example.com/go", get=_rs_get([first], calls), resolve=_rs_dns(dns))
+    assert not out["ok"] and out["reason"] in ("private-address", "localhost")
+    assert [c[0] for c in calls] == ["https://example.com/go"]     # the private hop never sent
+
+
+def test_every_redirect_hop_is_checked_and_capped():
+    calls = []
+    hops = [_RsResp(status=301, headers={"Location": f"/step{i}"}) for i in range(3)]
+    ok = _rs.fetch_page_text("https://example.com/", resolve=_rs_dns(),
+                             get=_rs_get(hops + [_RsResp(chunks=[_RS_PAGE])], calls))
+    assert ok["ok"] and ok["url"] == "https://example.com/step2" and ok["hops"] == 3
+    calls = []
+    hops = [_RsResp(status=302, headers={"Location": f"/s{i}"}) for i in range(4)]
+    out = _rs.fetch_page_text("https://example.com/", resolve=_rs_dns(), get=_rs_get(hops, calls))
+    assert not out["ok"] and out["reason"] == "too-many-redirects" and len(calls) == 4
+
+
+def test_a_never_read_website_is_refused_directly_and_via_a_redirect():
+    config.set_never_read_sites(["wikipedia.org"])
+    try:
+        calls = []
+        out = _rs.fetch_page_text("https://en.wikipedia.org/wiki/Mic", get=_rs_get([], calls),
+                                  resolve=_rs_dns())
+        assert not out["ok"] and out["reason"] == "never-read" and calls == []
+        hop = _RsResp(status=302, headers={"Location": "https://wikipedia.org/x"})
+        out = _rs.fetch_page_text("https://example.com/", get=_rs_get([hop], calls), resolve=_rs_dns())
+        assert not out["ok"] and out["reason"] == "never-read" and len(calls) == 1
+        assert _rs.url_problem("https://de.wikipedia.org/", resolve=False) == "never-read"
+    finally:
+        config.set_never_read_sites([])
+
+
+@pytest.mark.parametrize("url, label", [
+    ("ftp://example.com/file", "scheme"), ("file:///C:/secret.txt", "scheme"),
+    ("javascript:alert(1)", "scheme"), ("data:text/html,hi", "scheme"),
+    ("https://user:pw@example.com/", "credentials"), ("https://@example.com/", "credentials"),
+    ("https:///nohost", "no-host"), ("http://0.0.0.0/", "private-address"),
+    ("http://[::ffff:127.0.0.1]/", "private-address"), ("http://100.64.0.1/", "private-address"),
+    ("https://example.com/", ""),
+])
+def test_url_problem_labels(url, label):
+    assert _rs.url_problem(url, resolve=_rs_dns()) == label
+
+
+def test_bad_schemes_never_reach_the_network():
+    calls = []
+    for url in ("ftp://example.com/", "file:///etc/passwd", "gopher://x/"):
+        assert _rs.fetch_page_text(url, get=_rs_get([], calls), resolve=_rs_dns())["reason"] == "scheme"
+    assert calls == []
+    out = _rs.fetch_page_text("https://example.com/", resolve=_rs_dns(),
+                              get=_rs_get([_RsResp(chunks=[b"%PDF"], ctype="application/pdf")], []))
+    assert not out["ok"] and out["reason"] == "content-type"
+
+
+@pytest.mark.parametrize("exc, label", [
+    (_rq_requests.exceptions.ConnectTimeout("slow"), "timeout"),
+    (_rq_requests.exceptions.ReadTimeout("slow"), "timeout"),
+    (_rq_requests.exceptions.ConnectionError("down"), "network"),
+])
+def test_timeouts_and_network_errors_are_labelled(exc, label):
+    out = _rs.fetch_page_text("https://example.com/", get=_rs_get([exc], []), resolve=_rs_dns())
+    assert not out["ok"] and out["reason"] == label
+
+
+def test_a_read_that_drips_past_the_budget_is_a_timeout():
+    ticks = iter([0.0, 0.0, 0.0, 100.0, 100.0, 100.0])
+    resp = _RsResp(chunks=[b"<p>a</p>"] * 5)
+    out = _rs.fetch_page_text("https://example.com/", get=_rs_get([resp], []), resolve=_rs_dns(),
+                              clock=lambda: next(ticks, 100.0))
+    assert not out["ok"] and out["reason"] == "timeout"
+
+
+def test_a_tls_error_is_reported_and_never_retried_without_verification():
+    calls = []
+    out = _rs.fetch_page_text("https://example.com/", resolve=_rs_dns(),
+                              get=_rs_get([_rq_requests.exceptions.SSLError("bad cert")], calls))
+    assert not out["ok"] and out["reason"] == "tls" and len(calls) == 1
+    assert all(kw.get("verify", True) is not False for _u, kw in calls)
+    src = inspect.getsource(_rs)
+    assert "verify=False" not in src and "verify = False" not in src
+    assert "urllib3.disable_warnings" not in src
+
+
+def test_cancel_stops_a_page_read_between_chunks():
+    flag = {"stop": False}
+    resp = _RsResp(chunks=[b"<p>a</p>"] * 10)
+    orig = resp.iter_content
+
+    def chunks(size):
+        for i, c in enumerate(orig(size)):
+            if i == 2:
+                flag["stop"] = True
+            yield c
+    resp.iter_content = chunks
+    out = _rs.fetch_page_text("https://example.com/", get=_rs_get([resp], []), resolve=_rs_dns(),
+                              stop=lambda: flag["stop"])
+    assert not out["ok"] and out["reason"] == "cancelled" and resp.read_chunks <= 4
+
+
+def _rs_short_fetch(url="https://app.example/p", text="Loading..."):
+    return lambda u, resolve=None, stop=None: {"ok": True, "url": url, "title": "App", "text": text,
+                                               "reason": "", "hops": 0, "status": 200,
+                                               "truncated": False}
+
+
+def test_a_js_empty_page_is_read_with_the_headless_browser():
+    seen = []
+
+    def headless(url, stop):
+        seen.append(url)
+        return {"ok": True, "url": url, "title": "App", "text": "Rendered article text. " * 20}
+
+    out = _rs.read_page("https://app.example/start", fetch=_rs_short_fetch(), headless=headless,
+                        resolve=_rs_dns())
+    assert out["ok"] and out["via"] == "headless" and seen == ["https://app.example/p"]
+    assert out["text"].startswith("Rendered article text.")
+    long_text = "Real server text. " * 40
+    out = _rs.read_page("https://a.example/", fetch=_rs_short_fetch(text=long_text),
+                        headless=lambda *a: pytest.fail("headless not needed"), resolve=_rs_dns())
+    assert out["ok"] and out["via"] == "http"
+
+
+def test_no_headless_browser_skips_the_js_page_with_a_label():
+    out = _rs.read_page("https://app.example/", fetch=_rs_short_fetch(), headless=None,
+                        resolve=_rs_dns())
+    assert not out["ok"] and out["reason"] == "headless-unavailable"
+    out = _rs.read_page("https://app.example/", fetch=_rs_short_fetch(), resolve=_rs_dns(),
+                        headless=lambda u, s: {"ok": False, "reason": "headless-unavailable"})
+    assert not out["ok"] and out["reason"] == "headless-unavailable"
+
+
+def test_the_headless_read_is_checked_before_and_after():
+    called = []
+    out = _rs.read_page("https://app.example/", resolve=_rs_dns({"app.example": ["10.0.0.9"]}),
+                        fetch=_rs_short_fetch(), headless=lambda u, s: called.append(u))
+    assert not out["ok"] and out["reason"] == "private-address" and called == []
+    landed = lambda u, s: {"ok": True, "url": "http://127.0.0.1/x", "text": "t" * 500}
+    out = _rs.read_page("https://app.example/", fetch=_rs_short_fetch(), headless=landed,
+                        resolve=_rs_dns())
+    assert not out["ok"] and out["reason"] == "private-address"
+    config.set_never_read_sites(["blocked.example"])
+    try:
+        landed = lambda u, s: {"ok": True, "url": "https://www.blocked.example/", "text": "t" * 500}
+        out = _rs.read_page("https://app.example/", fetch=_rs_short_fetch(), headless=landed,
+                            resolve=_rs_dns())
+        assert not out["ok"] and out["reason"] == "never-read"
+    finally:
+        config.set_never_read_sites([])
+
+
+def test_the_headless_reader_uses_the_manager_and_its_stop_check():
+    class _Session:
+        def available(self):
+            return True
+
+        def navigate(self, url):
+            return url + "#done", "T"
+
+        def main_text(self, timeout=2.0):
+            return {"title": "T", "text": "page text"}
+
+    used = []
+
+    class _Manager:
+        import contextlib
+
+        @contextlib.contextmanager
+        def use(self, stop_fn=None):
+            used.append(stop_fn)
+            yield _Session()
+
+    stop = lambda: False
+    out = _rs.headless_reader(_Manager())("https://a.example/", stop)
+    assert out == {"ok": True, "url": "https://a.example/#done", "title": "T", "text": "page text"}
+    assert used == [stop]
+
+    class _Broken(_Manager):
+        import contextlib
+
+        @contextlib.contextmanager
+        def use(self, stop_fn=None):
+            raise RuntimeError("no firefox")
+            yield None
+
+    assert _rs.headless_reader(_Broken())("https://a.example/")["reason"] == "headless-failed"
+
+
+def test_html_to_text_works_without_beautifulsoup(monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def no_bs4(name, *a, **k):
+        if name == "bs4":
+            raise ImportError("no bs4")
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", no_bs4)
+    title, text = _rs.html_to_text(_RS_PAGE)
+    assert title == "Mic guide" and "The Acme M1 is a good budget pick." in text
+    assert "js code" not in text and "Home | About" not in text and "Copyright footer" not in text
