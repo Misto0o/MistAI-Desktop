@@ -9,15 +9,16 @@
 #   1. OPTIONAL SPEECH LIBRARIES
 #   2. SPEECH LEVEL ENVELOPE
 #   3. NEURAL SPEECH
-#   4. DROPPED UTTERANCE COUNT
-#   5. SPEECH MODULE CACHE REPAIR
-#   6. VOICE TIMING
-#   7. VOICE TURN TIMER
-#   8. WAKE CALIBRATION
-#   9. NOISE RECALIBRATION POLICY
-#   10. SPOKEN ANSWER BUDGET
-#   11. NARRATION BUDGET
-#   12. SPEECH SANITIZER
+#   4. VOICE CATALOG
+#   5. DROPPED UTTERANCE COUNT
+#   6. SPEECH MODULE CACHE REPAIR
+#   7. VOICE TIMING
+#   8. VOICE TURN TIMER
+#   9. WAKE CALIBRATION
+#   10. NOISE RECALIBRATION POLICY
+#   11. SPOKEN ANSWER BUDGET
+#   12. NARRATION BUDGET
+#   13. SPEECH SANITIZER
 # ============================================================
 
 """
@@ -50,6 +51,15 @@ from queue import Queue, Empty
 
 from .config import (
     EDGE_TTS_VOICE,
+    FALLBACK_VOICES,
+    VOICE_PITCH_DEFAULT,
+    VOICE_PITCH_MAX,
+    VOICE_PITCH_MIN,
+    VOICE_RATE_DEFAULT,
+    VOICE_RATE_MAX,
+    VOICE_RATE_MIN,
+    clamp_int,
+    voice_name_ok,
     configure_comtypes_cache,
     WAKE_ENERGY_MAX,
     WAKE_ENERGY_MIN,
@@ -144,6 +154,14 @@ def network_blocked_kind(exc):
     return kind
 
 
+# True when edge-tts refused the voice itself (bad name, no audio for it)
+def _voice_refused(exc):
+    """A ValueError (edge-tts validates the voice name) or NoAudioReceived
+    (the service knows no such voice). Network errors are not refusals."""
+    names = {c.__name__ for c in type(exc).__mro__}
+    return "ValueError" in names or "NoAudioReceived" in names
+
+
 class NeuralTTS:
     # After an edge-tts failure (no network, TLS interception, ...) skip the
     # network for this long and go straight to pyttsx3, instead of paying a
@@ -169,6 +187,10 @@ class NeuralTTS:
         self._neural_down_until = 0.0
         self._blocked_warned = False
         self._gender = "none"
+        # The chosen voice ("" = the Gender mapping), rate % and pitch Hz
+        # (set_voice); a chosen voice edge-tts refused is noted here.
+        self._voice_name, self._rate, self._pitch = "", 0, 0
+        self._voice_rejected = ""
         self._on_error = on_error
 
         # -- speaking-state bookkeeping --------------------------------------
@@ -257,8 +279,34 @@ class NeuralTTS:
         if EDGE_TTS_AVAILABLE:
             print(f"[TTS] Gender set to {g} -> {EDGE_TTS_VOICE.get(g, 'default')}")
 
+    # Set the chosen edge-tts voice, rate (%) and pitch (Hz); read at each line
+    def set_voice(self, name="", rate=0, pitch=0):
+        """``name`` "" = the Gender mapping. Rate and pitch are clamped
+        (config VOICE_*); a voice the service rejected before is tried again
+        after a new set_voice. Takes effect on the next line synthesized."""
+        name = str(name or "").strip()
+        self._voice_name = name if voice_name_ok(name) else ""
+        self._rate = clamp_int(rate, VOICE_RATE_MIN, VOICE_RATE_MAX, VOICE_RATE_DEFAULT)
+        self._pitch = clamp_int(pitch, VOICE_PITCH_MIN, VOICE_PITCH_MAX, VOICE_PITCH_DEFAULT)
+        self._voice_rejected = ""
+
+    # The Gender-mapped voice (the default when no voice is chosen)
+    def _gender_voice(self):
+        return EDGE_TTS_VOICE.get(getattr(self, "_gender", "none"), EDGE_TTS_VOICE["none"])
+
     def _voice(self):
-        return EDGE_TTS_VOICE.get(self._gender, EDGE_TTS_VOICE["none"])
+        name = getattr(self, "_voice_name", "")
+        if name and name != getattr(self, "_voice_rejected", ""):
+            return name
+        return self._gender_voice()
+
+    # edge-tts's own rate and pitch strings ("-8%", "+0Hz"), clamped
+    def _prosody(self):
+        rate = clamp_int(getattr(self, "_rate", 0), VOICE_RATE_MIN, VOICE_RATE_MAX,
+                         VOICE_RATE_DEFAULT)
+        pitch = clamp_int(getattr(self, "_pitch", 0), VOICE_PITCH_MIN, VOICE_PITCH_MAX,
+                          VOICE_PITCH_DEFAULT)
+        return f"{rate:+d}%", f"{pitch:+d}Hz"
 
     # -- Public control -------------------------------------------------------
 
@@ -427,19 +475,36 @@ class NeuralTTS:
     def _neural(self, text, gen, retry=False):
         connect_s = self.RETRY_CONNECT_S if retry else self.NEURAL_CONNECT_S
         total_s = self.RETRY_TIMEOUT_S if retry else self.NEURAL_TIMEOUT_S
+        rate, pitch = self._prosody()
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
 
-            async def _synth():
-                c = edge_tts.Communicate(text, self._voice(), connect_timeout=connect_s)
+            async def _synth(voice):
+                # Only non-default values are passed (edge-tts's own defaults
+                # are +0% / +0Hz), so the default call is unchanged.
+                extra = {k: v for k, v in (("rate", rate), ("pitch", pitch))
+                         if v not in ("+0%", "+0Hz")}
+                c = edge_tts.Communicate(text, voice, connect_timeout=connect_s, **extra)
                 chunks = []
                 async for ch in c.stream():
                     if ch["type"] == "audio":
                         chunks.append(ch["data"])
                 return b"".join(chunks)
 
-            audio = loop.run_until_complete(asyncio.wait_for(_synth(), timeout=total_s))
+            voice = self._voice()
+            try:
+                audio = loop.run_until_complete(asyncio.wait_for(_synth(voice), timeout=total_s))
+            except Exception as e:
+                # A chosen voice the service or library refuses: the Gender
+                # voice from now on (until a new set_voice), said once.
+                if voice == self._gender_voice() or not _voice_refused(e):
+                    raise
+                self._voice_rejected = voice
+                print(f"[TTS] chosen voice rejected ({type(e).__name__}) -- using the "
+                      "Gender voice")
+                audio = loop.run_until_complete(
+                    asyncio.wait_for(_synth(self._gender_voice()), timeout=total_s))
         finally:
             loop.close()
 
@@ -526,6 +591,92 @@ class NeuralTTS:
             self._engine.runAndWait()
         finally:
             self._fallback_speaking = False
+
+
+# ============================================================
+# VOICE CATALOG
+# ============================================================
+# The voices the Settings picker offers: edge-tts's own list, fetched once
+# per session (a failed fetch is tried again at most every RETRY_S), else the
+# built-in config.FALLBACK_VOICES. Entries: name, gender, locale, tags.
+
+class VoiceCatalog:
+    FETCH_TIMEOUT_S = 6
+    RETRY_S = 300.0
+
+    def __init__(self, fetch=None):
+        self._lock = threading.Lock()
+        self._online = None            # the fetched list, once it worked
+        self._tried_at = None
+        self._fetch = fetch            # tests: a stand-in for edge_tts.list_voices
+
+    # The built-in list, in the same shape as a fetched one
+    @staticmethod
+    def offline_voices():
+        return [{"name": n, "gender": g, "locale": n.rsplit("-", 1)[0], "tags": list(t)}
+                for n, g, t in FALLBACK_VOICES]
+
+    # edge-tts's raw voice list (a network call), or raises
+    def _list_voices(self):
+        if self._fetch is not None:
+            return self._fetch()
+        if not EDGE_TTS_AVAILABLE:
+            raise RuntimeError("edge-tts unavailable")
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(
+                asyncio.wait_for(edge_tts.list_voices(), timeout=self.FETCH_TIMEOUT_S))
+        finally:
+            loop.close()
+
+    # One fetched entry in the picker's shape; None when it has no usable name
+    @staticmethod
+    def _entry(v):
+        name = str((v or {}).get("ShortName") or "")
+        if not voice_name_ok(name):
+            return None
+        tag = v.get("VoiceTag") or {}
+        tags = [str(t) for t in (tag.get("VoicePersonalities") or [])][:4]
+        return {"name": name, "gender": str(v.get("Gender") or ""),
+                "locale": str(v.get("Locale") or name.rsplit("-", 1)[0]), "tags": tags}
+
+    # Fetch the list once (or again after RETRY_S when it failed); returns the source
+    def load(self, now=None):
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            if self._online is not None:
+                return "online"
+            if self._tried_at is not None and now - self._tried_at < self.RETRY_S:
+                return "offline"
+            self._tried_at = now
+            try:
+                raw = self._list_voices()
+                entries = [e for e in (self._entry(v) for v in raw or []) if e]
+            except Exception as e:
+                print(f"[Voice] voice list not fetched ({type(e).__name__}) -- built-in list")
+                return "offline"
+            if not entries:
+                print("[Voice] voice list empty -- built-in list")
+                return "offline"
+            self._online = sorted(entries, key=lambda e: (e["locale"], e["name"]))
+            print(f"[Voice] voice list fetched: {len(self._online)} voices")
+            return "online"
+
+    # The voices to show: (list, "online"|"offline"); English only by default
+    def voices(self, english_only=True, fetch=True):
+        source = self.load() if fetch else ("online" if self._online else "offline")
+        items = list(self._online) if source == "online" else self.offline_voices()
+        if english_only:
+            items = [v for v in items if v["locale"].lower().startswith("en-")]
+        return items, source
+
+    # True / False when the fetched list says; None when only the built-in list is known
+    def known(self, name):
+        if self._online is not None:
+            return any(v["name"] == name for v in self._online)
+        if any(n == name for n, _g, _t in FALLBACK_VOICES):
+            return True
+        return None
 
 
 # ============================================================

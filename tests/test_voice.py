@@ -91,6 +91,7 @@
 #   84. INPUT CLIPPING
 #   85. SPEECH SANITIZER TESTS
 #   86. SPEECH VERBOSITY TESTS
+#   87. VOICE PICKER
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -4830,3 +4831,211 @@ def test_exec_sync_marks_each_action_for_narration():
     assert Api._exec_sync(api, "hotkey", "ctrl+s") is True
     assert seen and seen[0] is not None
     assert api.__dict__.get("_narration_step") is None
+
+
+# ============================================================
+# VOICE PICKER
+# ============================================================
+# 2026-12-15 (voice-picker-report.md): Settings > Voice & Listening > Voice.
+# The chosen edge-tts voice, rate and pitch reach the engine (clamped); an
+# empty voice keeps the Gender mapping; a voice that is not available or that
+# edge-tts refuses falls back to it; the list falls back to a built-in one
+# offline; Preview goes through speak().
+
+from core.tts import NeuralTTS, VoiceCatalog  # noqa: E402
+
+
+# A NeuralTTS shell whose edge-tts records each Communicate call
+def _picker_tts(monkeypatch, refuse=()):
+    calls = []
+
+    class NoAudioReceived(Exception):
+        pass
+
+    class _Comm:
+        def __init__(self, text, voice, connect_timeout=None, **kw):
+            calls.append(dict(kw, voice=voice))
+            self.voice = voice
+
+        async def stream(self):
+            if self.voice in refuse:
+                raise NoAudioReceived("no audio")
+            yield {"type": "audio", "data": b"mp3"}
+
+    monkeypatch.setattr(tts_mod, "edge_tts", SimpleNamespace(Communicate=_Comm), raising=False)
+    monkeypatch.setattr(tts_mod, "sf", SimpleNamespace(read=lambda *_a, **_k: ([0.0], 1000)),
+                        raising=False)
+    monkeypatch.setattr(tts_mod, "sd", SimpleNamespace(play=lambda *_a: None, wait=lambda: None))
+    monkeypatch.setattr(tts_mod, "rms_envelope", lambda *_a: ())
+    t = NeuralTTS.__new__(NeuralTTS)
+    t._cv, t._generation, t._gender = threading.Condition(), 0, "none"
+    t._sounddevice_playing = threading.Event()
+    return t, calls
+
+
+def test_rate_and_pitch_reach_edge_tts_clamped(monkeypatch):
+    t, calls = _picker_tts(monkeypatch)
+    t.set_voice("en-GB-OliverNeural", rate=-8, pitch=3)
+    t._neural("hello", 0)
+    assert calls[-1] == {"voice": "en-GB-OliverNeural", "rate": "-8%", "pitch": "+3Hz"}
+    t.set_voice("en-GB-OliverNeural", rate=-99, pitch="+50Hz")       # clamped
+    t._neural("hello", 0)
+    assert calls[-1]["rate"] == "-30%" and calls[-1]["pitch"] == "+20Hz"
+    t.set_voice("en-GB-OliverNeural", rate="fast", pitch=None)       # unreadable = 0
+    assert t._prosody() == ("+0%", "+0Hz")
+
+
+def test_default_settings_keep_the_old_edge_tts_call(monkeypatch):
+    t, calls = _picker_tts(monkeypatch)
+    t._neural("hello", 0)                         # never set: the Gender voice, no extras
+    assert calls == [{"voice": config.EDGE_TTS_VOICE["none"]}]
+
+
+def test_an_empty_voice_keeps_the_gender_mapping(monkeypatch):
+    t, calls = _picker_tts(monkeypatch)
+    t.set_gender("male")
+    t.set_voice("", rate=5)
+    t._neural("hello", 0)
+    assert calls[-1]["voice"] == "en-US-GuyNeural" and calls[-1]["rate"] == "+5%"
+    t.set_voice("not a voice name")                                  # bad shape: not used
+    assert t._voice() == "en-US-GuyNeural"
+
+
+def test_a_voice_edge_tts_refuses_falls_back_to_the_gender_voice(monkeypatch, capsys):
+    t, calls = _picker_tts(monkeypatch, refuse=("en-XX-NobodyNeural",))
+    t.set_voice("en-XX-NobodyNeural", rate=-8)
+    t._neural("hello there", 0)
+    assert [c["voice"] for c in calls] == ["en-XX-NobodyNeural", config.EDGE_TTS_VOICE["none"]]
+    assert calls[-1]["rate"] == "-8%"                                # rate still applies
+    out = capsys.readouterr().out
+    assert "[TTS] chosen voice rejected (NoAudioReceived) -- using the Gender voice" in out
+    assert "Nobody" not in out and "hello" not in out                # content-free
+    t._neural("again", 0)                                            # no second try of it
+    assert calls[-1]["voice"] == config.EDGE_TTS_VOICE["none"] and len(calls) == 3
+    t.set_voice("en-XX-NobodyNeural")                                # a new choice: tried again
+    assert t._voice() == "en-XX-NobodyNeural"
+
+
+_RAW_VOICES = [
+    {"ShortName": "en-GB-OliverNeural", "Gender": "Male", "Locale": "en-GB",
+     "VoiceTag": {"VoicePersonalities": ["Friendly"]}},
+    {"ShortName": "en-US-AvaNeural", "Gender": "Female", "Locale": "en-US", "VoiceTag": {}},
+    {"ShortName": "de-DE-KatjaNeural", "Gender": "Female", "Locale": "de-DE"},
+    {"ShortName": "", "Gender": "Male"},
+]
+
+
+def test_the_voice_list_is_fetched_once_and_english_only_by_default():
+    fetched = []
+    cat = VoiceCatalog(fetch=lambda: fetched.append(1) or _RAW_VOICES)
+    voices, source = cat.voices()
+    assert source == "online" and [v["name"] for v in voices] == [
+        "en-GB-OliverNeural", "en-US-AvaNeural"]
+    assert voices[0] == {"name": "en-GB-OliverNeural", "gender": "Male", "locale": "en-GB",
+                         "tags": ["Friendly"]}
+    every, _ = cat.voices(english_only=False)
+    assert "de-DE-KatjaNeural" in [v["name"] for v in every]
+    assert fetched == [1]                                            # cached
+    assert cat.known("en-US-AvaNeural") is True and cat.known("en-GB-RyanNeural") is False
+
+
+def test_offline_the_built_in_list_is_used_and_retried_later(capsys):
+    tries = []
+
+    def offline():
+        tries.append(1)
+        raise OSError("no network")
+
+    cat = VoiceCatalog(fetch=offline)
+    voices, source = cat.voices()
+    names = [v["name"] for v in voices]
+    assert source == "offline" and "en-GB-OliverNeural" in names
+    assert all(n.startswith("en-") for n in names) and len(names) == len(config.FALLBACK_VOICES)
+    assert "[Voice] voice list not fetched (OSError) -- built-in list" in capsys.readouterr().out
+    cat.voices()
+    assert tries == [1]                                              # not again at once
+    assert cat.load(now=time.monotonic() + VoiceCatalog.RETRY_S + 1) == "offline"
+    assert tries == [1, 1]
+    # Offline, a well-formed voice outside the built-in list is not ruled out.
+    assert cat.known("en-GB-OliverNeural") is True and cat.known("en-US-OtherNeural") is None
+
+
+class _PickerTTS(_NarrTTS):
+    def __init__(self):
+        super().__init__()
+        self.voice = None
+
+    def set_voice(self, name="", rate=0, pitch=0):
+        self.voice = (name, rate, pitch)
+
+
+def _picker_api(rows=None, raw=_RAW_VOICES):
+    api = _verb_api("brief", rows)
+    api.tts = _PickerTTS()
+    api._voice_catalog_obj = VoiceCatalog(fetch=lambda: raw)
+    return api
+
+
+def test_voice_settings_round_trip_and_apply_at_once():
+    api = _picker_api()
+    s = api.get_voice_settings()
+    assert (s["voice"], s["rate"], s["pitch"], s["source"]) == ("", 0, 0, "online")
+    assert s["limits"] == {"rate": [-30, 20], "pitch": [-20, 20]}
+    r = api.set_voice_settings("en-GB-OliverNeural", -8, None)
+    assert r["success"] and (r["voice"], r["rate"], r["pitch"]) == ("en-GB-OliverNeural", -8, 0)
+    assert api.memory.rows["tts_voice"] == "en-GB-OliverNeural"
+    assert api.memory.rows["tts_rate"] == "-8"
+    assert api.tts.voice == ("en-GB-OliverNeural", -8, 0)            # the next line uses it
+    r = api.set_voice_settings(None, 99, -99)                        # clamped, voice kept
+    assert (r["voice"], r["rate"], r["pitch"]) == ("en-GB-OliverNeural", 20, -20)
+    bad = api.set_voice_settings("Oliver; rm -rf", None, None)
+    assert not bad["success"] and api.memory.rows["tts_voice"] == "en-GB-OliverNeural"
+    r = api.reset_voice_settings()
+    assert r["success"] and (r["voice"], r["rate"], r["pitch"]) == ("", 0, 0)
+    assert api.tts.voice == ("", 0, 0)
+
+
+def test_a_saved_voice_missing_from_the_list_uses_the_gender_voice(capsys):
+    api = _picker_api({"tts_voice": "en-GB-RyanNeural", "tts_rate": "-8"})
+    api._voice_catalog_obj.load()
+    capsys.readouterr()
+    assert api._apply_voice_settings() == ""
+    assert api.tts.voice == ("", -8, 0)                              # rate kept
+    out = capsys.readouterr().out
+    assert "[Voice] saved voice not available -- using the Gender voice" in out
+    assert "Ryan" not in out
+    s = api.get_voice_settings()                                     # still shown, marked
+    assert s["voice"] == "en-GB-RyanNeural" and s["voices"][0]["unavailable"] is True
+
+
+def test_preview_speaks_through_the_normal_speech_path(capsys):
+    api = _picker_api()
+    spoken = []
+    real = Api.speak
+    api.speak = lambda text, interrupt=False, kind="other": (
+        spoken.append((text, interrupt, kind)), real(api, text, interrupt=interrupt, kind=kind))
+    assert api.preview_voice() == {"success": True}
+    assert spoken == [(config.VOICE_PREVIEW_LINE, True, "other")]
+    assert api.tts.said("say") == [config.VOICE_PREVIEW_LINE]
+    out = capsys.readouterr().out
+    assert "[Speech] spoke other at brief:" in out and "[Voice] preview said" in out
+    api._agent_lock = threading.Lock()
+    api._agent_lock.acquire()
+    assert not api.preview_voice()["success"]                        # never cuts a task
+    assert len(spoken) == 1
+
+
+def test_the_voice_picker_rows_sit_under_voice_and_listening():
+    modal = HTML.split('<div class="modal settings-modal" id="apiModal">', 1)[1]
+    voice = modal[modal.index('id="pane-voice"'):modal.index('id="pane-welcome"')]
+    for el in ("sel-voice", "chk-voice-all", "rng-voice-rate", "rng-voice-pitch",
+               "btn-voice-preview", "btn-voice-reset", "voice-note"):
+        assert HTML.count(f'id="{el}"') == 1 and voice.count(f'id="{el}"') == 1, el
+    assert 'min="-30" max="20"' in voice and 'min="-20" max="20"' in voice
+    js = _script()
+    assert "runStep('voice',loadVoice)" in js
+    assert "pywebview.api.get_voice_settings(chkVoiceAll.checked)" in js
+    assert "pywebview.api.set_voice_settings(fields.voice,fields.rate,fields.pitch)" in js
+    assert "pywebview.api.preview_voice()" in js and "pywebview.api.reset_voice_settings()" in js
+    assert {"get_voice_settings", "set_voice_settings", "reset_voice_settings",
+            "preview_voice"} <= set(dir(Api))

@@ -194,6 +194,7 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .set-reason{font-size:.7em;color:var(--amber)}
 .set-ctrls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .set-select{width:auto;min-width:130px;margin-top:0}
+.set-range{width:150px;margin:0;accent-color:var(--accent)}.set-val{min-width:46px;font-size:.72em;color:var(--muted);text-align:right}
 .set-input{width:240px;margin:0}
 .set-btn{flex:none;width:auto;padding:6px 12px;margin:0}
 .set-kbd{font:.75em 'DM Mono',monospace;color:var(--accent);background:var(--surface2);border:1px solid var(--border);border-radius:5px;padding:4px 8px}
@@ -441,6 +442,23 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
           <div class="set-row" data-label="How much Mist speaks voice answers quiet brief normal full">
             <div class="set-text"><label class="set-name" for="sel-speech">How much Mist speaks</label><span class="set-hint" id="speech-hint">Full answers always appear on screen.</span><span class="card-note" id="speech-note" role="status"></span></div>
             <select id="sel-speech" class="set-select"><option value="quiet">Quiet</option><option value="brief">Brief</option><option value="normal">Normal</option><option value="full">Full</option></select>
+          </div>
+          <h3 class="set-group">Voice</h3>
+          <div class="set-row set-row-wide" data-label="Voice picker neural edge-tts accent">
+            <div class="set-text"><label class="set-name" for="sel-voice">Voice</label><span class="set-hint" id="voice-hint">Default follows "Addresses you as". Applies to the next line.</span><span class="card-note" id="voice-note" role="status"></span></div>
+            <div class="set-ctrls"><select id="sel-voice" class="set-select" aria-label="Voice"><option value="">Default</option></select><label class="set-check"><input type="checkbox" id="chk-voice-all"/>All languages</label></div>
+          </div>
+          <div class="set-row" data-label="Speaking rate speed voice">
+            <div class="set-text"><label class="set-name" for="rng-voice-rate">Speaking rate</label><span class="set-hint">Slower or faster than normal, in percent.</span></div>
+            <div class="set-ctrls"><input type="range" class="set-range" id="rng-voice-rate" min="-30" max="20" step="1" value="0"/><output class="set-val" id="val-voice-rate" for="rng-voice-rate">+0%</output></div>
+          </div>
+          <div class="set-row" data-label="Pitch voice">
+            <div class="set-text"><label class="set-name" for="rng-voice-pitch">Pitch</label><span class="set-hint">Lower or higher than normal, in Hz.</span></div>
+            <div class="set-ctrls"><input type="range" class="set-range" id="rng-voice-pitch" min="-20" max="20" step="1" value="0"/><output class="set-val" id="val-voice-pitch" for="rng-voice-pitch">+0Hz</output></div>
+          </div>
+          <div class="set-row" data-label="Preview voice reset default">
+            <div class="set-text"><span class="set-name">Try the voice</span><span class="set-hint">Preview says one sample line the way Mist speaks.</span></div>
+            <div class="set-ctrls"><button class="btn-cancel set-btn" id="btn-voice-preview">Preview</button><button class="btn-cancel set-btn" id="btn-voice-reset">Reset to default</button></div>
           </div>
           <h3 class="set-group">Talk shortcut</h3>
           <div class="set-row" data-label="Talk shortcut hotkey keyboard Alt+M">
@@ -1063,7 +1081,7 @@ function openAPIModal(){
   apiModal.classList.add('open');
   showCategory(settingsCat);
   setSearch.focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('typedspeech',loadTypedSpeech);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('voice',loadVoice);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('typedspeech',loadTypedSpeech);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
@@ -1576,6 +1594,69 @@ selSpeech.onchange=async()=>{
     const r=await pywebview.api.set_speech_level(selSpeech.value);
     showSpeech(r,(r&&!r.success)?(r.error||'Could not save this setting'):'');
   }catch(e){console.error('[speech] save failed:',e);await loadSpeechLevel();}
+};
+
+// VOICE PICKER (Api.get_voice_settings / set_voice_settings /
+// reset_voice_settings / preview_voice): the edge-tts voice ("" = Default,
+// from "Addresses you as"), rate and pitch sliders (saved on release), a
+// Preview through the normal speech path and Reset. English voices unless
+// "All languages" is ticked. Python validates and clamps.
+const selVoice=document.getElementById('sel-voice'),voiceNote=document.getElementById('voice-note');
+const chkVoiceAll=document.getElementById('chk-voice-all');
+const rngVoiceRate=document.getElementById('rng-voice-rate'),rngVoicePitch=document.getElementById('rng-voice-pitch');
+function voiceSigned(n,unit){n=Number(n)||0;return (n>=0?'+':'')+n+unit;}
+function showVoiceValues(){
+  document.getElementById('val-voice-rate').textContent=voiceSigned(rngVoiceRate.value,'%');
+  document.getElementById('val-voice-pitch').textContent=voiceSigned(rngVoicePitch.value,'Hz');
+}
+function voiceLabel(v){
+  const short=String(v.name||'').replace(/Neural$/,'').split('-');
+  const who=short.length>2?short.slice(2).join(' ')+' ('+short.slice(0,2).join('-')+')':String(v.name||'');
+  const parts=[who];
+  if(v.gender)parts.push(String(v.gender));
+  if(v.tags&&v.tags.length)parts.push(v.tags.map(String).join(', '));
+  if(v.unavailable)parts.push('not available');
+  return parts.join(' \u00b7 ');
+}
+function showVoice(s,err){
+  if(s&&Array.isArray(s.voices)){
+    selVoice.textContent='';
+    const def=document.createElement('option');def.value='';def.textContent='Default';selVoice.appendChild(def);
+    for(const v of s.voices){const o=document.createElement('option');o.value=String(v.name);o.textContent=voiceLabel(v);selVoice.appendChild(o);}
+    selVoice.value=String(s.voice||'');
+    chkVoiceAll.checked=!!s.all_languages;
+    if(s.limits){rngVoiceRate.min=s.limits.rate[0];rngVoiceRate.max=s.limits.rate[1];rngVoicePitch.min=s.limits.pitch[0];rngVoicePitch.max=s.limits.pitch[1];}
+    rngVoiceRate.value=String(s.rate||0);rngVoicePitch.value=String(s.pitch||0);
+    showVoiceValues();
+  }
+  const offline=s&&s.source==='offline'?'Offline: showing a short built-in list.':'';
+  voiceNote.textContent=String(err||offline);
+  voiceNote.className='card-note'+(err?' error':'');
+}
+async function loadVoice(){
+  try{showVoice(await pywebview.api.get_voice_settings(chkVoiceAll.checked));}
+  catch(e){console.error('[voice] could not load the setting:',e);showVoice(null,'Could not load this setting');}
+}
+async function saveVoice(fields){
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_voice_settings(fields.voice,fields.rate,fields.pitch);
+    if(r&&!r.success){showVoice(r,r.error||'Could not save this setting');return;}
+    if(chkVoiceAll.checked)await loadVoice();else showVoice(r,'');
+  }catch(e){console.error('[voice] save failed:',e);await loadVoice();}
+}
+selVoice.onchange=()=>saveVoice({voice:selVoice.value,rate:null,pitch:null});
+rngVoiceRate.oninput=showVoiceValues;rngVoicePitch.oninput=showVoiceValues;
+rngVoiceRate.onchange=()=>saveVoice({voice:null,rate:Number(rngVoiceRate.value),pitch:null});
+rngVoicePitch.onchange=()=>saveVoice({voice:null,rate:null,pitch:Number(rngVoicePitch.value)});
+chkVoiceAll.onchange=loadVoice;
+document.getElementById('btn-voice-reset').onclick=async()=>{
+  try{const r=await pywebview.api.reset_voice_settings();chkVoiceAll.checked=false;showVoice(r,(r&&!r.success)?(r.error||'Could not save this setting'):'');}
+  catch(e){console.error('[voice] reset failed:',e);await loadVoice();}
+};
+document.getElementById('btn-voice-preview').onclick=async()=>{
+  try{const r=await pywebview.api.preview_voice();voiceNote.textContent=(r&&!r.success)?String(r.error||'Could not preview'):'';voiceNote.className='card-note'+((r&&!r.success)?' error':'');}
+  catch(e){console.error('[voice] preview failed:',e);}
 };
 
 // TALK SHORTCUT (Api.get/set_talk_shortcut, capture_talk_shortcut): the

@@ -535,6 +535,56 @@ EDGE_TTS_VOICE = {
 GENDER_CHOICES = tuple(EDGE_TTS_VOICE)
 DEFAULT_GENDER = "none"
 
+# Settings > Voice & Listening > Voice (user_profile rows tts_voice, tts_rate,
+# tts_pitch). An empty voice keeps the Gender mapping above, so a user who
+# never picks one hears exactly what they heard before. Rate is a percent,
+# pitch is in Hz, both clamped; edge-tts takes them as "+N%" / "+NHz".
+VOICE_KEY, VOICE_RATE_KEY, VOICE_PITCH_KEY = "tts_voice", "tts_rate", "tts_pitch"
+VOICE_RATE_MIN, VOICE_RATE_MAX, VOICE_RATE_DEFAULT = -30, 20, 0
+VOICE_PITCH_MIN, VOICE_PITCH_MAX, VOICE_PITCH_DEFAULT = -20, 20, 0
+VOICE_NAME_MAX = 80
+# The line Preview says, through the normal speech path.
+VOICE_PREVIEW_LINE = "Hi, I'm Mist. This is how I'll sound when I answer you."
+# Known conversational edge-tts voices, used when the full list cannot be
+# fetched (offline, blocked network). Name, gender, style tags.
+FALLBACK_VOICES = (
+    ("en-GB-OliverNeural", "Male", ("General",)),
+    ("en-GB-RyanNeural", "Male", ("Friendly", "Positive")),
+    ("en-GB-SoniaNeural", "Female", ("Friendly", "Positive")),
+    ("en-GB-LibbyNeural", "Female", ("General",)),
+    ("en-US-AndrewNeural", "Male", ("Warm", "Confident", "Authentic", "Honest")),
+    ("en-US-BrianNeural", "Male", ("Approachable", "Casual", "Sincere")),
+    ("en-US-AvaNeural", "Female", ("Expressive", "Caring", "Pleasant", "Friendly")),
+    ("en-US-EmmaNeural", "Female", ("Cheerful", "Clear", "Conversational")),
+    ("en-US-ChristopherNeural", "Male", ("Reliable", "Authority")),
+    ("en-US-GuyNeural", "Male", ("Passion",)),
+    ("en-US-AriaNeural", "Female", ("Positive", "Confident")),
+    ("en-US-JennyNeural", "Female", ("Friendly", "Considerate", "Comfort")),
+    ("en-AU-WilliamNeural", "Male", ("General",)),
+    ("en-AU-NatashaNeural", "Female", ("General",)),
+    ("en-IE-ConnorNeural", "Male", ("General",)),
+)
+_VOICE_NAME_RX = re.compile(r"^[a-z]{2,3}-[A-Z]{2,}(?:-[A-Za-z]+)?-[A-Za-z0-9]+Neural$")
+
+
+# True when a string has the shape of an edge-tts voice name (en-GB-OliverNeural)
+def voice_name_ok(name):
+    """Shape only (no network): language-REGION-NameNeural, at most
+    VOICE_NAME_MAX chars. Whether the service knows it is checked elsewhere."""
+    s = str(name or "").strip()
+    return 0 < len(s) <= VOICE_NAME_MAX and bool(_VOICE_NAME_RX.match(s))
+
+
+# An int clamped to [low, high]; anything unreadable is the default
+def clamp_int(value, low, high, default=0):
+    """Accepts ints, floats and strings such as "-8", "-8%", "+5Hz"."""
+    try:
+        s = str(value).strip().rstrip("%").replace("Hz", "").replace("hz", "")
+        n = int(round(float(s)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(low, min(high, n))
+
 TRACKED_APPS = [
     "chrome",
     "firefox",

@@ -148,7 +148,7 @@ from .memory import Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_T
 from .screen import WindowWatch, CohereVision
 from .tools import ToolRegistry, command_timeout, RUN_COMMAND_MAX_TIMEOUT_S
 from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
-from .tts import NeuralTTS, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
+from .tts import NeuralTTS, VoiceCatalog, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
 from .tts import (SPEECH_LEVEL_HINT, SPEECH_LEVEL_KEY, SPEECH_LEVELS, SPEECH_WORD_BUDGET,
                   NarrationGate, clean_for_speech, speakable, speech_level_from_saved,
                   spoken_answer_parts, REPLY_WORD_CAP, cap_for_kind, call_speech,
@@ -3964,6 +3964,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         # Nothing is seeded: built-in hotkeys and MistAI's facts about itself
         # are read from code (config.DEFAULT_HOTKEYS, config.MISTAI_FACTS).
         self.tts.set_gender(self.memory.get_profile("user_gender", "none"))
+        self._apply_voice_settings()
         self._model_override = None  # live_checks --model only (current_model)
         self.vision = CohereVision()
         self.live = LiveStateTracker()
@@ -4357,6 +4358,120 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     "error": "Could not save this setting"}
         print(f"[Speech] answers to typed requests: {'spoken' if on else 'shown only'}")
         return {"success": True, "on": bool(on)}
+
+    # ------------------------------------------------------------
+    # VOICE PICKER
+    # ------------------------------------------------------------
+    # Settings > Voice & Listening > Voice (user_profile tts_voice, tts_rate,
+    # tts_pitch). An empty voice = the Gender mapping (config.EDGE_TTS_VOICE),
+    # so nobody hears a change until they pick one. The engine reads the
+    # values at each line (NeuralTTS.set_voice), so a change applies to the
+    # next line said. Only edge-tts uses them; the pyttsx3 fallback is
+    # unchanged. Logs labels and numbers only.
+
+    # The voice list, created on first use (one per Api; fetched once)
+    def _voice_catalog(self):
+        cat = getattr(self, "_voice_catalog_obj", None)
+        if cat is None:
+            cat = self._voice_catalog_obj = VoiceCatalog()
+        return cat
+
+    # The saved voice settings, validated: (voice, rate, pitch)
+    def _saved_voice_settings(self):
+        memory = getattr(self, "memory", None)
+        try:
+            voice = str(memory.get_profile(config.VOICE_KEY, "") or "").strip()
+            rate = memory.get_profile(config.VOICE_RATE_KEY, config.VOICE_RATE_DEFAULT)
+            pitch = memory.get_profile(config.VOICE_PITCH_KEY, config.VOICE_PITCH_DEFAULT)
+        except Exception:
+            voice, rate, pitch = "", config.VOICE_RATE_DEFAULT, config.VOICE_PITCH_DEFAULT
+        rate = config.clamp_int(rate, config.VOICE_RATE_MIN, config.VOICE_RATE_MAX,
+                                config.VOICE_RATE_DEFAULT)
+        pitch = config.clamp_int(pitch, config.VOICE_PITCH_MIN, config.VOICE_PITCH_MAX,
+                                 config.VOICE_PITCH_DEFAULT)
+        return voice, rate, pitch
+
+    # Hand the saved voice to the engine; a voice not available = the Gender voice
+    def _apply_voice_settings(self):
+        """Returns the voice in use ("" = the Gender mapping). A saved voice
+        with a bad shape, or missing from a fetched voice list, is not used
+        (one content-free log line); the saved row is left as it is."""
+        voice, rate, pitch = self._saved_voice_settings()
+        if voice:
+            known = self._voice_catalog().known(voice) if config.voice_name_ok(voice) else False
+            if known is False:
+                print("[Voice] saved voice not available -- using the Gender voice")
+                voice = ""
+        setter = getattr(getattr(self, "tts", None), "set_voice", None)
+        if callable(setter):
+            setter(voice, rate, pitch)
+        print(f"[Voice] settings applied (chosen voice: {'yes' if voice else 'no'}, "
+              f"rate {rate:+d}%, pitch {pitch:+d}Hz)")
+        return voice
+
+    def get_voice_settings(self, all_languages=False):
+        """The picker's state: the saved voice ("" = Default, from Gender),
+        rate, pitch, the limits, and the voice list (English only unless
+        ``all_languages``; "source" online|offline). A saved voice missing
+        from the list is still shown, marked unavailable."""
+        voice, rate, pitch = self._saved_voice_settings()
+        try:
+            voices, source = self._voice_catalog().voices(english_only=not all_languages)
+        except Exception as e:
+            print(f"[Voice] voice list failed ({type(e).__name__}) -- built-in list")
+            voices, source = VoiceCatalog.offline_voices(), "offline"
+        voices = [dict(v) for v in voices]
+        if voice and not any(v["name"] == voice for v in voices):
+            voices.insert(0, {"name": voice, "gender": "", "locale": voice.rsplit("-", 1)[0],
+                              "tags": [], "unavailable": True})
+        return {"voice": voice, "rate": rate, "pitch": pitch, "voices": voices,
+                "source": source, "all_languages": bool(all_languages),
+                "limits": {"rate": [config.VOICE_RATE_MIN, config.VOICE_RATE_MAX],
+                           "pitch": [config.VOICE_PITCH_MIN, config.VOICE_PITCH_MAX]},
+                "defaults": {"voice": "", "rate": config.VOICE_RATE_DEFAULT,
+                             "pitch": config.VOICE_PITCH_DEFAULT}}
+
+    def set_voice_settings(self, voice=None, rate=None, pitch=None):
+        """Save any of voice ("" = Default), rate and pitch (clamped), then
+        apply them for the next line. A voice name with a bad shape is refused."""
+        cur_voice, cur_rate, cur_pitch = self._saved_voice_settings()
+        if voice is not None:
+            voice = str(voice or "").strip()
+            if voice and not config.voice_name_ok(voice):
+                return dict(self.get_voice_settings(), success=False,
+                            error="That is not a voice name.")
+        else:
+            voice = cur_voice
+        rate = cur_rate if rate is None else config.clamp_int(
+            rate, config.VOICE_RATE_MIN, config.VOICE_RATE_MAX, config.VOICE_RATE_DEFAULT)
+        pitch = cur_pitch if pitch is None else config.clamp_int(
+            pitch, config.VOICE_PITCH_MIN, config.VOICE_PITCH_MAX, config.VOICE_PITCH_DEFAULT)
+        try:
+            self.memory.set_profile(config.VOICE_KEY, voice)
+            self.memory.set_profile(config.VOICE_RATE_KEY, str(rate))
+            self.memory.set_profile(config.VOICE_PITCH_KEY, str(pitch))
+        except Exception as e:
+            print(f"[Voice] settings not saved ({type(e).__name__})")
+            return dict(self.get_voice_settings(), success=False,
+                        error="Could not save this setting")
+        self._apply_voice_settings()
+        return dict(self.get_voice_settings(), success=True)
+
+    def reset_voice_settings(self):
+        """Back to the defaults: the Gender voice, rate 0, pitch 0."""
+        return self.set_voice_settings(voice="", rate=config.VOICE_RATE_DEFAULT,
+                                       pitch=config.VOICE_PITCH_DEFAULT)
+
+    def preview_voice(self):
+        """Say config.VOICE_PREVIEW_LINE through speak(), the path real
+        speech takes (sanitizer, subtitle, the engine's chosen voice).
+        Refused while a task runs, so it never cuts a task's speech."""
+        lock = getattr(self, "_agent_lock", None)
+        if lock is not None and lock.locked():
+            return {"success": False, "error": "Mist is busy with a task; try again after it."}
+        call_speech(self.speak, config.VOICE_PREVIEW_LINE, interrupt=True, kind="other")
+        print("[Voice] preview said")
+        return {"success": True}
 
     # -- Heartbeat ("Still working.") ------------------------------------------
 
