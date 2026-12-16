@@ -42,6 +42,7 @@ Threading contract (this is what api.py / agent.py rely on):
 """
 
 import asyncio
+import inspect
 import io
 import threading
 import time
@@ -753,13 +754,15 @@ class WakeCalibration:
 #   quiet  = answers are shown, not spoken (questions, confirmations, errors
 #            and the Welcome home greeting still speak: they never come here
 #            as answers),
-#   brief  = about 20 words (the default),
-#   normal = about 45 words,
-#   full   = the whole answer, exactly as before.
+#   brief  = an answer up to 15 words whole, else one short sentence (default),
+#   normal = up to 30 words, else about two sentences,
+#   full   = up to 60 words word for word, else about four sentences.
 # Pure text in, text out: the FULL answer always stays in the chat and the
-# answer panel; only what is said changes. Whole sentences that fit are kept;
-# a first sentence longer than the budget is cut at a clause boundary. URLs,
-# file paths and list items are never spoken: a short pointer is said instead.
+# answer panel; only what is said changes. Only whole sentences are said
+# (REPLY_WORD_CAP / REPLY_SENTENCE_CAP). URLs, file paths and list items are
+# never spoken below Full: a short pointer is said instead, and only when the
+# answer is long enough to need it (POINTER_MIN_ANSWER_WORDS). Notices keep
+# the older budget (SPEECH_WORD_BUDGET, _notice_parts).
 
 import re as _re
 
@@ -772,6 +775,49 @@ POINTER_LINKS = "I put the links on screen."
 POINTER_LIST = "I put the list on screen."
 POINTER_DETAILS = "The details are on screen."
 CLAUSE_MIN_WORDS = 4          # a clause cut never leaves fewer words than this
+
+# What kind of line is being said (Api.speak's ``kind``; logged as a label
+# with the level and the word count, never the words).
+SPEECH_KINDS = ("reply", "narration", "question", "confirmation", "error", "alert",
+                "welcome-home", "briefing", "reminder", "research-ready", "job", "other")
+
+# Answers (replies) while the full answer is on screen (the chat and the
+# answer panel always show it): an answer within its level's word cap is said
+# whole; a longer one is cut to a headline of whole sentences (never mid-
+# sentence or mid-word), at most the level's sentence cap, skipping list,
+# code, long-number, link and path sentences. Tuned from the real run logs
+# (speech-report.md, Part B): Brief answers were 2-14 words, so Brief's cap
+# keeps every one of those whole and holds a long answer to one short
+# sentence; Normal about two sentences, Full about four. Quiet says no
+# answers (only questions, confirmations, errors and alerts).
+REPLY_WORD_CAP = {"quiet": 0, "brief": 15, "normal": 30, "full": 60}
+REPLY_SENTENCE_CAP = {"quiet": 0, "brief": 1, "normal": 2, "full": 4}
+# A headline's first sentence longer than its cap is still said whole when it
+# is at most this many times the cap; longer, only POINTER_ANSWER is said.
+HEADLINE_FIRST_SLACK = 1.5
+POINTER_ANSWER = "The full answer is on screen."
+# A pointer ("I put the links on screen.") is added only to an answer of at
+# least this many words (or when nothing else would be said): a short answer
+# is never made longer than itself by it (2026-12 logs: "said 9 of 7 words").
+POINTER_MIN_ANSWER_WORDS = 10
+# A sentence with a number of this many digits or more, or with more numbers
+# than LONG_NUMBER_COUNT, is detail for the screen (a table read aloud), never
+# a headline; one or two short numbers ("It's 42.") stay speakable.
+LONG_NUMBER_DIGITS = 6
+LONG_NUMBER_COUNT = 2
+
+# Caps for the speak() kinds that must be heard but can still run long:
+# errors, alerts and the Welcome home line. Whole sentences only; the first
+# sentence is always said whole. Confirmations and questions are NEVER cut
+# (a cut confirmation could hide what is being approved); reminders, the
+# briefing and research-ready keep their own short forms.
+KIND_WORD_CAP = {
+    "error": {"quiet": 20, "brief": 20, "normal": 30, "full": 45},
+    "alert": {"quiet": 20, "brief": 20, "normal": 30, "full": 45},
+    "welcome-home": {"quiet": 20, "brief": 20, "normal": 35, "full": 50},
+}
+
+_ON_SCREEN_RX = _re.compile(r"(?i)\bon (?:the |your )?screen\b")
 
 _URL_RX = _re.compile(r"(?i)\b(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|io|dev|"
                       r"edu|gov|co|ai|app|me|uk|de)(?:/\S*)?\b")
@@ -843,9 +889,56 @@ def spoken_answer(text, level, short=None, kind="answer"):
     """What Mist says for an answer ``text`` at ``level`` ("" = nothing).
     ``short`` is the model's own spoken line (done's parameter), used instead
     of ``text`` when it has one that is not longer than ``text``; ``kind``
-    "error" still speaks when quiet (at the brief budget). Full returns
-    ``text`` unchanged."""
+    "error" still speaks when quiet (at the brief cap). Full returns an
+    answer within its cap unchanged."""
     return spoken_answer_parts(text, level, short=short, kind=kind)[0]
+
+
+# The pointer sentence for what was left out of the speech ("" = nothing)
+def _pointer_for(kinds):
+    return (POINTER_LINKS if "link" in kinds else POINTER_LIST if "item" in kinds
+            else POINTER_DETAILS if kinds & {"path", "code", "number"} else "")
+
+
+# Whether a pointer may pad this answer (Part 2 rule: never a short answer,
+# never one that already says its content is on screen)
+def _pointer_allowed(text):
+    return _words(text) >= POINTER_MIN_ANSWER_WORDS and not _ON_SCREEN_RX.search(text)
+
+
+# The code in an answer: inline code spans and the lines of fenced blocks
+def _code_bits(text):
+    """(inline spans, fenced lines with the language tag), markup stripped
+    like _sentences, so a sentence can be matched after its backticks go."""
+    spans = [m.group(0).strip("`").strip() for m in _INLINE_CODE_RX.finditer(text)]
+    lines = []
+    for m in _FENCE_RX.finditer(text):
+        body = m.group(0)[3:]
+        body = body[:-3] if body.endswith(("```", "~~~")) else body
+        for line in body.split("\n"):                     # the first: the language tag
+            line = _MARKUP_RX.sub("", line).strip()
+            if line:
+                lines.append(line)
+    return [s for s in spans if len(s) >= 2], lines
+
+
+# A sentence's kind for a headline: code and long-number sentences are detail
+def _headline_kind(sentence, kind, code=((), ())):
+    """``kind`` from _sentences, or "code" (a dense code line, or one holding
+    the answer's inline code or lying in its fenced block: ``code`` from
+    _code_bits) or "number" (a long digit run, or more than
+    LONG_NUMBER_COUNT numbers)."""
+    if kind != "text":
+        return kind
+    spans, lines = code
+    if (_is_code_line(sentence) or any(sentence in line for line in lines)
+            or any(_re.search(r"(?<!\w)" + _re.escape(s) + r"(?!\w)", sentence) for s in spans)):
+        return "code"
+    numbers = _re.findall(r"\S*\d\S*", sentence)
+    if (len(numbers) > LONG_NUMBER_COUNT
+            or _re.search(r"\d{%d,}" % LONG_NUMBER_DIGITS, sentence)):
+        return "number"
+    return "text"
 
 
 def spoken_answer_parts(text, level, short=None, kind="answer"):
@@ -853,15 +946,114 @@ def spoken_answer_parts(text, level, short=None, kind="answer"):
     line was the source, and the pointer sentence appended ("" = none), so
     the log can say why ``said`` may hold more words than ``text``. The
     model line shortens the answer: one with more words than the answer is
-    not used (the answer itself is said, cut to the budget)."""
+    not used. ``kind``: "answer" (a reply; its full text is on screen: whole
+    up to REPLY_WORD_CAP, else a headline of whole sentences), "error" (said
+    even when quiet; whole sentences up to KIND_WORD_CAP["error"]) or
+    "notice" (briefing, research-ready, jobs: their short form, unchanged)."""
     level = speech_level_from_saved(level)
     text = str(text or "").strip()
-    if level == "full" or not text:
+    if not text:
         return text, False, ""
+    if kind == "notice":
+        return _notice_parts(text, level, short)
     if level == "quiet":
         if kind != "error":
             return "", False, ""
         level = "brief"
+    if kind == "error":
+        cap_words, cap_sentences = KIND_WORD_CAP["error"][level], 0
+    else:
+        cap_words, cap_sentences = REPLY_WORD_CAP[level], REPLY_SENTENCE_CAP[level]
+    if level == "full" and _words(text) <= cap_words:
+        return text, False, ""                         # Full: a short answer word for word
+    short = str(short or "").strip()
+    if short and _words(short) > _words(text):
+        short = ""
+    source = short or text
+    headline = _words(source) > cap_words
+    code = _code_bits(source) if headline else ((), ())
+    pieces = [(s, _headline_kind(s, k, code) if headline else k) for s, k in _sentences(source)]
+    kinds = {k for _, k in pieces}
+    if source is not text:
+        kinds |= {k for _, k in _sentences(text)}     # the full answer's links/lists
+    pointer = _pointer_for(kinds) if _pointer_allowed(text) else ""
+    room = cap_words - _words(pointer)
+    said = []
+    for sentence, k in pieces:
+        if k != "text":
+            continue                                   # never spoken: detail for the screen
+        if headline and cap_sentences and len(said) >= cap_sentences:
+            break
+        sentence = _close(sentence)
+        n = _words(sentence)
+        if sum(_words(s) for s in said) + n <= room:
+            said.append(sentence)
+            continue
+        # Never cut mid-sentence: a first sentence over the room is said
+        # whole (errors always; answers up to HEADLINE_FIRST_SLACK x cap).
+        if not said and (kind == "error" or n <= cap_words * HEADLINE_FIRST_SLACK):
+            said.append(sentence)
+        break
+    if not said and not pointer:                       # nothing else would be said
+        pointer = _pointer_for(kinds) or (POINTER_ANSWER if headline else "")
+    if (said and pointer and _words(" ".join(said)) + _words(pointer)
+            > cap_words * HEADLINE_FIRST_SLACK):
+        pointer = ""          # a first sentence over its room: never padded past the slack
+    if pointer:
+        said.append(pointer)
+    return " ".join(said).strip(), bool(short), pointer
+
+
+# Whole sentences of a line up to a word cap; the first sentence always whole
+def whole_sentences(text, max_words):
+    """``text`` (one spaced line) cut after the last whole sentence that fits
+    ``max_words``; never mid-sentence or mid-word. Within the cap: as is."""
+    text = " ".join(str(text or "").split())
+    if not text or _words(text) <= max_words:
+        return text
+    said = []
+    for piece in _SENTENCE_END_RX.split(text):
+        piece = piece.strip()
+        if not piece:
+            continue
+        if said and _words(" ".join(said)) + _words(piece) > max_words:
+            break
+        said.append(piece)
+    return " ".join(said)
+
+
+# A speak() line capped for its kind and level (errors, alerts, Welcome home)
+def cap_for_kind(text, kind, level):
+    """Whole sentences up to KIND_WORD_CAP[kind][level]; every other kind
+    (confirmations and questions above all) is returned unchanged."""
+    caps = KIND_WORD_CAP.get(kind)
+    if not caps:
+        return text
+    return whole_sentences(text, caps[speech_level_from_saved(level)])
+
+
+# Call a speech function with only the keyword arguments it accepts
+def call_speech(fn, *args, **kwargs):
+    """Stand-ins (tests, older engines) may not take ``kind`` or
+    ``input_mode``: those keywords are dropped for them, never an error."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if not any(p.kind == p.VAR_KEYWORD for p in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **kwargs)
+
+
+# A notice's spoken form (briefing, research-ready, jobs): the budget as before
+def _notice_parts(text, level, short=None):
+    """The pre-headline rule, kept for notices: Quiet nothing, Full all, else
+    whole sentences within SPEECH_WORD_BUDGET (a too-long first one cut at a
+    clause), plus the pointer under the same padding rule as answers."""
+    if level == "full":
+        return text, False, ""
+    if level == "quiet":
+        return "", False, ""
     budget = SPEECH_WORD_BUDGET[level]
     short = str(short or "").strip()
     if short and _words(short) > _words(text):
@@ -870,9 +1062,10 @@ def spoken_answer_parts(text, level, short=None, kind="answer"):
     pieces = _sentences(source)
     kinds = {k for _, k in pieces}
     if source is not text:
-        kinds |= {k for _, k in _sentences(text)}     # the full answer's links/lists
-    pointer = (POINTER_LINKS if "link" in kinds else POINTER_LIST if "item" in kinds
-               else POINTER_DETAILS if "path" in kinds else "")
+        kinds |= {k for _, k in _sentences(text)}
+    pointer = _pointer_for(kinds) if _pointer_allowed(text) else ""
+    if not any(k == "text" for _, k in pieces):
+        pointer = _pointer_for(kinds)                  # nothing else would be said
     room = budget - (_words(pointer) if pointer else 0)
     said = []
     for sentence, k in pieces:
@@ -903,7 +1096,8 @@ def spoken_answer_parts(text, level, short=None, kind="answer"):
 #   quiet  = never spoken,
 #   brief  = only one start line ("On it.") of a task expected to be long,
 #   normal = major steps only, at most one line per NARRATION_GAP_S, never
-#            the same line twice in a task, cut to NARRATION_MAX_WORDS,
+#            the same line twice in a task, cut to NARRATION_MAX_WORDS, and
+#            a step's line only once it ran NARRATION_FAST_STEP_S,
 #   full   = every line, word for word, as before.
 # Below Full nothing Mist says carries a URL, a file path or a long
 # identifier (speakable): the site name, the file name or a pointer to the
@@ -912,6 +1106,11 @@ def spoken_answer_parts(text, level, short=None, kind="answer"):
 
 NARRATION_GAP_S = 8.0          # normal: at most one narration line this often
 NARRATION_MAX_WORDS = 12       # normal: a narration line is cut to this
+# Normal: a line an action says while it runs is held this long and said only
+# if that action is still running then; a faster step stays silent (its line
+# would only start once the step was already over). Clicks, keys and window
+# ops finish well under it; launches, page loads and searches usually don't.
+NARRATION_FAST_STEP_S = 1.5
 ID_MAX_CHARS = 20              # a longer unbroken token is an identifier
 POINTER_PAGE = "the page on screen"
 POINTER_FILE = "the file on screen"

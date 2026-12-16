@@ -382,6 +382,11 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         </section>
 
         <section class="set-section" id="pane-assistant" data-cat="assistant" role="tabpanel" aria-labelledby="cat-assistant">
+          <h3 class="set-group">Answers</h3>
+          <div class="set-row" data-label="Speak answers to typed requests voice typed chat read aloud">
+            <div class="set-text"><span class="set-name">Speak typed answers</span><span class="set-hint">Off: answers to typed requests show on screen only.</span><span class="card-note" id="typed-speech-note" role="status"></span></div>
+            <div class="sw" id="sw-typed-speech"></div>
+          </div>
           <h3 class="set-group">Routines</h3>
           <div class="set-row" data-label="Routines saved routine trigger delete">
             <div class="set-text"><span class="set-name">Routines</span><span class="set-hint">Say 'remember this as a routine' after doing something.</span><span class="card-note" id="routines-note" role="status"></span></div>
@@ -655,7 +660,8 @@ const SETTING_SWITCHES=[['sw-wake','Listen for Welcome home'],['sw-cap','Subtitl
   ['sw-runlog','Save run logs'],['sw-wh','Welcome home'],
   ['sw-wh-vscode','Open my list and recap'],['sw-wh-details','Speak recap details'],
   ['sw-wh-launch','Listen at launch'],['sw-wh-clap','Clap-only mode'],
-  ['sw-wh-combo','Require clap AND phrase'],['sw-briefing','Briefing at first launch']];
+  ['sw-wh-combo','Require clap AND phrase'],['sw-briefing','Briefing at first launch'],
+  ['sw-typed-speech','Speak answers to typed requests']];
 for(const [id,label] of SETTING_SWITCHES){
   const sw=document.getElementById(id);if(sw)makeSwitch(sw,label);
 }
@@ -1057,7 +1063,7 @@ function openAPIModal(){
   apiModal.classList.add('open');
   showCategory(settingsCat);
   setSearch.focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('typedspeech',loadTypedSpeech);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
 }
 function closeAPIModal(){
   if(!apiModal.classList.contains('open'))return;
@@ -1405,6 +1411,19 @@ swBriefing.onclick=async()=>{
     const r=await pywebview.api.set_briefing_setting(!swBriefing.classList.contains('on'));
     setSw(swBriefing,!!(r&&r.on));briefingNote.textContent=(r&&!r.success)?(r.error||'Could not save this setting'):'';
   }catch(e){console.error('[briefing] save failed:',e);await loadBriefing();}
+};
+// ASSISTANT > ANSWERS (Api.get_speak_typed_answers / set_speak_typed_answers).
+const swTypedSpeech=document.getElementById('sw-typed-speech'),typedSpeechNote=document.getElementById('typed-speech-note');
+async function loadTypedSpeech(){
+  try{const r=await pywebview.api.get_speak_typed_answers();setSw(swTypedSpeech,!!(r&&r.on));typedSpeechNote.textContent='';}
+  catch(e){console.error('[typed speech] could not load:',e);typedSpeechNote.textContent='Could not load this setting';}
+}
+swTypedSpeech.onclick=async()=>{
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_speak_typed_answers(!swTypedSpeech.classList.contains('on'));
+    setSw(swTypedSpeech,!!(r&&r.on));typedSpeechNote.textContent=(r&&!r.success)?(r.error||'Could not save this setting'):'';
+  }catch(e){console.error('[typed speech] save failed:',e);await loadTypedSpeech();}
 };
 // ASSISTANT > CONTINUE: the unfinished task kept for "continue" (age only).
 const btnUnfinished=document.getElementById('btn-unfinished-forget'),unfinishedHint=document.getElementById('unfinished-hint');

@@ -90,6 +90,7 @@
 #   83. PAGE UPDATES AND PUSH-TO-TALK HANDOFF MARKS
 #   84. INPUT CLIPPING
 #   85. SPEECH SANITIZER TESTS
+#   86. SPEECH VERBOSITY TESTS
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -3692,23 +3693,27 @@ def test_a_short_answer_is_said_whole_at_every_spoken_level():
 
 
 def test_long_answers_keep_whole_sentences_within_the_budget():
+    # 2026-12-14 (speech verbosity): a 32-word answer is over Brief's 15 and
+    # Normal's 30 words, so each says a headline of whole sentences (Brief
+    # one, Normal two); Full's 60 words hold it all.
     brief = spoken_answer(_LONG, "brief")
     normal = spoken_answer(_LONG, "normal")
-    assert brief == ("The report has three parts and covers the whole year. "
-                     "Sales rose in every quarter, mostly in the north.")      # 19 words
-    assert normal.startswith(brief) and len(normal.split()) <= 45
-    assert normal == _LONG                      # 32 words: all of it fits in Normal
+    assert brief == "The report has three parts and covers the whole year."     # 10 words
+    assert normal == ("The report has three parts and covers the whole year. "
+                      "Sales rose in every quarter, mostly in the north.")      # 19 words
+    assert spoken_answer(_LONG, "full") == _LONG
     for said in (brief, normal):
-        assert said.endswith(".") and _LONG.startswith(said.split(". ")[0])
+        assert said.endswith(".") and _LONG.startswith(said)
 
 
-def test_a_first_sentence_over_the_budget_is_cut_at_a_clause():
+def test_a_long_single_sentence_is_never_cut_mid_sentence():
+    # Was cut at a clause before 2026-12-14; now a sentence is said whole or not
+    # at all: 25 words is over 1.5 x Brief's 15, so only the pointer is said;
+    # Normal (30) says it whole.
     text = ("The meeting moved to Thursday afternoon at three in the large room upstairs, "
             "because the projector downstairs broke and nobody could fix it before Friday.")
-    said = spoken_answer(text, "brief")
-    assert said == ("The meeting moved to Thursday afternoon at three in the large room "
-                    "upstairs, because the projector downstairs broke.")      # cut before "and"
-    assert len(said.split()) <= 20
+    assert spoken_answer(text, "brief") == tts_mod.POINTER_ANSWER
+    assert spoken_answer(text, "normal") == text
 
 
 def test_links_lists_and_paths_are_never_spoken():
@@ -3718,7 +3723,10 @@ def test_links_lists_and_paths_are_never_spoken():
     listed = spoken_answer(_LIST, "normal")
     assert listed == "You have three files. " + POINTER_LIST and "notes.txt" not in listed
     path = spoken_answer(r"I saved it. The file is at C:\Users\me\Documents\plan.txt.", "brief")
-    assert path == "I saved it. " + POINTER_DETAILS and "Users" not in path
+    assert path == "I saved it." and "Users" not in path         # 7 words: no pointer padding
+    path = spoken_answer(r"I saved the quarterly plan for you. The file is at "
+                         r"C:\Users\me\Documents\plan.txt.", "brief")
+    assert path == "I saved the quarterly plan for you. " + POINTER_DETAILS
     inline = spoken_answer("Open example.com/login to sign in.", "brief")
     assert "example" not in inline and inline.endswith(POINTER_LINKS)
 
@@ -3749,9 +3757,13 @@ def test_speak_answer_log_counts_add_up(monkeypatch, capsys):
                      short="The Notes Time routine ran and read your clipboard, sir.")
     out = capsys.readouterr().out
     assert "[Speech] brief: said 6 of 6 words\n" in out
+    # A 2-word answer gets no pointer padding any more (2026-12-14).
     Api.speak_answer(api, "Here: https://weather.example.com/today", short="Here.")
     out = capsys.readouterr().out
-    assert f"said 7 of 2 words (model line, +{len(POINTER_LINKS.split())}-word pointer)" in out
+    assert "said 1 of 2 words (model line)\n" in out
+    Api.speak_answer(api, _LINKS, short="I found two weather pages.")
+    out = capsys.readouterr().out
+    assert f"said 11 of 16 words (model line, +{len(POINTER_LINKS.split())}-word pointer)" in out
 
 
 def test_markup_is_dropped_before_speaking():
@@ -4473,3 +4485,348 @@ def test_the_sanitizer_never_touches_chat_or_answer_text():
     api_src = (_SAN_ROOT / "core" / "api.py").read_text(encoding="utf-8")
     assert api_src.count("clean_for_speech(") == 1        # only inside _clean_spoken
 
+
+
+# ============================================================
+# SPEECH VERBOSITY TESTS
+# ============================================================
+# 2026-12-14 (speech-report.md Part B): one content-free count line per spoken
+# line; no pointer padding on short answers; a headline of whole sentences
+# when the answer is on screen; caps by kind (confirmations and questions are
+# never cut); a typed request's answer is shown silently unless Settings >
+# Assistant "Speak answers to typed requests" is on; Normal skips the
+# narration of fast steps.
+
+from core.planner import _say_answer as _verb_say_answer  # noqa: E402
+from core.tts import (HEADLINE_FIRST_SLACK, KIND_WORD_CAP, NARRATION_FAST_STEP_S,  # noqa: E402
+                      POINTER_ANSWER, POINTER_MIN_ANSWER_WORDS, REPLY_SENTENCE_CAP,
+                      REPLY_WORD_CAP, SPEECH_KINDS, cap_for_kind, clean_for_speech,
+                      spoken_answer_parts, whole_sentences)
+
+_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+             "ninth", "tenth")
+_TEN = [f"The {w} sentence holds eight words in total." for w in _ORDINALS]
+
+
+class _VerbMemory:
+    """A user_profile stand-in: rows in a dict."""
+
+    def __init__(self, level="brief", rows=None):
+        self.rows = {"speech_level": level, **(rows or {})}
+
+    def get_profile(self, key, default=None):
+        return self.rows.get(key, default)
+
+    def set_profile(self, key, value):
+        self.rows[key] = value
+
+
+def _verb_api(level="brief", rows=None):
+    api = Api.__new__(Api)
+    api.memory = _VerbMemory(level, rows)
+    api.tts = _NarrTTS()
+    return api
+
+
+@pytest.mark.parametrize("level, count", [("quiet", 0), ("brief", 1), ("normal", 2),
+                                          ("full", 4)])
+def test_a_long_answer_becomes_a_headline_of_whole_sentences(level, count):
+    said = spoken_answer(" ".join(_TEN), level)
+    assert said == " ".join(_TEN[:count])
+    assert len(said.split()) <= REPLY_WORD_CAP[level]
+    assert count == min(REPLY_SENTENCE_CAP[level], REPLY_WORD_CAP[level] // 8)
+
+
+@pytest.mark.parametrize("level", ["brief", "normal", "full"])
+def test_short_answers_within_the_cap_are_said_whole(level):
+    short = "Done. I saved the file. It is in your Documents folder."     # 11 words
+    assert spoken_answer(short, level) == short
+    # Within the word cap, the sentence cap does not apply: all four said.
+    four = " ".join(_TEN[:3]) + " Done."                              # 25 words
+    if REPLY_WORD_CAP[level] >= 25:
+        assert spoken_answer(four, level) == four
+
+
+def test_a_headline_never_cuts_mid_sentence_or_mid_word():
+    pool = _TEN + ["Short one.", "This sentence is a good deal longer than the others are, "
+                   "with a clause or two and then some more words at the end."]
+    for level in ("brief", "normal", "full"):
+        for start in range(len(pool)):
+            text = " ".join(pool[start:] + pool[:start])
+            said = spoken_answer(text, level)
+            whole = {tts_mod._close(s) for s, _ in tts_mod._sentences(text)}
+            parts = [p for p in tts_mod._SENTENCE_END_RX.split(said) if p]
+            assert parts, (level, start)
+            for part in parts:
+                assert part in whole or part == POINTER_ANSWER, (level, part)
+
+
+def test_a_first_sentence_far_over_the_cap_is_replaced_by_the_pointer():
+    long_one = " ".join(["word"] * int(REPLY_WORD_CAP["brief"] * HEADLINE_FIRST_SLACK + 1)) + "."
+    assert spoken_answer(long_one + " Then a short one.", "brief") == POINTER_ANSWER
+    within = " ".join(["word"] * (REPLY_WORD_CAP["brief"] + 3)) + "."
+    assert spoken_answer(within + " Then a short one.", "brief") == within   # said whole
+
+
+def test_a_headline_skips_lists_code_and_long_numbers():
+    answer = ("Your order 55512345 was paid in full yesterday evening.\n"
+              "```powershell\nGet-ChildItem -Path C:\\temp\n```\n"
+              "- notes.txt\n- plan.docx\n"
+              "The parcel left the depot this morning.")
+    said = spoken_answer(answer, "brief")
+    assert said == "The parcel left the depot this morning. " + POINTER_LIST
+    for text, kind in (("It is 42 degrees.", "text"), ("Your 2 files are 3 MB.", "text"),
+                       ("The scores were 3, 5, 8 and 13.", "number"),
+                       ("Call 5551234567 now.", "number")):
+        assert tts_mod._headline_kind(text, "text") == kind, text
+    code = tts_mod._code_bits("Run `ls -la` first. Then the tools list.")
+    assert tts_mod._headline_kind("Run ls -la first.", "text", code) == "code"
+    assert tts_mod._headline_kind("Then the tools list.", "text", code) == "text"
+
+
+def test_the_pointer_never_pads_a_short_answer():
+    links = "\n1. https://a.example.com\n2. https://b.example.com"
+    said, _, pointer = spoken_answer_parts("Found it." + links, "brief")
+    assert (said, pointer) == ("Found it.", "")                   # 6 words: no padding
+    long_lead = "Here are the three weather pages I found for you today."
+    said, _, pointer = spoken_answer_parts(long_lead + links, "brief")
+    assert pointer == POINTER_LINKS and said == long_lead + " " + POINTER_LINKS
+    # The answer already says its content is on screen: no second pointer.
+    told = "I put the two weather pages on screen for you to pick from."
+    said, _, pointer = spoken_answer_parts(told + links, "brief")
+    assert pointer == "" and said == told
+    # Nothing else would be said: the pointer is the whole line.
+    assert spoken_answer("https://a.example.com/x", "brief") == POINTER_LINKS
+    # Never more words than a short answer unless nothing else is said.
+    for text in ("Done.", "Saved it.\n- a.txt", "Opened it.\nC:\\x\\y.txt",
+                 "Found 2 pages.\nhttps://a.example.com"):
+        assert len(text.split()) < POINTER_MIN_ANSWER_WORDS
+        said = spoken_answer(text, "brief")
+        assert len(said.split()) <= len(text.split()), text
+
+
+@pytest.mark.parametrize("level", ["quiet", "brief", "normal", "full"])
+def test_confirmations_and_questions_are_never_cut(level):
+    confirm = ("Should I run this command? It deletes the 42 temporary files in your "
+               "Downloads folder that are older than thirty days, including the two "
+               "large installers. Nothing else is touched, and the Recycle Bin is not "
+               "used, so they cannot be restored afterwards. Say yes to go ahead or no "
+               "to stop here.")
+    assert 250 <= len(confirm) <= 300
+    api = _verb_api(level)
+    for kind in ("confirmation", "question", "other"):
+        api.speak(confirm, kind=kind)
+    said = api.tts.said("say")
+    assert said[0] == said[1] == said[2]
+    assert len(said[0].split()) > max(c[level] for c in KIND_WORD_CAP.values())
+    assert "confirmation" not in KIND_WORD_CAP and "question" not in KIND_WORD_CAP
+
+
+@pytest.mark.parametrize("kind", ["error", "alert", "welcome-home"])
+@pytest.mark.parametrize("level", ["quiet", "brief", "normal", "full"])
+def test_errors_alerts_and_welcome_home_are_capped_by_whole_sentences(kind, level):
+    line = " ".join(_TEN)
+    api = _verb_api(level)
+    api.speak(line, kind=kind)
+    said = api.tts.said("say")[0]
+    cap = KIND_WORD_CAP[kind][level]
+    assert said == " ".join(_TEN[:cap // 8]) and len(said.split()) <= cap
+    # The first sentence is always said whole, even over the cap.
+    huge = " ".join(["word"] * (cap + 10)) + ". Next."
+    assert cap_for_kind(huge, kind, level) == " ".join(["word"] * (cap + 10)) + "."
+
+
+@pytest.mark.parametrize("kind", ["reminder", "briefing", "research-ready", "job"])
+def test_reminders_briefing_and_research_keep_their_own_form(kind):
+    line = " ".join(_TEN)
+    api = _verb_api("brief")
+    api.speak(line, kind=kind)
+    assert api.tts.said("say") == [line]
+
+
+def test_whole_sentences_trims_only_at_sentence_ends():
+    text = "One two three. Four five six seven. Eight nine ten eleven twelve."
+    assert whole_sentences(text, 8) == "One two three. Four five six seven."
+    assert whole_sentences(text, 2) == "One two three."
+    assert whole_sentences(text, 99) == text
+    assert whole_sentences("", 5) == ""
+
+
+def test_every_spoken_line_logs_its_kind_level_and_word_count_only(capsys):
+    api = _verb_api("brief")
+    api.speak("Should I delete the old backups now?", kind="confirmation")
+    api.speak(" ".join(_TEN), kind="error")
+    api.speak_answer("The weather is sunny and warm today.")
+    out = capsys.readouterr().out
+    assert "[Speech] spoke confirmation at brief: 7 words\n" in out
+    assert f"[Speech] spoke error at brief: 16 words (capped from 80)\n" in out
+    assert "[Speech] spoke reply at brief: 7 words\n" in out
+    assert "backups" not in out and "weather" not in out and "sentence" not in out
+    api = _verb_api("normal")
+    api._reset_narration()
+    api.speak_narration("Searching for lofi beats", major=True)
+    out = capsys.readouterr().out
+    assert "[Speech] spoke narration at normal: 4 words\n" in out and "lofi" not in out
+    assert set(SPEECH_KINDS) >= {"reply", "narration", "question", "confirmation", "error",
+                                 "alert", "welcome-home", "briefing", "reminder",
+                                 "research-ready"}
+
+
+def test_every_speech_call_site_names_its_kind():
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "core"
+    untagged = []
+    for name in ("agent.py", "api.py", "planner.py"):
+        tree = ast.parse((root / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "speak"):
+                untagged.append(f"{name}:{node.lineno}")          # a bare .speak(...) call
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "call_speech" and isinstance(node.args[0], ast.Attribute)
+                    and node.args[0].attr == "speak"
+                    and not any(k.arg == "kind" for k in node.keywords)):
+                untagged.append(f"{name}:{node.lineno}")
+    assert untagged == []
+
+
+def test_typed_requests_answer_silently_unless_the_setting_is_on(capsys):
+    from core.agent import AgentLoop
+
+    api = _verb_api("brief")
+    answer = "The weather is sunny and warm today."
+    assert api.speak_answer(answer, input_mode="text") == ""
+    assert api.tts.said("say") == []
+    assert "[Speech] brief: said 0 of 7 words (typed request)" in capsys.readouterr().out
+    assert api.speak_answer(answer, input_mode="voice") == answer
+    assert api.speak_answer(answer) == answer                       # a notice: no request
+    AgentLoop._speak_done(SimpleNamespace(api=api), answer, answer, "", input_mode="text")
+    _verb_say_answer(api, "Completed all 3 phases of Report.", "text")
+    assert api.tts.said("say") == [answer, answer]
+    AgentLoop._speak_done(SimpleNamespace(api=api), answer, answer, "", input_mode="voice")
+    assert api.tts.said("say") == [answer] * 3
+    # Errors and questions for a typed request still speak (speak(), not answers).
+    api.speak("I couldn't reach the model service.", kind="error")
+    api.speak("Which file should I open?", kind="question")
+    assert len(api.tts.said("say")) == 5
+    assert api.speak_answer("Typed failure summary.", kind="error", input_mode="text")
+    # The setting on: typed answers are said too.
+    api.set_speak_typed_answers(True)
+    assert api.speak_answer(answer, input_mode="text") == answer
+    assert api_mod.answer_speaks(api, "text") is True
+    assert api_mod.answer_speaks(SimpleNamespace(), "text") is False
+    assert api_mod.answer_speaks(SimpleNamespace(), "voice") is True
+
+
+def test_typed_chat_replies_follow_the_same_setting():
+    api = _verb_api("brief")
+    api.memory.add_conversation = lambda *_a: None
+    api._note_last_result = lambda *_a, **_k: None
+    api._screenq_reply("what is on screen", "A login page.", "text")
+    assert api.tts.said("say") == []
+    api.memory.rows["speak_typed_answers"] = "1"
+    api._screenq_reply("what is on screen", "A login page.", "text")
+    assert api.tts.said("say") == ["A login page."]
+
+
+def test_speak_typed_answers_setting_persists_and_defaults_off():
+    api = _verb_api()
+    assert api.get_speak_typed_answers() == {"on": False}
+    r = api.set_speak_typed_answers(True)
+    assert r == {"success": True, "on": True} and api.memory.rows["speak_typed_answers"] == "1"
+    again = Api.__new__(Api)                       # a relaunch reads the same row
+    again.memory = api.memory
+    assert again.get_speak_typed_answers() == {"on": True}
+    assert api.set_speak_typed_answers(False)["on"] is False
+    assert api.memory.rows["speak_typed_answers"] == "0"
+
+    def broken(*_a):
+        raise OSError("disk")
+    api.memory.set_profile = broken
+    bad = api.set_speak_typed_answers(True)
+    assert bad["success"] is False and bad["on"] is False
+    assert Api.__new__(Api).get_speak_typed_answers() == {"on": False}     # no database
+
+
+def test_the_settings_page_has_the_typed_answers_switch():
+    assert HTML.count('id="sw-typed-speech"') == 1
+    assert (HTML.index('id="pane-assistant"') < HTML.index('id="sw-typed-speech"')
+            < HTML.index('id="pane-voice"'))
+    assert "['sw-typed-speech','Speak answers to typed requests']" in HTML
+    assert "runStep('typedspeech',loadTypedSpeech)" in HTML
+    assert "pywebview.api.set_speak_typed_answers(" in HTML
+
+
+class _HeldTimer:
+    """threading.Timer stand-in: started, cancelled and fired by hand."""
+    made = []
+
+    def __init__(self, delay, fn):
+        self.delay, self.fn = delay, fn
+        self.daemon = False
+        self.started = self.cancelled = False
+        _HeldTimer.made.append(self)
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def test_normal_skips_the_narration_of_a_fast_step(monkeypatch, capsys):
+    _HeldTimer.made = []
+    monkeypatch.setattr(api_mod.threading, "Timer", _HeldTimer)
+    api = _verb_api("normal")
+    api._reset_narration()
+    seq = api._narration_step_begin()
+    assert api.speak_narration("Navigating to the results page", major=True) == ""
+    held = _HeldTimer.made[-1]
+    assert held.started and held.delay == NARRATION_FAST_STEP_S
+    api._narration_step_end(seq)                       # the step ended first: fast
+    assert held.cancelled and api.tts.said("narr") == []
+    assert "[Narration] normal: not said (fast step)" in capsys.readouterr().out
+    held.fn()                                          # a late tick says nothing
+    assert api.tts.said("narr") == []
+    # A slow step: still running when the timer fires, so the line is said.
+    seq = api._narration_step_begin()
+    api.speak_narration("Searching for lofi beats", major=True)
+    _HeldTimer.made[-1].fn()
+    api._narration_step_end(seq)
+    assert api.tts.said("narr") == ["Searching for lofi beats"]
+    assert "fast step" not in capsys.readouterr().out
+
+
+def test_narration_outside_normal_or_outside_a_step_is_unchanged(monkeypatch):
+    _HeldTimer.made = []
+    monkeypatch.setattr(api_mod.threading, "Timer", _HeldTimer)
+    for level, expect in (("quiet", []), ("brief", []),
+                          ("full", ["Navigating to the results page"])):
+        api = _verb_api(level)
+        api._reset_narration()
+        api._narration_step_begin()
+        api.speak_narration("Navigating to the results page", major=True)
+        assert api.tts.said("narr") == expect, level
+    assert _HeldTimer.made == []
+    api = _verb_api("normal")
+    api._reset_narration()
+    assert api.speak_narration("Opening Notepad", major=True) == "Opening Notepad"  # no step
+    api._reset_narration()                             # a new task: no rate limit yet
+    seq = api._narration_step_begin()
+    assert api.speak_narration("Still working.", major=True, key="heartbeat 1",
+                               step=False) == "Still working."     # the heartbeat
+    assert api.speak_narration("On it.", major=True, start=True) == ""   # rate (said <8 s ago)
+    api._narration_step_end(seq)
+    assert _HeldTimer.made == []
+
+
+def test_exec_sync_marks_each_action_for_narration():
+    api = _verb_api("normal")
+    seen = []
+    api._track_selection = lambda _a: None
+    api._act_hotkey = lambda _p: seen.append(api.__dict__.get("_narration_step")) or True
+    assert Api._exec_sync(api, "hotkey", "ctrl+s") is True
+    assert seen and seen[0] is not None
+    assert api.__dict__.get("_narration_step") is None

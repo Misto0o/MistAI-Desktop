@@ -72,6 +72,7 @@ import requests
 
 from . import planner, live_state as events
 from .floating_orb import signal_scope, orb_signal, task_finished
+from .tts import call_speech
 from .config import (
     describe_api_error,
     PROVIDERS,
@@ -450,17 +451,18 @@ def _say_status(api, text):
     if say is not None:
         say(text, major=True)
     else:
-        api.speak(text)
+        call_speech(api.speak, text, kind="narration")
 
 
-def _say_answer(api, text):
-    """An answer line cut to the speech level (Api.speak_answer)."""
+def _say_answer(api, text, input_mode=None):
+    """An answer line cut to the speech level (Api.speak_answer); a typed
+    request's answer follows Settings "Speak answers to typed requests"."""
     say = (getattr(api, "speak_answer", None)
            if callable(getattr(type(api), "speak_answer", None)) else None)
     if say is not None:
-        say(text)
+        call_speech(say, text, input_mode=input_mode)
     else:
-        api.speak(text)
+        call_speech(api.speak, text, kind="reply")
 
 
 # A goal that usually takes more than ~10 s: web work, or more than one
@@ -811,6 +813,7 @@ class PlanRunner:
 
     def _drive(self, record, plan, model, gender, input_mode, on_step):
         api = self.api
+        self._drive_input_mode = input_mode      # _finish: a typed request's answer
         api.bus.publish(
             events.TASK_STARTED,
             {"task_id": record.task_id, "name": record.name},
@@ -1012,7 +1015,7 @@ class PlanRunner:
             f"Stopped -- progress saved at {plan.progress()} phases. "
             f"Say 'resume {record.name}' to continue."
         )
-        self.api.speak(msg)
+        call_speech(self.api.speak, msg, kind="error")
         return {
             "success": False,
             "error": msg,
@@ -1051,9 +1054,10 @@ class PlanRunner:
         if success and last_speech.strip():
             speech = last_speech
         elif success:
-            _say_answer(self.api, speech)          # the generic answer: speech level applies
+            # the generic answer: speech level applies
+            _say_answer(self.api, speech, self.__dict__.get("_drive_input_mode"))
         else:
-            self.api.speak(speech)                 # a failure: always said
+            call_speech(self.api.speak, speech, kind="error")    # a failure: always said
         error = ""
         if not success:
             error = f"{failed} phase(s) failed, {blocked} blocked, {done} completed"
@@ -1543,7 +1547,7 @@ def ensure_visible_end(api, result, input_mode):
         outcome, reason = task_outcome(result if result.get("error") != "crash" else None)
         print(f"[Task] ended without an answer -- told the user ({reason or outcome})")
         if input_mode == "voice":
-            api.speak(msg)
+            call_speech(api.speak, msg, kind="error")
     except Exception as e:
         print(f"[Task] end message failed ({type(e).__name__})")
     return result
@@ -1597,7 +1601,7 @@ def _with_summary(api, result, input_mode):
             if speak_answer is not None:
                 speak_answer(text, kind="error")        # an unfinished task: said even when quiet
             else:
-                api.speak(text)
+                call_speech(api.speak, text, kind="error")
         remember = getattr(api, "_remember_unfinished", None)
         if callable(remember):
             remember(summary)

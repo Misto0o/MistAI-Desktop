@@ -1568,14 +1568,25 @@ def test_typed_stop_interrupts_an_active_agent_instead_of_becoming_filler():
     api.tts = SimpleNamespace(interrupt=lambda: interrupted.append(True))
     spoken = []
     api.speak = lambda text, **_kwargs: spoken.append(text)
-    api.memory = SimpleNamespace(get_profile=lambda _key, default: default)
+    rows = {}
+    api.memory = SimpleNamespace(get_profile=lambda key, default: rows.get(key, default))
 
     result = Api.ask_mistai(api, "stop")
 
     assert result["success"] is True
+    assert result["command"]["speech"] == "Stopping."      # shown in the chat
     assert api._stop_requested.is_set()
     assert interrupted == [True]
+    # A typed request's reply is shown, not said (Speak answers to typed
+    # requests, default off, 2026-12-14); with the setting on, or by voice, it is said.
+    assert spoken == []
+    rows["speak_typed_answers"] = "1"
+    assert api._agent_lock.locked()                 # Stop asks; the agent releases it
+    Api.ask_mistai(api, "stop")
     assert spoken == ["Stopping."]
+    rows["speak_typed_answers"] = "0"
+    Api.ask_mistai(api, "stop", input_mode="voice")
+    assert spoken == ["Stopping.", "Stopping."]
 
 
 def test_stop_wakes_a_pending_text_confirmation_with_a_stop_sentinel():
@@ -3181,13 +3192,14 @@ def test_quiet_still_says_errors_the_greeting_and_questions(monkeypatch):
     from core import agent as agent_mod
 
     src = inspect.getsource(agent_mod)
-    assert "self.api.speak(question)" in src and "speak_answer(question" not in src
+    assert ('call_speech(self.api.speak, question, kind="question")' in src
+            and "speak_answer(question" not in src)
 
 
 def test_the_budget_note_goes_in_the_task_message_not_the_system_prompt():
     from core.agent import AgentLoop
 
-    for level, note in (("brief", "at most 20 words"), ("normal", "at most 45 words"),
+    for level, note in (("brief", "at most 15 words"), ("normal", "at most 30 words"),
                         ("quiet", None), ("full", None)):
         api = _speech_api(level)
         text = AgentLoop._task_with_speech_note(SimpleNamespace(api=api), "Find the weather")
@@ -3213,7 +3225,8 @@ def test_done_speaks_the_models_short_line_and_keeps_a_caveat():
 
     api = _speech_api("brief")
     loop = SimpleNamespace(api=api)
-    full = "Here are the results:\n1. https://a.example.com\n2. https://b.example.com"
+    full = ("Here are the results I found for you:\n1. https://a.example.com\n"
+            "2. https://b.example.com")
     AgentLoop._speak_done(loop, full, full, "I found two pages.")
     assert api.said == ["I found two pages. I put the links on screen."]
     api.said.clear()
@@ -4278,7 +4291,7 @@ def test_the_checker_claims_each_due_reminder_once_and_adds_no_row(monkeypatch, 
         assert len(api.noticed) == 1
         kind, text, spoken, k = api.noticed[0]
         assert kind == "alert" and text == f"Reminders: {_REM_TEXT}; second one" == spoken
-        assert k == {"show_now": True, "speech_wait_s": 120.0}
+        assert k == {"show_now": True, "speech_wait_s": 120.0, "speech_kind": "reminder"}
         assert _rem_rows(api) == [(_REM_TEXT, 1, True, True), ("second one", 1, True, True),
                                   ("later", 0, True, False)]  # fired: done, no new pending row
         assert api.memory.get_stats()["pending_reminders"] == 1

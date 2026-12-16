@@ -74,7 +74,7 @@ from .tools import (CLICK_FAMILY, READ_RESULT_CHARS, RUN_COMMAND_TIMEOUT_S, SPEC
                     action_menu, arg_problem, command_is_mutating, command_opens_something,
                     command_timeout, describe_command)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
-from .tts import dropped_count as tts_dropped_count
+from .tts import call_speech, dropped_count as tts_dropped_count
 
 # Sentinel the read_screen_text vision prompt asks for when the answer is not
 # on screen (core/api.py read_screen_text).
@@ -1538,7 +1538,7 @@ class AgentLoop:
         """Nothing more runs in this task: the pending action was cancelled
         and the user's message runs as a new request when it ends."""
         print("  [Confirm] task ends for the new request")
-        self.api.speak(NEW_REQUEST_SPEECH)
+        call_speech(self.api.speak, NEW_REQUEST_SPEECH, kind="error")
         if step_times is not None:
             self._print_step_times(steps_taken, step_times)
         return {"success": False, "error": NOT_CONFIRMED_ERROR,
@@ -2430,26 +2430,28 @@ class AgentLoop:
     # SPOKEN DONE LINE
     # ------------------------------------------------------------
 
-    def _speak_done(self, speech, said_by_model, param):
+    def _speak_done(self, speech, said_by_model, param, input_mode=None):
         """Say the done answer at the speech level (Api.speak_answer): the
         model's short line (done's parameter) when it gave one; when a done
         check added a caveat ("could not confirm ..."), that caveat is what is
-        said instead, so a short line never drops it. Stand-ins whose class
-        has no speak_answer (mocks) keep the old whole-speech call."""
+        said instead, so a short line never drops it. ``input_mode`` "text"
+        (a typed request) is said only with Settings "Speak answers to typed
+        requests" on (Api.speak_answer decides). Stand-ins whose class has no
+        speak_answer (mocks) keep the old whole-speech call."""
         speak_answer = (getattr(self.api, "speak_answer", None)
                         if callable(getattr(type(self.api), "speak_answer", None)) else None)
         if speak_answer is None:
-            self.api.speak(speech)
+            call_speech(self.api.speak, speech, kind="reply")
             return
         short = str(param or "").strip()
         if speech != said_by_model:
             short = (speech[len(said_by_model):].strip()
                      if said_by_model and speech.startswith(said_by_model) else speech)
         try:
-            speak_answer(speech, short=short or None)
+            call_speech(speak_answer, speech, short=short or None, input_mode=input_mode)
         except Exception as e:
             print(f"[Speech] answer budget failed ({type(e).__name__}); said in full")
-            self.api.speak(speech)
+            call_speech(self.api.speak, speech, kind="reply")
 
     def _task_with_speech_note(self, task):
         """The task's first message plus the speech level's one-line note
@@ -2834,7 +2836,7 @@ class AgentLoop:
                         print(f"[AgentLoop] all models failed -- told the user "
                               f"({'key rejected' if message == KEY_REJECTED_SPEECH else 'service down' if message == MODEL_SERVICE_DOWN_SPEECH else 'backend message'})")
                         if input_mode == "voice":
-                            self.api.speak(message)
+                            call_speech(self.api.speak, message, kind="error")
                         return {"success": False, "error": message, "speech": message}
 
                     raw = r.json().get("response", "")
@@ -2849,7 +2851,7 @@ class AgentLoop:
                     PROVIDERS.failed("AgentLoop", current, exc=e)
                     self._publish_step("failed")    # the orb goes home, panels close
                     if input_mode == "voice":
-                        self.api.speak(NETWORK_FAILURE_SPEECH)
+                        call_speech(self.api.speak, NETWORK_FAILURE_SPEECH, kind="error")
                     return {"success": False, "error": NETWORK_FAILURE_SPEECH,
                             "speech": NETWORK_FAILURE_SPEECH}
                 self.record_time("llm", time.monotonic() - llm_t0, step_times)
@@ -3183,7 +3185,7 @@ class AgentLoop:
                     # decline signature), and nothing else is tried.
                     speech = unclear_answer_speech(action)
                     print("  [Confirm] not confirmed; the phase ends")
-                    self.api.speak(speech)
+                    call_speech(self.api.speak, speech, kind="error")
                     self._print_step_times(steps_taken, step_times)
                     return {"success": False, "error": NOT_CONFIRMED_ERROR,
                             "speech": speech, "steps": steps_taken}
@@ -3246,7 +3248,7 @@ class AgentLoop:
                     history.append({"role": "user", "content": f"[OBSERVATION] {ZERO_ACTION_NOTE}"})
                     continue
                 print("  [DoneCheck] zero-action done again; not reported as done")
-                self.api.speak(ZERO_ACTION_SPEECH)
+                call_speech(self.api.speak, ZERO_ACTION_SPEECH, kind="error")
                 self._print_step_times(steps_taken, step_times)
                 return {"success": False, "error": "no action taken",
                         "speech": ZERO_ACTION_SPEECH, "steps": steps_taken}
@@ -3269,7 +3271,7 @@ class AgentLoop:
                 continue
             if missing:
                 print("  [DoneCheck] file still missing; not reported as done")
-                self.api.speak(FILE_NOT_SAVED_SPEECH)
+                call_speech(self.api.speak, FILE_NOT_SAVED_SPEECH, kind="error")
                 self._print_step_times(steps_taken, step_times)
                 return {"success": False, "error": "file not saved",
                         "speech": FILE_NOT_SAVED_SPEECH, "steps": steps_taken}
@@ -3373,7 +3375,7 @@ class AgentLoop:
                 with waiting_scope(self.api, "ask", input_mode, question):  # the orb waits
                     if input_mode == "voice":
                         dropped = tts_dropped_count(self.api.tts)
-                        self.api.speak(question)
+                        call_speech(self.api.speak, question, kind="question")
                         while self.api.tts.speaking:
                             time.sleep(0.05)
                         profile = confirm_listen_profile()   # MISTAI_CONFIRM_LISTEN A/B
@@ -3467,7 +3469,7 @@ class AgentLoop:
                     # Its one reminder is used (or there is no room for it) and
                     # there is still no answer: say so, never finish silently.
                     print("  [DoneCheck] Still no answer; finishing with an honest line")
-                    self.api.speak(NO_ANSWER_SPEECH)
+                    call_speech(self.api.speak, NO_ANSWER_SPEECH, kind="error")
                     self._print_step_times(steps_taken, step_times)
                     return {"success": False, "error": "no answer",
                             "speech": NO_ANSWER_SPEECH, "steps": steps_taken}
@@ -3505,7 +3507,7 @@ class AgentLoop:
                               f"{OWNERSHIP_SOURCE_SPEECH[label]}").strip()
                 if speech:
                     self._publish_step("done", speech)
-                    self._speak_done(speech, said_by_model, param)
+                    self._speak_done(speech, said_by_model, param, input_mode=input_mode)
                 self._print_step_times(steps_taken, step_times)
                 return {"success": True, "speech": speech, "steps": steps_taken}
 
@@ -3546,7 +3548,7 @@ class AgentLoop:
                 if verdict == "unclear":
                     speech = unclear_answer_speech(action)
                     print("  [Confirm] not confirmed; the phase ends")
-                    self.api.speak(speech)
+                    call_speech(self.api.speak, speech, kind="error")
                     self._print_step_times(steps_taken, step_times)
                     return {"success": False, "error": NOT_CONFIRMED_ERROR,
                             "speech": speech, "steps": steps_taken}
@@ -3868,7 +3870,7 @@ class AgentLoop:
             loop_verdict = cycle_guard.record(action, param)
             if loop_verdict == "stop":
                 print("  [Loop] the same steps repeated again after a warning; the phase ends")
-                self.api.speak(LOOP_SPEECH)
+                call_speech(self.api.speak, LOOP_SPEECH, kind="error")
                 self._print_step_times(steps_taken, step_times)
                 return {"success": False, "error": "loop", "speech": LOOP_SPEECH,
                         "steps": steps_taken}

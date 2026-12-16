@@ -151,8 +151,20 @@ from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
 from .tts import NeuralTTS, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
 from .tts import (SPEECH_LEVEL_HINT, SPEECH_LEVEL_KEY, SPEECH_LEVELS, SPEECH_WORD_BUDGET,
                   NarrationGate, clean_for_speech, speakable, speech_level_from_saved,
-                  spoken_answer_parts)
+                  spoken_answer_parts, REPLY_WORD_CAP, cap_for_kind, call_speech,
+                  NARRATION_FAST_STEP_S)
 from .workspace import Workspace
+
+
+# Whether the answer to a request that came by ``input_mode`` is said aloud
+def answer_speaks(api, input_mode):
+    """Voice: always. Typed: only with Settings "Speak answers to typed
+    requests" on (Api._reply_speaks); a stand-in without it stays silent,
+    as typed chat replies always were."""
+    if input_mode == "voice":
+        return True
+    check = getattr(api, "_reply_speaks", None)
+    return callable(check) and check(input_mode) is True
 
 # ============================================================
 # OPTIONAL MODULES AND HANDLER SETTINGS
@@ -2032,7 +2044,7 @@ class WelcomeHomeActionsMixin:
             print("[WelcomeHome] skipped (task running)")
             self._welcome_gate_cancel(gated)
             if source in ("typed", "voice"):
-                self.speak(WELCOME_BUSY_SPEECH)
+                call_speech(self.speak, WELCOME_BUSY_SPEECH, kind="welcome-home")
             return {"success": False, "error": "busy", "busy": True, "steps": 0,
                     "command": {"action": "done", "parameter": "", "speech": WELCOME_BUSY_SPEECH}}
         if gated is None:
@@ -2059,10 +2071,10 @@ class WelcomeHomeActionsMixin:
             reminders, unfinished = self._welcome_recap_extras(parts)
             speech = greeting.spoken_line(greeting.response_for(settings), shown,
                                           settings["speak_details"])
-            self.speak(speech)
+            call_speech(self.speak, speech, kind="welcome-home")
             problem, failed = self._welcome_open_list(items, notes)
             if problem:
-                self.speak(problem)
+                call_speech(self.speak, problem, kind="welcome-home")
             recap = greeting.welcome_recap(shown, reminders, unfinished, parts, failed)
             missed = self._take_missed_reminders() if parts["reminders"] else None
             if missed and missed["line"]:           # merged: one recap, not two notices
@@ -3182,7 +3194,8 @@ class InitiativeActionsMixin:
             return ""
 
     def _screenq_reply(self, message, reply, input_mode, ok=True):
-        """Store, remember and (in voice mode) speak the reply; the chat shape."""
+        """Store, remember and (in voice mode, or typed with Speak answers to
+        typed requests on) speak the reply; the chat shape."""
         try:
             self.memory.add_conversation("user", message)
             self.memory.add_conversation("assistant", reply)
@@ -3192,7 +3205,7 @@ class InitiativeActionsMixin:
             self._note_last_result(reply)
         except Exception:
             pass
-        if input_mode == "voice":
+        if answer_speaks(self, input_mode):
             self.speak_answer(reply)
         return {"success": ok, "command": {"action": "done", "parameter": "", "speech": reply},
                 "steps": 0, "error": ""}
@@ -3265,13 +3278,23 @@ class InitiativeActionsMixin:
         return waited, idle
 
     def notify_user(self, kind, text, spoken="", card=True, still_wanted=None, on_shown=None,
-                    show_now=False, speech_wait_s=None):
+                    show_now=False, speech_wait_s=None, speech_kind=None):
         """Show ``text`` (and say ``spoken``) when Mist is idle, on a daemon
         thread. ``still_wanted()`` False at delivery drops it; ``on_shown(how)``
-        is called with "shown" or "chat only". ``show_now`` (fired reminders):
+        is called with "shown" or "chat only". ``speech_kind`` labels the
+        spoken line (tts.SPEECH_KINDS; default "alert", "briefing" or "job"
+        from ``kind``). ``show_now`` (fired reminders):
         the card and the orb note at once, and only the speech waits for idle,
         at most ``speech_wait_s``, then it is dropped. Returns the thread."""
         gate = self.__dict__.setdefault("_notice_lock", threading.Lock())
+        label = speech_kind or (kind if kind in ("alert", "briefing", "job") else "other")
+
+        def say_notice():
+            # alert = speak() at every level; others = their short notice form
+            if kind == "alert":
+                call_speech(self.speak, spoken, kind=label)
+            else:
+                call_speech(self.speak_answer, spoken, kind="notice", label=label)
 
         def deliver_now():
             with gate:
@@ -3293,10 +3316,7 @@ class InitiativeActionsMixin:
                 waited, idle = self._notice_wait_idle(limit)
                 if idle:
                     with gate:
-                        if kind == "alert":
-                            self.speak(spoken)
-                        else:
-                            self.speak_answer(spoken)
+                        say_notice()
                     print(f"[Notice] {kind} spoken" + (f" (waited {waited:.0f}s)" if waited else ""))
                 else:
                     print(f"[Notice] {kind} speech dropped (busy for {waited:.0f}s)")
@@ -3321,10 +3341,7 @@ class InitiativeActionsMixin:
                         except Exception as e:
                             print(f"[Notice] note panel failed ({type(e).__name__})")
                     if spoken:
-                        if kind == "alert":
-                            self.speak(spoken)
-                        else:
-                            self.speak_answer(spoken)
+                        say_notice()
                 print(f"[Notice] {kind} {how}" + (f" (waited {waited:.0f}s)" if waited else ""))
                 if on_shown is not None:
                     on_shown(how)
@@ -3647,7 +3664,7 @@ class InitiativeActionsMixin:
         level = self.speech_level()
         spoken = spoken_short if level in ("quiet", "brief") else spoken_full
         return self.notify_user("alert", text, spoken, show_now=True,
-                                speech_wait_s=self.REMINDER_SPEECH_WAIT_S)
+                                speech_wait_s=self.REMINDER_SPEECH_WAIT_S, speech_kind="reminder")
 
     # ------------------------------------------------------------
     # Settings > Assistant > Reminders: the upcoming list and cancel
@@ -3775,8 +3792,9 @@ class InitiativeActionsMixin:
             pass
         if job.state == "done" and isinstance(result, dict) and result.get("context"):
             self._note_job_context(result["context"])
+        label = "research-ready" if getattr(job, "kind", "") == "research" else "job"
         return self.notify_user("job", text, spoken, show_now=True,
-                                speech_wait_s=self.JOB_SPEECH_WAIT_S)
+                                speech_wait_s=self.JOB_SPEECH_WAIT_S, speech_kind=label)
 
     # A finished job's result into the context store, marked as outside text
     def _note_job_context(self, context):
@@ -3856,7 +3874,7 @@ class InitiativeActionsMixin:
             self.memory.add_conversation("assistant", reply)
         except Exception:
             pass
-        if input_mode == "voice":
+        if answer_speaks(self, input_mode):
             self.speak_answer(reply)
         return {"success": ok, "command": {"action": "done", "parameter": "", "speech": reply},
                 "steps": 0, "error": "" if ok else "job busy", "research": ok}
@@ -4068,7 +4086,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self.last_tts_error = str(message or "Speech engine failed")
         self._notify_js(f'handleTtsError("{esc(self.last_tts_error)}")')
 
-    def speak(self, text, interrupt=False):
+    def speak(self, text, interrupt=False, kind="other"):
         """Say a line that must be heard: a question, a confirmation, an
         error, the Welcome home greeting, or an answer already cut by
         speak_answer. Narration still playing or queued is cut first, so it
@@ -4076,15 +4094,22 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         identifiers are replaced by something worth saying (speakable). At
         every level the line is then cleaned for the voice (clean_for_speech:
         no markdown, code, symbols or links read aloud); the subtitle shows
-        exactly that cleaned line. The chat keeps the original text."""
+        exactly that cleaned line. The chat keeps the original text.
+        ``kind`` (tts.SPEECH_KINDS) is logged with the word count; errors,
+        alerts and Welcome home lines are cut to whole sentences within
+        their cap (tts.cap_for_kind); confirmations and questions never."""
         if not text:
             return
-        said = text if self.speech_level() == "full" else (speakable(text) or text)
+        level = self.speech_level()
+        said = text if level == "full" else (speakable(text) or text)
         said = self._clean_spoken(said)
+        full_words = len(said.split())
+        said = cap_for_kind(said, kind, level)
         if not said:
             if interrupt:
                 self.tts.say("", interrupt=True)
             return
+        self._log_spoken(kind, level, said, full_words)
         self._last_spoke_at = time.monotonic()  # the heartbeat counts from here
         if not interrupt:
             self._cut_narration()
@@ -4092,6 +4117,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self.tts.say(said, interrupt=interrupt)
 
     speak_now = speak
+
+    # One content-free line per spoken line: its kind, the level, the words said
+    def _log_spoken(self, kind, level, said, before=None):
+        """``before``: the word count before a kind cap (logged only when the
+        cap removed words). Never the words themselves."""
+        n = len(str(said or "").split())
+        cut = f" (capped from {before})" if before is not None and before > n else ""
+        print(f"[Speech] spoke {kind or 'other'} at {level}: {n} words{cut}")
 
     # Clean one line for the voice and log what was dropped (counts only).
     def _clean_spoken(self, text):
@@ -4116,16 +4149,23 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         if isinstance(n, int) and n > 0:
             print(f"[Narration] cut {n} line(s) for a more important one")
 
-    def speak_narration(self, text, major=False, start=False, long_task=False, key=None):
+    def speak_narration(self, text, major=False, start=False, long_task=False, key=None,
+                        step=True):
         """Say a narration/status line at the speech level (tts NARRATION
         BUDGET): Quiet never, Brief only a long task's start line, Normal
         major lines rate-limited and never repeated, Full as before. It goes
         on the TTS narration channel, which any speak() cuts off. Returns
-        what was said ("" = nothing). Logs labels only."""
+        what was said ("" = nothing, or held: see below). Logs labels only.
+        At Normal a line said while an action runs (``step``; the heartbeat
+        passes False) is held NARRATION_FAST_STEP_S and said only if that
+        action is still running then (_hold_step_narration)."""
+        level = self.speech_level()
+        if (level == "normal" and step and not start
+                and self.__dict__.get("_narration_step") is not None):
+            return self._hold_step_narration(text, major, key)
         gate = self.__dict__.get("_narration_gate")
         if gate is None:
             gate = self.__dict__.setdefault("_narration_gate", NarrationGate())
-        level = self.speech_level()
         now = time.monotonic()
         said, label = gate.decide(text, level, now, major=major, start=start,
                                   long_task=long_task, key=key)
@@ -4138,8 +4178,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return ""
         say = getattr(getattr(self, "tts", None), "say_narration", None)
         if not callable(say):
-            self.speak(said)             # a stand-in engine with no narration channel
+            # a stand-in engine with no narration channel
+            call_speech(self.speak, said, kind="narration")
             return said
+        self._log_spoken("narration", level, said)
         self._last_spoke_at = now
         self._show_subtitle(said)
         say(said)
@@ -4150,6 +4192,68 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         gate = self.__dict__.get("_narration_gate")
         if gate is not None:
             gate.reset()
+
+    # ------------------------------------------------------------
+    # NARRATION OF FAST STEPS (Normal)
+    # ------------------------------------------------------------
+    # _exec_sync marks each action's run (_narration_step_begin / _end). At
+    # Normal a narration line said during that run is held for
+    # NARRATION_FAST_STEP_S on a daemon timer: still the same action then =
+    # the line goes through the NarrationGate as before; the action already
+    # over = it is dropped (log "not said (fast step)"), so a quick click or
+    # key never starts a line after it finished. One held line per action
+    # (a newer one replaces it). Full, Quiet and Brief are unchanged.
+
+    # An action starts running: a number that names this run
+    def _narration_step_begin(self):
+        lock = self.__dict__.setdefault("_narration_lock", threading.Lock())
+        with lock:
+            seq = self.__dict__.get("_narration_seq", 0) + 1
+            self.__dict__["_narration_seq"] = seq
+            self.__dict__["_narration_step"] = seq
+        return seq
+
+    # The action ``seq`` ended: its held line (if any) was a fast step's
+    def _narration_step_end(self, seq):
+        lock = self.__dict__.setdefault("_narration_lock", threading.Lock())
+        with lock:
+            if self.__dict__.get("_narration_step") == seq:
+                self.__dict__["_narration_step"] = None
+            held = self.__dict__.get("_narration_held")
+            if held is None or held[0] != seq:
+                return
+            self.__dict__["_narration_held"] = None
+        held[1].cancel()
+        print("[Narration] normal: not said (fast step)")
+
+    # Hold a step's narration line; say it if the step is still running later
+    def _hold_step_narration(self, text, major, key):
+        lock = self.__dict__.setdefault("_narration_lock", threading.Lock())
+        with lock:
+            seq = self.__dict__.get("_narration_step")
+            if seq is None:
+                hold = False
+            else:
+                hold, old = True, self.__dict__.get("_narration_held")
+
+                def fire():
+                    with lock:
+                        mine = self.__dict__.get("_narration_held")
+                        if mine is None or mine[1] is not timer:
+                            return                   # ended or replaced meanwhile
+                        self.__dict__["_narration_held"] = None
+                    self.speak_narration(text, major=major, key=key, step=False)
+
+                timer = threading.Timer(NARRATION_FAST_STEP_S, fire)
+                timer.daemon = True
+                self.__dict__["_narration_held"] = (seq, timer)
+        if not hold:
+            return self.speak_narration(text, major=major, key=key, step=False)
+        if old is not None:
+            old[1].cancel()
+            print("[Narration] normal: not said (replaced)")
+        timer.start()
+        return ""
 
     # ------------------------------------------------------------
     # HOW MUCH MIST SPEAKS
@@ -4173,7 +4277,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     def get_speech_level(self):
         level = self.speech_level()
         return {"level": level, "levels": list(SPEECH_LEVELS), "hint": SPEECH_LEVEL_HINT,
-                "budgets": dict(SPEECH_WORD_BUDGET)}
+                "budgets": {k: REPLY_WORD_CAP[k] for k in SPEECH_WORD_BUDGET}}
 
     def set_speech_level(self, level):
         value = str(level or "").strip().lower()
@@ -4194,13 +4298,21 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         level = self.speech_level()
         if level not in SPEECH_WORD_BUDGET:
             return ""
-        return (f"[Spoken reply: at most {SPEECH_WORD_BUDGET[level]} words, no links or paths; "
+        return (f"[Spoken reply: at most {REPLY_WORD_CAP[level]} words, no links or paths; "
                 "put it in done's parameter. \"speech\" stays the full answer.]")
 
-    def speak_answer(self, text, short=None, kind="answer"):
+    def speak_answer(self, text, short=None, kind="answer", input_mode=None, label=None):
         """Say ``text`` (an answer) cut to the speech level; ``short`` is the
-        model's own spoken line. Returns what was said ("" = nothing)."""
+        model's own spoken line. Returns what was said ("" = nothing).
+        ``input_mode`` "voice" | "text" names the request it answers (None =
+        no request: a notice): a typed request's answer is shown silently
+        unless Settings "Speak answers to typed requests" is on. ``label``
+        is the speech kind for the count log (default from ``kind``)."""
         level = self.speech_level()
+        if kind == "answer" and input_mode is not None and not self._reply_speaks(input_mode):
+            print(f"[Speech] {level}: said 0 of {len(str(text or '').split())} words "
+                  "(typed request)")
+            return ""
         said, model_line, pointer = spoken_answer_parts(text, level, short=short, kind=kind)
         if level != "full":
             # N counts every word said; a pointer sentence ("I put the links
@@ -4211,8 +4323,40 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                   f"{len(str(text or '').split())} words"
                   + (f" ({', '.join(labels)})" if labels else ""))
         if said:
-            self.speak(said)
+            label = label or {"answer": "reply", "error": "error"}.get(kind, "other")
+            call_speech(self.speak, said, kind=label)
         return said
+
+    # ------------------------------------------------------------
+    # SPEAK ANSWERS TO TYPED REQUESTS
+    # ------------------------------------------------------------
+    # Settings > Assistant (user_profile speak_typed_answers, default off):
+    # off = an answer to a typed request is shown, not said; a voice request
+    # speaks as before. Questions, confirmations, errors and alerts are not
+    # answers and keep their own rules. Read at call time.
+    SPEAK_TYPED_KEY = "speak_typed_answers"
+
+    # True when the answer to a request that came this way is said
+    def _reply_speaks(self, input_mode):
+        if input_mode == "voice":
+            return True
+        try:
+            return str(self.memory.get_profile(self.SPEAK_TYPED_KEY, "0")) == "1"
+        except Exception:
+            return False
+
+    def get_speak_typed_answers(self):
+        return {"on": self._reply_speaks("text")}
+
+    def set_speak_typed_answers(self, on):
+        try:
+            self.memory.set_profile(self.SPEAK_TYPED_KEY, "1" if on else "0")
+        except Exception as e:
+            print(f"[Speech] typed-answers setting not saved ({type(e).__name__})")
+            return {"success": False, "on": self._reply_speaks("text"),
+                    "error": "Could not save this setting"}
+        print(f"[Speech] answers to typed requests: {'spoken' if on else 'shown only'}")
+        return {"success": True, "on": bool(on)}
 
     # -- Heartbeat ("Still working.") ------------------------------------------
 
@@ -4269,7 +4413,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         hb["count"] += 1
         hb["since"] = now
         print(f"[Heartbeat] {hb['count']}/{HEARTBEAT_MAX}")
-        self.speak_narration(HEARTBEAT_SPEECH, major=True, key=f"heartbeat {hb['count']}")
+        self.speak_narration(HEARTBEAT_SPEECH, major=True, key=f"heartbeat {hb['count']}",
+                             step=False)
         if hb["count"] < HEARTBEAT_MAX:
             self._schedule_heartbeat(hb, HEARTBEAT_SECONDS)
 
@@ -5946,7 +6091,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             heard = None
             if input_mode == "voice":
                 dropped = _tts_dropped(self.tts)
-                self.speak(question)
+                call_speech(self.speak, question, kind="confirmation")   # never cut
                 while self.tts.speaking and not self._answer_event.is_set():
                     time.sleep(0.05)
                 unheard = _tts_dropped(self.tts) != dropped
@@ -6229,7 +6374,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 if stopped["was_running"] or stopped.get("job_cancelled"):
                     msg = ("Stopping." if stopped["was_running"]   # stop_current_task cut all speech
                            else "Cancelling the background job.")
-                    self.speak_answer(msg)
+                    call_speech(self.speak_answer, msg, input_mode=input_mode)
                     return {
                         "success": True,
                         "command": {"action": "done", "parameter": "", "speech": msg},
@@ -6253,7 +6398,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 resume_rec = self.task_store.find_resumable(m.group(1))
                 if not resume_rec:
                     msg = f"I couldn't find a saved task matching '{m.group(1)}'."
-                    self.speak(msg)
+                    call_speech(self.speak, msg, kind="error")
                     return {
                         "success": False,
                         "command": {"action": "done", "parameter": "", "speech": msg},
@@ -6284,6 +6429,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                          else "Okay.")
                 if input_mode == "voice":
                     self._voice_mark("filler_reply", end=True)
+                if answer_speaks(self, input_mode):
                     self.speak_answer(reply)
                 return {
                     "success": True,
@@ -6321,7 +6467,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     self.memory.add_conversation("user", message)
                     self.memory.add_conversation("assistant", reply)
                     self._note_last_result(reply)
-                    if input_mode == "voice":
+                    if answer_speaks(self, input_mode):
                         self.speak_answer(reply)
                     return {
                         "success": True,
@@ -6374,7 +6520,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 print(f"[API] ask_mistai rejected -- agent busy with: {running}")
                 if input_mode == "voice":
                     self._voice_mark("busy_reply", end=True)
-                    self.speak(msg)
+                    call_speech(self.speak, msg, kind="error")
                 return {
                     "success": False,
                     "command": {"action": "done", "parameter": "", "speech": msg},
@@ -6680,6 +6826,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         shown = repr(param[:80]) if verbose_logs() else step_param_for_log(action, param)
         print(f"[Exec] {action}({shown})")
         self._track_selection(action)
+        narration_step = self._narration_step_begin()      # NARRATION OF FAST STEPS
 
         try:
             if action == "open_app":
@@ -6882,6 +7029,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             print(f"[Exec] Error in {action}: "
                   f"{e if verbose_logs() else type(e).__name__}")  # may quote the parameter
             return False
+        finally:
+            self._narration_step_end(narration_step)
         return False
 
     # -- Generic Windows app resolution ---------------------------------------
