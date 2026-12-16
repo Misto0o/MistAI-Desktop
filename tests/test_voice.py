@@ -4223,8 +4223,10 @@ def test_the_listen_notes_its_clip_peak(monkeypatch):
 
 
 def test_settings_shows_the_clip_hint_under_listening():
-    voice = HTML.split('id="pane-voice"', 1)[1].split("</section>", 1)[0]
-    assert 'id="clip-hint"' in voice and HTML.count('id="clip-hint"') == 1
+    # UI stage 2: the listening rows moved from Voice & Listening to Welcome Home.
+    welcome = HTML.split('id="pane-welcome"', 1)[1].split("</section>", 1)[0]
+    assert welcome.index('<h3 class="set-group">Listening</h3>') < welcome.index('id="clip-hint"')
+    assert 'id="clip-hint"' in welcome and HTML.count('id="clip-hint"') == 1
     assert "runStep('clip',loadClipHint)" in HTML
     assert "pywebview.api.get_input_clipping()" in HTML
 
@@ -4753,8 +4755,9 @@ def test_speak_typed_answers_setting_persists_and_defaults_off():
 
 def test_the_settings_page_has_the_typed_answers_switch():
     assert HTML.count('id="sw-typed-speech"') == 1
-    assert (HTML.index('id="pane-assistant"') < HTML.index('id="sw-typed-speech"')
-            < HTML.index('id="pane-voice"'))
+    # UI stage 2: moved from Assistant to Speech, beside "How much Mist speaks".
+    speech = HTML.split('id="pane-speech"', 1)[1].split("</section>", 1)[0]
+    assert speech.index('id="sel-speech"') < speech.index('id="sw-typed-speech"')
     assert "['sw-typed-speech','Speak answers to typed requests']" in HTML
     assert "runStep('typedspeech',loadTypedSpeech)" in HTML
     assert "pywebview.api.set_speak_typed_answers(" in HTML
@@ -5025,9 +5028,10 @@ def test_preview_speaks_through_the_normal_speech_path(capsys):
     assert len(spoken) == 1
 
 
-def test_the_voice_picker_rows_sit_under_voice_and_listening():
+def test_the_voice_picker_rows_sit_under_speech():
+    # UI stage 2: the voice picker moved from Voice & Listening to Speech.
     modal = HTML.split('<div class="modal settings-modal" id="apiModal">', 1)[1]
-    voice = modal[modal.index('id="pane-voice"'):modal.index('id="pane-welcome"')]
+    voice = modal[modal.index('id="pane-speech"'):modal.index('id="pane-screen"')]
     for el in ("voice-search", "voice-listbox", "voice-pop", "voice-count", "rng-voice-rate",
                "rng-voice-pitch", "btn-voice-preview", "btn-voice-reset", "voice-note"):
         assert HTML.count(f'id="{el}"') == 1 and voice.count(f'id="{el}"') == 1, el
@@ -5051,6 +5055,13 @@ def test_the_voice_picker_rows_sit_under_voice_and_listening():
 def _voice_picker_js():
     js = _script()
     return js[js.index("// VOICE PICKER (Api.get_voice_settings"):js.index("// TALK SHORTCUT")]
+
+
+# _popup_layers_js: the shared popup-layer helper (UI stage 2) the voice list
+# registers with; its window pointerdown closes the list on an outside press
+def _popup_layers_js():
+    js = _script()
+    return js[js.index("// POPUP LAYERS:"):js.index("// SETTINGS MODAL:")]
 
 
 # Run a script in node and return its JSON output
@@ -5154,7 +5165,8 @@ globalThis.pywebview = {api: {
 
 @needs_node
 def test_the_voice_list_keyboard_and_mouse_handling(tmp_path):
-    code = _PICKER_DOM.replace("%VOICES%", json.dumps(_PICKER_VOICES)) + _voice_picker_js() + r"""
+    code = (_PICKER_DOM.replace("%VOICES%", json.dumps(_PICKER_VOICES)) + _popup_layers_js()
+            + _voice_picker_js() + r"""
 const tick = () => new Promise(r => setTimeout(r, 0));
 const key = (k) => { const ev = {key: k, prevented: false, stopped: false,
   preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }};
@@ -5189,7 +5201,7 @@ const type = (t) => { box.value = t; box.fire('input'); };
   out.saved = saved;
   console.log(JSON.stringify(out));
 })();
-"""
+""")
     r = _node_json(tmp_path, code)
     assert r["saved"][0] == ["get", True]                                # always every language
     assert not r["loaded"]["open"] and r["loaded"].get("expanded") is None

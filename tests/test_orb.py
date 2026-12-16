@@ -4821,11 +4821,12 @@ def test_there_are_no_panel_position_settings_any_more():
     assert tuple(config.PANEL_ANCHORS) == ob.PANEL_PRESETS
 
 
-def test_the_sidebar_has_no_switches_and_general_holds_the_on_screen_ones():
+def test_the_sidebar_has_no_switches_and_on_screen_holds_the_orb_ones():
     side = HTML.split('<div class="sidebar">', 1)[1].split('<div class="center">', 1)[0]
     assert 'class="sw"' not in side and '<div class="card-title">System</div>' not in HTML
-    general = HTML.split('id="pane-general"', 1)[1].split('id="pane-voice"', 1)[0]
-    labels = re.findall('<span class="set-name">([^<]+)</span>', general)
+    # UI stage 2: the orb rows moved from General to their own "On screen" category.
+    screen = HTML.split('id="pane-screen"', 1)[1].split("</section>", 1)[0]
+    labels = re.findall('<span class="set-name">([^<]+)</span>', screen)
     assert labels[:3] == ["Floating orb", "Task panels", "Subtitles"]   # Subtitles need the orb
     for gone in ("Orb follows the task", "Orb points before clicking", "Idle drift",
                  "Reset panel positions", "Panels: top right", 'id="sel-panel_anchor"',

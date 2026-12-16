@@ -183,6 +183,9 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .set-pane::-webkit-scrollbar-thumb{background:rgba(0,217,255,0.15);border-radius:3px}
 .set-section{display:none}
 .set-section.shown{display:block}
+/* While searching, each category with matches is titled, so a result says where it lives. */
+.set-section-title{display:none;font:600 .82em 'DM Sans',sans-serif;color:var(--text);margin:18px 0 0;padding-bottom:4px;border-bottom:1px solid var(--border)}
+.set-pane.searching .set-section-title{display:block}
 .set-group{font:600 .68em 'DM Mono',monospace;color:var(--accent2);text-transform:uppercase;letter-spacing:.06em;margin:16px 0 4px}
 .set-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid rgba(0,217,255,0.06)}
 .set-text{display:flex;flex-direction:column;gap:2px;min-width:0}
@@ -369,23 +372,70 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         <input class="modal-input set-search" id="set-search" type="search" placeholder="Search settings" autocomplete="off" aria-label="Search settings"/>
         <div class="set-cats" role="tablist" aria-orientation="vertical">
           <button class="set-cat" role="tab" id="cat-general" data-cat="general" aria-controls="pane-general">General</button>
-          <button class="set-cat" role="tab" id="cat-assistant" data-cat="assistant" aria-controls="pane-assistant">Assistant</button>
-          <button class="set-cat" role="tab" id="cat-voice" data-cat="voice" aria-controls="pane-voice">Voice &amp; Listening</button>
+          <button class="set-cat" role="tab" id="cat-speech" data-cat="speech" aria-controls="pane-speech">Speech</button>
+          <button class="set-cat" role="tab" id="cat-screen" data-cat="screen" aria-controls="pane-screen">On screen</button>
+          <button class="set-cat" role="tab" id="cat-memory" data-cat="memory" aria-controls="pane-memory">Memory</button>
           <button class="set-cat" role="tab" id="cat-welcome" data-cat="welcome" aria-controls="pane-welcome">Welcome Home</button>
           <button class="set-cat" role="tab" id="cat-browser" data-cat="browser" aria-controls="pane-browser">Browser</button>
           <button class="set-cat" role="tab" id="cat-privacy" data-cat="privacy" aria-controls="pane-privacy">Privacy &amp; Data</button>
-          <button class="set-cat" role="tab" id="cat-about" data-cat="about" aria-controls="pane-about">About &amp; Advanced</button>
+          <button class="set-cat" role="tab" id="cat-about" data-cat="about" aria-controls="pane-about">About</button>
         </div>
       </nav>
       <div class="set-pane" id="set-pane">
 
         <section class="set-section" id="pane-general" data-cat="general" role="tabpanel" aria-labelledby="cat-general">
-          <h3 class="set-group">Mist</h3>
+          <h2 class="set-section-title">General</h2>
           <div class="set-row" data-label="How Mist addresses you sir ma'am gender">
             <div class="set-text"><label class="set-name" for="sel-gender">Addresses you as</label><span class="set-hint">How Mist addresses you in replies.</span></div>
             <select id="sel-gender" class="set-select"><option value="none">Neutral</option><option value="male">Sir</option><option value="female">Ma'am</option></select>
           </div>
-          <h3 class="set-group">On screen</h3>
+          <div class="set-row" data-label="Talk shortcut hotkey keyboard Alt+M voice push to talk">
+            <div class="set-text"><span class="set-name">Talk shortcut</span><span class="set-hint" id="talk-hint">A global shortcut takes that key combination from other apps that use it.</span><span class="card-note" id="talk-note" role="status"></span></div>
+            <div class="set-ctrls"><kbd class="set-kbd" id="talk-shortcut-label">Alt+M</kbd><button class="btn-cancel set-btn" id="btn-talk-change">Change</button><button class="btn-cancel set-btn" id="btn-talk-reset">Reset to Alt+M</button><button class="btn-cancel set-btn" id="btn-talk-off">Off</button></div>
+          </div>
+          <div class="set-row" data-label="Daily briefing at first launch summary assistant">
+            <div class="set-text"><span class="set-name">Briefing at first launch</span><span class="set-hint">A short summary the first time you open Mist each day.</span><span class="card-note" id="briefing-note" role="status"></span></div>
+            <div class="sw" id="sw-briefing"></div>
+          </div>
+          <div class="set-row" data-label="Ask before sending messages">
+            <div class="set-text"><span class="set-name" id="lbl-send">Ask before sending</span><span class="set-hint" id="send-help"></span><span class="card-note" id="send-note"></span></div>
+            <div class="sw" id="sw-send"></div>
+          </div>
+          <div class="set-sub" id="approvals-row" hidden><span id="approvals-note"></span><button class="link-btn" id="btn-forget-approvals" title="Forget every remembered approval">Forget all</button></div>
+        </section>
+
+        <section class="set-section" id="pane-speech" data-cat="speech" role="tabpanel" aria-labelledby="cat-speech">
+          <h2 class="set-section-title">Speech</h2>
+          <h3 class="set-group">Answers</h3>
+          <div class="set-row" data-label="How much Mist speaks voice answers quiet brief normal full speech">
+            <div class="set-text"><label class="set-name" for="sel-speech">How much Mist speaks</label><span class="set-hint" id="speech-hint">Full answers always appear on screen.</span><span class="card-note" id="speech-note" role="status"></span></div>
+            <select id="sel-speech" class="set-select"><option value="quiet">Quiet</option><option value="brief">Brief</option><option value="normal">Normal</option><option value="full">Full</option></select>
+          </div>
+          <div class="set-row" data-label="Speak answers to typed requests voice typed chat read aloud speech assistant">
+            <div class="set-text"><span class="set-name">Speak typed answers</span><span class="set-hint">Off: answers to typed requests show on screen only.</span><span class="card-note" id="typed-speech-note" role="status"></span></div>
+            <div class="sw" id="sw-typed-speech"></div>
+          </div>
+          <h3 class="set-group">Voice</h3>
+          <div class="set-row set-row-wide" data-label="Voice picker neural edge-tts accent language search speech">
+            <div class="set-text"><label class="set-name" for="voice-search">Voice</label><span class="set-hint" id="voice-hint">Default follows "Addresses you as". Applies to the next line.</span><span class="card-note" id="voice-note" role="status"></span></div>
+            <div class="set-ctrls combo" id="voice-combo"><input type="text" id="voice-search" class="modal-input combo-input" role="combobox" aria-expanded="false" aria-controls="voice-listbox" aria-autocomplete="list" aria-describedby="voice-hint" autocomplete="off" spellcheck="false" placeholder="Search: name, gender, style, language"/><div class="combo-pop" id="voice-pop" hidden><ul class="combo-list" id="voice-listbox" role="listbox" aria-label="Voices"></ul><div class="combo-foot" id="voice-count" aria-live="polite"></div></div></div>
+          </div>
+          <div class="set-row" data-label="Speaking rate speed voice speech">
+            <div class="set-text"><label class="set-name" for="rng-voice-rate">Speaking rate</label><span class="set-hint">Slower or faster than normal, in percent.</span></div>
+            <div class="set-ctrls"><input type="range" class="set-range" id="rng-voice-rate" min="-30" max="20" step="1" value="0"/><output class="set-val" id="val-voice-rate" for="rng-voice-rate">+0%</output></div>
+          </div>
+          <div class="set-row" data-label="Pitch voice speech">
+            <div class="set-text"><label class="set-name" for="rng-voice-pitch">Pitch</label><span class="set-hint">Lower or higher than normal, in Hz.</span></div>
+            <div class="set-ctrls"><input type="range" class="set-range" id="rng-voice-pitch" min="-20" max="20" step="1" value="0"/><output class="set-val" id="val-voice-pitch" for="rng-voice-pitch">+0Hz</output></div>
+          </div>
+          <div class="set-row" data-label="Preview voice reset default speech">
+            <div class="set-text"><span class="set-name">Try the voice</span><span class="set-hint">Preview says one sample line the way Mist speaks.</span></div>
+            <div class="set-ctrls"><button class="btn-cancel set-btn" id="btn-voice-preview">Preview</button><button class="btn-cancel set-btn" id="btn-voice-reset">Reset to default</button></div>
+          </div>
+        </section>
+
+        <section class="set-section" id="pane-screen" data-cat="screen" role="tabpanel" aria-labelledby="cat-screen">
+          <h2 class="set-section-title">On screen</h2>
           <div class="set-row" data-label="Floating orb">
             <div class="set-text"><span class="set-name">Floating orb</span><span class="set-hint">Always-on-top orb that follows and points at Mist's work.</span></div>
             <div class="sw" id="sw-orb"></div>
@@ -394,109 +444,43 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
             <div class="set-text"><span class="set-name">Task panels</span><span class="set-hint">Steps and answer panels near the orb. Needs the floating orb.</span></div>
             <div class="sw" id="sw-orb_panels"></div>
           </div>
-          <div class="set-row" id="row-subtitles" data-label="Subtitles captions what Mist says" data-dep="orb">
+          <div class="set-row" id="row-subtitles" data-label="Subtitles captions what Mist says on screen orb" data-dep="orb">
             <div class="set-text"><span class="set-name">Subtitles</span><span class="set-hint">Shows the words Mist says, near the orb. Needs the floating orb.</span></div>
             <div class="sw" id="sw-cap"></div>
           </div>
-          <h3 class="set-group">Messages</h3>
-          <div class="set-row" data-label="Ask before sending messages">
-            <div class="set-text"><span class="set-name" id="lbl-send">Ask before sending</span><span class="set-hint" id="send-help"></span><span class="card-note" id="send-note"></span></div>
-            <div class="sw" id="sw-send"></div>
-          </div>
-          <div class="set-sub" id="approvals-row" hidden><span id="approvals-note"></span><button class="link-btn" id="btn-forget-approvals" title="Forget every remembered approval">Forget all</button></div>
+        </section>
+
+        <section class="set-section" id="pane-memory" data-cat="memory" role="tabpanel" aria-labelledby="cat-memory">
+          <h2 class="set-section-title">Memory</h2>
           <h3 class="set-group">About me</h3>
-          <div class="set-row" data-label="Facts about me">
+          <div class="set-row" data-label="Facts about me memory">
             <div class="set-text"><span class="set-name">Facts about me</span><span class="set-hint">Things Mist remembers and uses when they help.</span><span class="card-note" id="facts-note" role="status"></span></div>
             <button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts</button>
           </div>
-        </section>
-
-        <section class="set-section" id="pane-assistant" data-cat="assistant" role="tabpanel" aria-labelledby="cat-assistant">
-          <h3 class="set-group">Answers</h3>
-          <div class="set-row" data-label="Speak answers to typed requests voice typed chat read aloud">
-            <div class="set-text"><span class="set-name">Speak typed answers</span><span class="set-hint">Off: answers to typed requests show on screen only.</span><span class="card-note" id="typed-speech-note" role="status"></span></div>
-            <div class="sw" id="sw-typed-speech"></div>
-          </div>
           <h3 class="set-group">Routines</h3>
-          <div class="set-row" data-label="Routines saved routine trigger delete">
+          <div class="set-row" data-label="Routines saved routine trigger delete memory assistant">
             <div class="set-text"><span class="set-name">Routines</span><span class="set-hint">Say 'remember this as a routine' after doing something.</span><span class="card-note" id="routines-note" role="status"></span></div>
             <button class="btn-cancel set-btn" id="btn-routines-clear" hidden>Delete all</button>
           </div>
           <ul class="set-list" id="routines-list" aria-label="Saved routines"></ul>
           <h3 class="set-group">Reminders</h3>
-          <div class="set-row" data-label="Reminders upcoming reminder cancel delete">
+          <div class="set-row" data-label="Reminders upcoming reminder cancel delete memory assistant">
             <div class="set-text"><span class="set-name">Upcoming reminders</span><span class="set-hint">Say 'remind me in 10 minutes to stretch'.</span><span class="card-note" id="reminders-note" role="status"></span></div>
           </div>
           <ul class="set-list" id="reminders-list" aria-label="Upcoming reminders"></ul>
-          <div class="set-row" data-label="Background job running cancel stop">
-            <div class="set-text"><span class="set-name">Background job</span><span class="set-hint" id="job-hint">Nothing running in the background.</span><span class="card-note" id="job-note" role="status"></span></div>
-            <button class="btn-cancel set-btn" id="btn-job-cancel" hidden>Cancel job</button>
-          </div>
-          <h3 class="set-group">Daily briefing</h3>
-          <div class="set-row" data-label="Daily briefing at first launch summary">
-            <div class="set-text"><span class="set-name">Briefing at first launch</span><span class="set-hint">A short summary the first time you open Mist each day.</span><span class="card-note" id="briefing-note" role="status"></span></div>
-            <div class="sw" id="sw-briefing"></div>
-          </div>
-          <h3 class="set-group">Continue</h3>
-          <div class="set-row" data-label="Unfinished task continue forget">
+          <h3 class="set-group">Tasks</h3>
+          <div class="set-row" data-label="Unfinished task continue forget memory assistant">
             <div class="set-text"><span class="set-name">Unfinished task</span><span class="set-hint" id="unfinished-hint">Kept for a day so "continue" can pick it up.</span></div>
             <button class="btn-cancel set-btn" id="btn-unfinished-forget" disabled>Forget</button>
           </div>
-        </section>
-
-        <section class="set-section" id="pane-voice" data-cat="voice" role="tabpanel" aria-labelledby="cat-voice">
-          <h3 class="set-group">Listening</h3>
-          <div class="set-row" data-label="Listen for Welcome home microphone" data-dep="wh">
-            <div class="set-text"><span class="set-name">Listen for Welcome home</span><span class="set-hint">Now only; turns itself off after the greeting.</span><span class="set-disclosure" id="wake-note">While listening, loud sounds are sent to the speech service to detect the phrase.</span><span class="card-note" id="clip-hint" role="status"></span></div>
-            <div class="sw" id="sw-wake"></div>
-          </div>
-          <div class="set-row" data-label="Start listening when MistAI starts launch" data-dep="wh">
-            <div class="set-text"><span class="set-name">Listen at launch</span><span class="set-hint">Starts listening each time MistAI opens.</span></div>
-            <div class="sw" id="sw-wh-launch"></div>
-          </div>
-          <h3 class="set-group">Claps</h3>
-          <div class="set-row" data-label="Clap-only mode" data-dep="wh">
-            <div class="set-text"><span class="set-name">Clap-only mode</span><span class="set-hint">Only a double clap greets you; nothing is sent.</span><span class="set-reason" id="reason-wh-clap"></span></div>
-            <div class="sw" id="sw-wh-clap"></div>
-          </div>
-          <div class="set-row" data-label="Require clap AND phrase" data-dep="wh">
-            <div class="set-text"><span class="set-name">Require clap AND phrase</span><span class="set-hint">Both within about 6 seconds, in either order.</span><span class="set-reason" id="reason-wh-combo"></span></div>
-            <div class="sw" id="sw-wh-combo"></div>
-          </div>
-          <div class="set-row" data-label="Clap sensitivity" data-dep="wh">
-            <div class="set-text"><label class="set-name" for="sel-wh-sens">Clap sensitivity</label><span class="set-hint">Higher hears quieter claps.</span></div>
-            <select id="sel-wh-sens" class="set-select" aria-label="Clap sensitivity"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
-          </div>
-          <h3 class="set-group">Speech</h3>
-          <div class="set-row" data-label="How much Mist speaks voice answers quiet brief normal full">
-            <div class="set-text"><label class="set-name" for="sel-speech">How much Mist speaks</label><span class="set-hint" id="speech-hint">Full answers always appear on screen.</span><span class="card-note" id="speech-note" role="status"></span></div>
-            <select id="sel-speech" class="set-select"><option value="quiet">Quiet</option><option value="brief">Brief</option><option value="normal">Normal</option><option value="full">Full</option></select>
-          </div>
-          <h3 class="set-group">Voice</h3>
-          <div class="set-row set-row-wide" data-label="Voice picker neural edge-tts accent language search">
-            <div class="set-text"><label class="set-name" for="voice-search">Voice</label><span class="set-hint" id="voice-hint">Default follows "Addresses you as". Applies to the next line.</span><span class="card-note" id="voice-note" role="status"></span></div>
-            <div class="set-ctrls combo" id="voice-combo"><input type="text" id="voice-search" class="modal-input combo-input" role="combobox" aria-expanded="false" aria-controls="voice-listbox" aria-autocomplete="list" aria-describedby="voice-hint" autocomplete="off" spellcheck="false" placeholder="Search: name, gender, style, language"/><div class="combo-pop" id="voice-pop" hidden><ul class="combo-list" id="voice-listbox" role="listbox" aria-label="Voices"></ul><div class="combo-foot" id="voice-count" aria-live="polite"></div></div></div>
-          </div>
-          <div class="set-row" data-label="Speaking rate speed voice">
-            <div class="set-text"><label class="set-name" for="rng-voice-rate">Speaking rate</label><span class="set-hint">Slower or faster than normal, in percent.</span></div>
-            <div class="set-ctrls"><input type="range" class="set-range" id="rng-voice-rate" min="-30" max="20" step="1" value="0"/><output class="set-val" id="val-voice-rate" for="rng-voice-rate">+0%</output></div>
-          </div>
-          <div class="set-row" data-label="Pitch voice">
-            <div class="set-text"><label class="set-name" for="rng-voice-pitch">Pitch</label><span class="set-hint">Lower or higher than normal, in Hz.</span></div>
-            <div class="set-ctrls"><input type="range" class="set-range" id="rng-voice-pitch" min="-20" max="20" step="1" value="0"/><output class="set-val" id="val-voice-pitch" for="rng-voice-pitch">+0Hz</output></div>
-          </div>
-          <div class="set-row" data-label="Preview voice reset default">
-            <div class="set-text"><span class="set-name">Try the voice</span><span class="set-hint">Preview says one sample line the way Mist speaks.</span></div>
-            <div class="set-ctrls"><button class="btn-cancel set-btn" id="btn-voice-preview">Preview</button><button class="btn-cancel set-btn" id="btn-voice-reset">Reset to default</button></div>
-          </div>
-          <h3 class="set-group">Talk shortcut</h3>
-          <div class="set-row" data-label="Talk shortcut hotkey keyboard Alt+M">
-            <div class="set-text"><span class="set-name">Talk shortcut</span><span class="set-hint" id="talk-hint">A global shortcut takes that key combination from other apps that use it.</span><span class="card-note" id="talk-note" role="status"></span></div>
-            <div class="set-ctrls"><kbd class="set-kbd" id="talk-shortcut-label">Alt+M</kbd><button class="btn-cancel set-btn" id="btn-talk-change">Change</button><button class="btn-cancel set-btn" id="btn-talk-reset">Reset to Alt+M</button><button class="btn-cancel set-btn" id="btn-talk-off">Off</button></div>
+          <div class="set-row" data-label="Background job running cancel stop memory assistant">
+            <div class="set-text"><span class="set-name">Background job</span><span class="set-hint" id="job-hint">Nothing running in the background.</span><span class="card-note" id="job-note" role="status"></span></div>
+            <button class="btn-cancel set-btn" id="btn-job-cancel" hidden>Cancel job</button>
           </div>
         </section>
 
         <section class="set-section" id="pane-welcome" data-cat="welcome" role="tabpanel" aria-labelledby="cat-welcome">
+          <h2 class="set-section-title">Welcome Home</h2>
           <h3 class="set-group">Routine</h3>
           <div class="set-row" data-label="Welcome home">
             <div class="set-text"><span class="set-name">Welcome home</span><span class="set-hint">Your phrase: a greeting, your open list and a recap.</span></div>
@@ -513,6 +497,28 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
           <div class="set-row" data-label="What Mist says response" data-dep="wh">
             <div class="set-text"><label class="set-name" for="wh-response">What Mist says</label><span class="set-hint">The greeting line.</span></div>
             <input class="modal-input set-input" id="wh-response" type="text" maxlength="200" autocomplete="off"/>
+          </div>
+          <h3 class="set-group">Listening</h3>
+          <div class="set-row" data-label="Listen for Welcome home microphone listening voice" data-dep="wh">
+            <div class="set-text"><span class="set-name">Listen for Welcome home</span><span class="set-hint">Now only; turns itself off after the greeting.</span><span class="set-disclosure" id="wake-note">While listening, loud sounds are sent to the speech service to detect the phrase.</span><span class="card-note" id="clip-hint" role="status"></span></div>
+            <div class="sw" id="sw-wake"></div>
+          </div>
+          <div class="set-row" data-label="Start listening when MistAI starts launch welcome home" data-dep="wh">
+            <div class="set-text"><span class="set-name">Listen at launch</span><span class="set-hint">Starts listening each time MistAI opens.</span></div>
+            <div class="sw" id="sw-wh-launch"></div>
+          </div>
+          <h3 class="set-group">Claps</h3>
+          <div class="set-row" data-label="Clap-only mode claps listening welcome home" data-dep="wh">
+            <div class="set-text"><span class="set-name">Clap-only mode</span><span class="set-hint">Only a double clap greets you; nothing is sent.</span><span class="set-reason" id="reason-wh-clap"></span></div>
+            <div class="sw" id="sw-wh-clap"></div>
+          </div>
+          <div class="set-row" data-label="Require clap AND phrase claps listening" data-dep="wh">
+            <div class="set-text"><span class="set-name">Require clap AND phrase</span><span class="set-hint">Both within about 6 seconds, in either order.</span><span class="set-reason" id="reason-wh-combo"></span></div>
+            <div class="sw" id="sw-wh-combo"></div>
+          </div>
+          <div class="set-row" data-label="Clap sensitivity claps listening" data-dep="wh">
+            <div class="set-text"><label class="set-name" for="sel-wh-sens">Clap sensitivity</label><span class="set-hint">Higher hears quieter claps.</span></div>
+            <select id="sel-wh-sens" class="set-select" aria-label="Clap sensitivity"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
           </div>
           <h3 class="set-group">Recap</h3>
           <div class="set-row" data-label="Open my list and recap VS Code apps folders websites" data-dep="wh">
@@ -541,6 +547,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         </section>
 
         <section class="set-section" id="pane-browser" data-cat="browser" role="tabpanel" aria-labelledby="cat-browser">
+          <h2 class="set-section-title">Browser</h2>
           <h3 class="set-group">Sign-ins</h3>
           <div class="set-row" data-label="Use my browser's sign-ins Let Mist use sign-ins from my browser">
             <div class="set-text"><span class="set-name">Use my browser's sign-ins</span><span class="set-hint" id="signins-help"></span><span class="card-note" id="signins-note" role="status"></span></div>
@@ -566,6 +573,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         </section>
 
         <section class="set-section" id="pane-privacy" data-cat="privacy" role="tabpanel" aria-labelledby="cat-privacy">
+          <h2 class="set-section-title">Privacy &amp; Data</h2>
           <h3 class="set-group">Never read</h3>
           <div class="set-row" data-label="Never-read apps screenshots privacy">
             <div class="set-text"><span class="set-name">Never-read apps</span><span class="set-hint">Mist never reads or screenshots these apps' windows.</span><span class="card-note" id="neverread-note" role="status"></span></div>
@@ -592,6 +600,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
         </section>
 
         <section class="set-section" id="pane-about" data-cat="about" role="tabpanel" aria-labelledby="cat-about">
+          <h2 class="set-section-title">About</h2>
           <h3 class="set-group">API key</h3>
           <div class="set-row set-row-wide" data-label="API key MistAI key">
             <div class="set-text"><label class="set-name" for="apiKeyInput">MistAI key</label><span class="set-hint">Kept on this PC; empty keeps the current key.</span></div>
@@ -1041,12 +1050,74 @@ async function answerConfirm(answer,label){
   catch(e){addMsg('Error: '+e,'error');}
 }
 
+// POPUP LAYERS: one stack for Settings, the popups over it and the voice
+// list. The layer shown last is on top: Escape closes only it (the voice
+// list, then a popup, then Settings), Tab cycles only its controls, and a
+// click outside reaches only it (and only if it has an `outside` handler:
+// the modals' backdrops do nothing). Each layer: {el, close, items?,
+// outside?, inside?, isOpen?}; each close function calls closePopup or
+// untrackPopup, so a closed layer leaves the stack.
+const popupLayers=[];
+// popupOpen: true while the modal el is shown (class "open")
+function popupOpen(el){return !!el&&!!el.classList&&el.classList.contains('open');}
+// layerOpen: a layer's own open test (default: its modal is shown)
+function layerOpen(l){return l.isOpen?l.isOpen():popupOpen(l.el);}
+// untrackPopup: take el's layer off the stack (nothing else changes)
+function untrackPopup(el){const i=popupLayers.findIndex(l=>l.el===el);if(i>=0)popupLayers.splice(i,1);}
+// trackPopup: put el's layer on top of the stack (once)
+function trackPopup(el,opts){untrackPopup(el);popupLayers.push(Object.assign({},opts||{},{el:el}));}
+// topPopup: the top layer still open (layers closed some other way drop off)
+function topPopup(){
+  while(popupLayers.length&&!layerOpen(popupLayers[popupLayers.length-1]))popupLayers.pop();
+  return popupLayers.length?popupLayers[popupLayers.length-1]:null;
+}
+// openPopup: show the modal el on top and focus opts.first
+function openPopup(el,opts){
+  el.classList.add('open');
+  trackPopup(el,opts);
+  if(opts&&opts.first&&opts.first.focus)opts.first.focus();
+}
+// closePopup: hide the modal el; false when it was not open
+function closePopup(el){
+  untrackPopup(el);
+  if(!popupOpen(el))return false;
+  el.classList.remove('open');
+  return true;
+}
+// closePopupsAbove: close every layer shown after el, top first
+function closePopupsAbove(el){
+  const i=popupLayers.findIndex(l=>l.el===el);
+  if(i<0)return;
+  for(const l of popupLayers.slice(i+1).reverse())l.close();
+}
+// escapeTopPopup: Escape closes the top layer only; false when none is open
+function escapeTopPopup(){const t=topPopup();if(!t)return false;t.close();return true;}
+// trapPopupTab: Tab and Shift+Tab cycle through the top layer's controls
+function trapPopupTab(e){
+  const t=topPopup();
+  const items=t&&t.items?t.items():[];
+  if(!items.length)return;
+  const i=items.indexOf(document.activeElement);
+  e.preventDefault();
+  const next=e.shiftKey?(i<=0?items.length-1:i-1):(i<0||i>=items.length-1?0:i+1);
+  items[next].focus();
+}
+// visibleControls: a popup's enabled, shown buttons and inputs, in page order
+function visibleControls(el){
+  return el&&el.querySelectorAll?Array.from(el.querySelectorAll('button,input,select,textarea')).filter(c=>!c.disabled&&c.offsetParent!==null):[];
+}
+// A press outside the top layer goes to its outside handler (the voice list closes).
+window.addEventListener('pointerdown',e=>{
+  const t=topPopup(),box=t&&(t.inside||t.el);
+  if(t&&t.outside&&box&&box.contains&&!box.contains(e.target))t.outside();
+});
+
 // SETTINGS MODAL: open (focus goes to the search box), close (Esc, the X;
 // focus returns to the gear), the category rail and the search. Clicking the
 // dim backdrop does nothing (nothing is discarded: every control saved already).
 const setSearch=document.getElementById('set-search'),setNoMatch=document.getElementById('set-no-match');
 let settingsOpener=null,settingsCat='general';
-const SET_CATS=['general','assistant','voice','welcome','browser','privacy','about'];
+const SET_CATS=['general','speech','screen','memory','welcome','browser','privacy','about'];
 function catTab(cat){return document.getElementById('cat-'+cat);}
 function catPane(cat){return document.getElementById('pane-'+cat);}
 function showCategory(cat,focusTab){
@@ -1074,7 +1145,8 @@ for(const c of SET_CATS){
 }
 // Search: rows whose label (data-label + the visible name) holds every typed
 // word stay; other rows, empty groups and empty categories hide. Matches from
-// every category show at once; clearing it returns to the selected category.
+// every category show at once, each under its category's title; clearing it
+// returns to the selected category.
 function rowsOf(pane){return pane.querySelectorAll?Array.from(pane.querySelectorAll('.set-row')):[];}
 function filterSettings(){
   const words=setSearch.value.toLowerCase().split(/\\s+/).filter(Boolean);
@@ -1103,21 +1175,23 @@ function filterSettings(){
     if(hits)any=true;
   }
   setNoMatch.hidden=!words.length||any;
+  // The category titles show only during a search (results name their category).
+  const paneBox=document.getElementById('set-pane');
+  if(paneBox&&paneBox.classList)paneBox.classList.toggle('searching',words.length>0);
 }
 setSearch.oninput=filterSettings;
 function openAPIModal(){
   settingsOpener=document.activeElement&&document.activeElement.focus?document.activeElement:null;
-  apiModal.classList.add('open');
+  openPopup(apiModal,{close:closeAPIModal,items:settingsFocusables});
   showCategory(settingsCat);
   setSearch.focus();
   if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('voice',loadVoice);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('typedspeech',loadTypedSpeech);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
 }
 function closeAPIModal(){
-  if(!apiModal.classList.contains('open'))return;
-  closeFactsModal();
-  closeNeverRead();
+  if(!popupOpen(apiModal))return;
+  closePopupsAbove(apiModal);   // the voice list and any popup over Settings, top first
   endTalkCapture(true);
-  apiModal.classList.remove('open');
+  closePopup(apiModal);
   if(setSearch.value){setSearch.value='';filterSettings();}
   document.getElementById('btn-settings').focus();
 }
@@ -1130,20 +1204,13 @@ function settingsFocusables(){
   return Array.from(panel.querySelectorAll('button,input,select,textarea,[tabindex]'))
     .filter(el=>!el.disabled&&el.tabIndex>=0&&el.offsetParent!==null);
 }
-function trapSettingsTab(e){
-  const items=settingsFocusables();
-  if(!items.length)return;
-  const i=items.indexOf(document.activeElement);
-  e.preventDefault();
-  const next=e.shiftKey?(i<=0?items.length-1:i-1):(i<0||i>=items.length-1?0:i+1);
-  items[next].focus();
-}
-// Escape closes the Add facts popup first, else Settings (a key capture for
-// the Talk shortcut takes every key first); Enter in the key field saves it.
+// Escape closes the top popup layer (the voice list, a popup, then Settings)
+// and Tab stays inside it (a key capture for the Talk shortcut takes every
+// key first); Enter in the key field saves it.
 window.addEventListener('keydown',e=>{
   if(talkCapturing){captureTalkKey(e);return;}
-  if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else if(neverReadSitesOpen())closeNeverReadSites();else closeAPIModal();}
-  else if(e.key==='Tab'&&apiModal.classList.contains('open')&&!factsOpen()&&!neverReadOpen()&&!neverReadSitesOpen())trapSettingsTab(e);
+  if(e.key==='Escape')escapeTopPopup();
+  else if(e.key==='Tab'&&topPopup())trapPopupTab(e);
   else if(e.key==='Enter'&&e.target&&e.target.id==='apiKeyInput')saveAPIKey();
   else keyClick(e);
 });
@@ -1760,12 +1827,14 @@ function openVoiceList(){
   if(voiceListOpen())return;
   voiceQuery='';
   voicePop.hidden=false;voiceCombo.classList.add('open');voiceSearch.setAttribute('aria-expanded','true');
+  trackPopup(voicePop,{close:closeVoiceList,outside:closeVoiceList,inside:voiceCombo,isOpen:voiceListOpen});
   renderVoiceList();
   if(voiceSearch.select)voiceSearch.select();
   if(voicePop.scrollIntoView)voicePop.scrollIntoView({block:'nearest'});
 }
 // closeVoiceList: hide the list and show the chosen voice again
 function closeVoiceList(){
+  untrackPopup(voicePop);
   voicePop.hidden=true;voiceCombo.classList.remove('open');
   voiceSearch.setAttribute('aria-expanded','false');voiceSearch.setAttribute('aria-activedescendant','');
   voiceQuery='';voiceActive=-1;
@@ -1802,9 +1871,6 @@ voiceSearch.addEventListener('keydown',e=>{
     // Escape closes the list (or drops typed text) before it may close Settings
     if(open||voiceSearch.value!==voiceLabelFor(voiceCurrent)){e.preventDefault();e.stopPropagation();closeVoiceList();}
   }else if(e.key==='Tab'&&open)closeVoiceList();
-});
-window.addEventListener('pointerdown',e=>{
-  if(voiceListOpen()&&voiceCombo.contains&&!voiceCombo.contains(e.target))closeVoiceList();
 });
 function showVoice(s,err){
   if(s&&Array.isArray(s.voices)){
@@ -1957,31 +2023,21 @@ const factsModal=document.getElementById('factsModal'),factsInput=document.getEl
 const factsPopupNote=document.getElementById('facts-popup-note'),btnAddFacts=document.getElementById('btn-add-facts');
 const btnFactsSave=document.getElementById('btn-facts-save'),btnFactsCancel=document.getElementById('btn-facts-cancel');
 let factsOpener=null,factsSaving=false;
-function factsOpen(){return factsModal.classList.contains('open');}
+function factsOpen(){return popupOpen(factsModal);}
 function openFactsModal(){
   factsOpener=document.activeElement||btnAddFacts;
   factsInput.value='';
   factsPopupNote.textContent='';factsPopupNote.className='card-note';
-  factsModal.classList.add('open');
-  factsInput.focus();
+  openPopup(factsModal,{close:closeFactsModal,first:factsInput,
+    items:()=>[factsInput,btnFactsSave,btnFactsCancel].filter(el=>!el.disabled)});
 }
 function closeFactsModal(){
-  if(!factsOpen())return;
-  factsModal.classList.remove('open');
+  if(!closePopup(factsModal))return;
   factsInput.value='';
   const back=factsOpener&&typeof factsOpener.focus==='function'?factsOpener:btnAddFacts;
   factsOpener=null;
   back.focus();
 }
-// The focus trap: Tab and Shift+Tab cycle through the popup's own controls.
-factsModal.addEventListener('keydown',e=>{
-  if(e.key!=='Tab')return;
-  const items=[factsInput,btnFactsSave,btnFactsCancel].filter(el=>!el.disabled);
-  const i=items.indexOf(document.activeElement);
-  e.preventDefault();
-  const next=e.shiftKey?(i<=0?items.length-1:i-1):(i<0||i>=items.length-1?0:i+1);
-  items[next].focus();
-});
 btnAddFacts.onclick=()=>{if(ready)openFactsModal();};
 btnFactsCancel.onclick=closeFactsModal;
 btnFactsSave.onclick=async()=>{
@@ -2016,7 +2072,7 @@ const neverReadNote=document.getElementById('neverread-note'),neverReadPopupNote
 const btnNeverReadEdit=document.getElementById('btn-neverread-edit'),btnNeverReadAdd=document.getElementById('btn-neverread-add');
 const btnNeverReadSave=document.getElementById('btn-neverread-save'),btnNeverReadCancel=document.getElementById('btn-neverread-cancel');
 let neverReadDraft=[],neverReadMax=30,neverReadSaving=false;
-function neverReadOpen(){return !!neverReadModal&&neverReadModal.classList.contains('open');}
+function neverReadOpen(){return popupOpen(neverReadModal);}
 function neverReadKey(name){return String(name||'').toLowerCase().replace(/\\.exe$/,'').replace(/[^a-z0-9+]/g,'');}
 function neverReadHas(name){const k=neverReadKey(name);return neverReadDraft.some(a=>neverReadKey(a)===k);}
 function showNeverReadCount(apps){
@@ -2052,12 +2108,10 @@ async function openNeverRead(){
   neverReadMax=(r&&Number(r.max))||30;
   neverReadInput.value='';neverReadMessage('',false);
   renderNeverRead();
-  neverReadModal.classList.add('open');
-  neverReadInput.focus();
+  openPopup(neverReadModal,{close:closeNeverRead,first:neverReadInput,items:()=>visibleControls(neverReadModal)});
 }
 function closeNeverRead(){
-  if(!neverReadOpen())return;
-  neverReadModal.classList.remove('open');
+  if(!closePopup(neverReadModal))return;
   neverReadDraft=[];neverReadInput.value='';
   btnNeverReadEdit.focus();
 }
@@ -2070,14 +2124,7 @@ function addNeverReadName(){
   neverReadInput.value='';renderNeverRead();neverReadInput.focus();
 }
 neverReadModal.addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&e.target===neverReadInput){e.preventDefault();addNeverReadName();return;}
-  if(e.key!=='Tab')return;
-  const items=Array.from(neverReadModal.querySelectorAll('button,input')).filter(el=>!el.disabled&&el.offsetParent!==null);
-  if(!items.length)return;
-  const i=items.indexOf(document.activeElement);
-  e.preventDefault();
-  const next=e.shiftKey?(i<=0?items.length-1:i-1):(i<0||i>=items.length-1?0:i+1);
-  items[next].focus();
+  if(e.key==='Enter'&&e.target===neverReadInput){e.preventDefault();addNeverReadName();}
 });
 btnNeverReadEdit.onclick=openNeverRead;
 btnNeverReadAdd.onclick=addNeverReadName;
@@ -2104,7 +2151,7 @@ const neverReadSitesPopupNote=document.getElementById('neverreadsites-popup-note
 const btnNeverReadSitesEdit=document.getElementById('btn-neverreadsites-edit'),btnNeverReadSitesAdd=document.getElementById('btn-neverreadsites-add');
 const btnNeverReadSitesSave=document.getElementById('btn-neverreadsites-save'),btnNeverReadSitesCancel=document.getElementById('btn-neverreadsites-cancel');
 let neverReadSitesDraft=[],neverReadSitesMax=30,neverReadSitesSaving=false;
-function neverReadSitesOpen(){return !!neverReadSitesModal&&neverReadSitesModal.classList.contains('open');}
+function neverReadSitesOpen(){return popupOpen(neverReadSitesModal);}
 function showNeverReadSitesCount(sites){
   const n=Array.isArray(sites)?sites.length:0;
   neverReadSitesNote.textContent=n?(n+(n===1?' site is':' sites are')+' on the list.'):'The list is empty.';
@@ -2132,12 +2179,10 @@ async function openNeverReadSites(){
   neverReadSitesMax=(r&&Number(r.max))||30;
   neverReadSitesInput.value='';neverReadSitesMessage('',false);
   renderNeverReadSites();
-  neverReadSitesModal.classList.add('open');
-  neverReadSitesInput.focus();
+  openPopup(neverReadSitesModal,{close:closeNeverReadSites,first:neverReadSitesInput,items:()=>visibleControls(neverReadSitesModal)});
 }
 function closeNeverReadSites(){
-  if(!neverReadSitesOpen())return;
-  neverReadSitesModal.classList.remove('open');
+  if(!closePopup(neverReadSitesModal))return;
   neverReadSitesDraft=[];neverReadSitesInput.value='';
   btnNeverReadSitesEdit.focus();
 }
@@ -2155,14 +2200,7 @@ async function addNeverReadSite(){
   neverReadSitesInput.value='';renderNeverReadSites();neverReadSitesInput.focus();
 }
 neverReadSitesModal.addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&e.target===neverReadSitesInput){e.preventDefault();addNeverReadSite();return;}
-  if(e.key!=='Tab')return;
-  const items=Array.from(neverReadSitesModal.querySelectorAll('button,input')).filter(el=>!el.disabled&&el.offsetParent!==null);
-  if(!items.length)return;
-  const i=items.indexOf(document.activeElement);
-  e.preventDefault();
-  const next=e.shiftKey?(i<=0?items.length-1:i-1):(i<0||i>=items.length-1?0:i+1);
-  items[next].focus();
+  if(e.key==='Enter'&&e.target===neverReadSitesInput){e.preventDefault();addNeverReadSite();}
 });
 btnNeverReadSitesEdit.onclick=openNeverReadSites;
 btnNeverReadSitesAdd.onclick=addNeverReadSite;

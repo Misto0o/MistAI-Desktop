@@ -461,8 +461,8 @@ def real_result(monkeypatch, tmp_path):
 def test_the_add_facts_button_sits_in_about_me_and_opens_a_popup():
     assert '<button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts</button>' in HTML
     assert 'id="btn-import-facts"' not in HTML and "Import my facts" not in HTML
-    about = HTML.index('<h3 class="set-group">About me</h3>')
-    assert HTML.index('id="pane-general"') < about < HTML.index('id="btn-add-facts"') < HTML.index('id="pane-voice"')
+    memory = _pane_html("memory")         # UI stage 2: About me moved from General to Memory
+    assert memory.index('<h3 class="set-group">About me</h3>') < memory.index('id="btn-add-facts"')
     assert '<div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="facts-title">' in HTML
     assert "Type or paste things Mist should know about you, one per line" in HTML
     assert '<textarea class="modal-input facts-input" id="factsInput"' in HTML
@@ -474,7 +474,9 @@ def test_the_add_facts_button_sits_in_about_me_and_opens_a_popup():
     assert "innerHTML" not in save and "console.log" not in save
     # A failure logs only the error's name, never the typed text.
     assert "console.error('[facts] save failed:',(e&&e.name)||'error');" in save
-    assert "if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else if(neverReadSitesOpen())closeNeverReadSites();else closeAPIModal();}" in js
+    # Escape reaches the popup through the shared popup layers (UI stage 2).
+    assert "openPopup(factsModal,{close:closeFactsModal,first:factsInput," in _fn("openFactsModal")
+    assert "if(!closePopup(factsModal))return;" in _fn("closeFactsModal")
 
 
 # ============================================================
@@ -527,8 +529,10 @@ def test_escape_and_cancel_close_without_saving(tmp_path):
 
 @needs_node
 def test_tab_stays_inside_the_popup(tmp_path):
-    tab = ("const m = document.getElementById('factsModal');"
-           "m.handlers.keydown({key: 'Tab', shiftKey: %s, preventDefault() {}});")
+    # UI stage 2: the Tab trap moved from the popup's own listener to the shared
+    # popup layers, reached through the page's window keydown.
+    tab = ("for (const fn of listeners['keydown'])"
+           " fn({key: 'Tab', shiftKey: %s, target: {}, preventDefault() {}});")
     acts, _ = _facts_run(tmp_path, {"success": True}, {"js": tab % "false"},
                          {"js": tab % "false"}, {"js": tab % "false"}, {"js": tab % "true"})
     assert [a["popup"]["focus"] for a in acts] == [
@@ -741,7 +745,7 @@ def test_the_under_orb_wake_button_is_now_push_to_talk():
 def test_listening_is_one_settings_switch_and_the_chip_off_at_startup():
     row = HTML.split('data-label="Listen for Welcome home', 1)[1].split('id="sw-wake"', 1)[0]
     assert '<span class="set-name">Listen for Welcome home</span>' in row
-    assert HTML.index('id="pane-voice"') < HTML.index('id="sw-wake"') < HTML.index('id="pane-welcome"')
+    assert _pane_of("sw-wake") == "welcome"     # UI stage 2: listening lives under Welcome Home
     assert '<span id="listen-chip-text">Listening: off</span>' in HTML
     assert "Wake word" not in HTML and "Wake:" not in HTML
     js = _script()
@@ -1001,8 +1005,111 @@ def test_settings_is_a_labelled_dialog_that_escape_closes_and_returns_focus():
     assert "document.getElementById('btn-settings').focus();" in close
     assert "setSearch.focus();" in _fn("openAPIModal")         # focus moves into the modal
     assert "document.getElementById('btn-settings-close').onclick=closeAPIModal;" in _script()
-    assert "trapSettingsTab(e)" in _script()
-    assert "if(e.key==='Escape'){if(factsOpen())closeFactsModal();else if(neverReadOpen())closeNeverRead();else if(neverReadSitesOpen())closeNeverReadSites();else closeAPIModal();}" in _script()
+    # UI stage 2: one shared popup-layer helper decides Escape, Tab and outside
+    # presses for Settings, the popups over it and the voice list.
+    js = _script()
+    assert "if(e.key==='Escape')escapeTopPopup();" in js
+    assert "else if(e.key==='Tab'&&topPopup())trapPopupTab(e);" in js
+    assert "openPopup(apiModal,{close:closeAPIModal,items:settingsFocusables});" in _fn("openAPIModal")
+    assert "closePopupsAbove(apiModal);" in close and "closePopup(apiModal);" in close
+    assert "trackPopup(voicePop,{close:closeVoiceList,outside:closeVoiceList,inside:voiceCombo," in js
+    assert "untrackPopup(voicePop);" in _fn("closeVoiceList")
+    for gone in ("trapSettingsTab", "factsModal.addEventListener('keydown'",
+                 "if(voiceListOpen()&&voiceCombo.contains"):
+        assert gone not in js, gone
+
+
+# _popup_layers_js: the shared helper's source (POPUP LAYERS, before SETTINGS MODAL)
+def _popup_layers_js():
+    js = _script()
+    return js[js.index("// POPUP LAYERS:"):js.index("// SETTINGS MODAL:")]
+
+
+_LAYERS_HARNESS = r"""
+const listeners = {};
+globalThis.window = globalThis;
+window.addEventListener = (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); };
+globalThis.document = {activeElement: null};
+// el: a fake element; `kids` are the elements inside it (for contains)
+function el(name, kids) {
+  const cls = new Set();
+  return {name, kids: kids || [], hidden: true, disabled: false, offsetParent: {},
+    classList: {add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c)},
+    contains(t) { return t === this || this.kids.some(k => k === t || (k.contains && k.contains(t))); },
+    focus() { document.activeElement = this; }};
+}
+%HELPER%
+const log = [];
+const btnA = el('btnA'), btnB = el('btnB'), comboBox = el('combo');
+const settings = el('settings', [btnA, btnB, comboBox]), facts = el('facts'), list = el('list');
+const factsIn = el('factsIn'), factsSave = el('factsSave');
+function closeSettings() { if (!popupOpen(settings)) return; closePopupsAbove(settings); closePopup(settings); log.push('settings'); }
+function closeFacts() { if (!closePopup(facts)) return; log.push('facts'); }
+function listOpen() { return list.hidden === false; }
+function openList() { list.hidden = false; trackPopup(list, {close: closeList, outside: closeList, inside: comboBox, isOpen: listOpen}); }
+function closeList() { untrackPopup(list); list.hidden = true; log.push('list'); }
+const esc = () => { for (const fn of listeners.keydown || []) fn({key: 'Escape'}); };
+const press = (t) => { for (const fn of listeners.pointerdown) fn({target: t}); };
+const keydown = (e) => { if (e.key === 'Escape') escapeTopPopup(); else if (e.key === 'Tab' && topPopup()) trapPopupTab(e); };
+window.addEventListener('keydown', keydown);
+const r = {};
+// 1. Settings + the voice list: Escape closes the list, then Settings, then nothing.
+openPopup(settings, {close: closeSettings, items: () => [btnA, btnB]});
+openList();
+esc(); r.escList = [log.slice(), popupOpen(settings), listOpen()];
+esc(); r.escSettings = [log.slice(), popupOpen(settings)];
+r.escNone = escapeTopPopup();
+// 2. Settings + the facts popup: Escape closes the popup first.
+log.length = 0;
+openPopup(settings, {close: closeSettings, items: () => [btnA, btnB]});
+openPopup(facts, {close: closeFacts, first: factsIn, items: () => [factsIn, factsSave]});
+r.factsFocus = document.activeElement.name;
+// Tab cycles inside the top layer only.
+const tabs = [];
+for (let i = 0; i < 3; i++) { keydown({key: 'Tab', shiftKey: false, preventDefault() {}}); tabs.push(document.activeElement.name); }
+r.tabs = tabs;
+esc(); r.escFacts = [log.slice(), popupOpen(settings), popupOpen(facts)];
+keydown({key: 'Tab', shiftKey: false, preventDefault() {}}); r.tabSettings = document.activeElement.name;
+// 3. Closing Settings closes every layer over it, top first.
+log.length = 0;
+openPopup(facts, {close: closeFacts, items: () => [factsIn]});
+closeSettings(); r.closeAll = [log.slice(), popupOpen(facts), popupLayers.length];
+// 4. A press outside the list closes only the list; inside it, or on a
+//    backdrop with no outside handler, nothing closes.
+log.length = 0;
+openPopup(settings, {close: closeSettings, items: () => [btnA]});
+openList();
+press(comboBox); r.pressInside = [log.slice(), listOpen()];
+press(btnA); r.pressOutside = [log.slice(), listOpen(), popupOpen(settings)];
+press(settings); r.pressBackdrop = [log.slice(), popupOpen(settings)];
+// 5. A layer closed some other way drops off: Escape then reaches Settings.
+openList(); list.hidden = true;
+esc(); r.staleSkipped = [log.slice(), popupOpen(settings)];
+console.log(JSON.stringify(r));
+"""
+
+
+@needs_node
+def test_escape_closes_the_list_first_then_the_popup_then_settings(tmp_path):
+    """The real popup-layer helper on fake elements: Escape, Tab and outside
+    presses reach only the top layer, in the order Mist has always used."""
+    f = tmp_path / "layers.js"
+    f.write_text(_LAYERS_HARNESS.replace("%HELPER%", _popup_layers_js()), encoding="utf-8")
+    out = subprocess.run(["node", str(f)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout)
+    assert r["escList"] == [["list"], True, False]
+    assert r["escSettings"] == [["list", "settings"], False]
+    assert r["escNone"] is False
+    assert r["factsFocus"] == "factsIn"
+    assert r["tabs"] == ["factsSave", "factsIn", "factsSave"]
+    assert r["escFacts"] == [["facts"], True, False]
+    assert r["tabSettings"] == "btnA"
+    assert r["closeAll"] == [["facts", "settings"], False, 0]
+    assert r["pressInside"] == [[], True]
+    assert r["pressOutside"] == [["list"], False, True]
+    assert r["pressBackdrop"] == [["list"], True]
+    assert r["staleSkipped"] == [["list", "settings"], False]
 
 
 def test_the_api_key_is_a_password_field_cleared_after_saving():
@@ -1059,7 +1166,9 @@ WELCOME_LIST_IDS = (
     "btn-wh-add-vscode", "wh-add-box", "sel-wh-open-apps", "wh-add-input", "btn-wh-add-ok",
     "btn-wh-add-cancel", "chk-wh-recap-notes", "chk-wh-recap-reminders",
     "chk-wh-recap-unfinished")
-SETTINGS_CATEGORIES = ("general", "assistant", "voice", "welcome", "browser", "privacy", "about")
+# The 8 categories (UI stage 2, 2026-12-15), in rail and pane order.
+SETTINGS_CATEGORIES = ("general", "speech", "screen", "memory", "welcome", "browser", "privacy",
+                       "about")
 # Privacy & Data > Never-read apps (batch 2): the row in the modal, the popup after it.
 NEVER_READ_ROW_IDS = ("btn-neverread-edit", "neverread-note")
 # The "Open now (tick to add)" checklist was removed (batch 2b, 4b): its two ids are gone.
@@ -1078,6 +1187,71 @@ NEVER_READ_SITES_POPUP_IDS = (
 def _modal_html():
     return HTML.split('<div class="modal settings-modal" id="apiModal">', 1)[1].split(
         "<!-- ADD FACTS POPUP", 1)[0]
+
+
+# SETTING CONTROL SAFETY NET (recorded 2026-12-15 from the 7-category markup,
+# before the 8-category move): every input/select/textarea/button with an id
+# and every switch in the Settings panes. A move between categories must keep
+# this set exactly (nothing lost, nothing duplicated); a new setting adds here.
+SETTING_CONTROL_IDS = frozenset((
+    "apiKeyInput", "btn-add-facts", "btn-forget-approvals", "btn-job-cancel",
+    "btn-neverread-edit", "btn-neverreadsites-edit", "btn-open-logs", "btn-refresh-signins",
+    "btn-routines-clear", "btn-save-key", "btn-signin-browser", "btn-talk-change",
+    "btn-talk-off", "btn-talk-reset", "btn-unfinished-forget", "btn-voice-preview",
+    "btn-voice-reset", "btn-wh-add-app", "btn-wh-add-cancel", "btn-wh-add-folder",
+    "btn-wh-add-ok", "btn-wh-add-site", "btn-wh-add-vscode", "btn-wh-clear",
+    "chk-wh-recap-notes", "chk-wh-recap-reminders", "chk-wh-recap-unfinished",
+    "rng-voice-pitch", "rng-voice-rate", "sel-gender", "sel-signins-browser", "sel-speech",
+    "sel-wh-open-apps", "sel-wh-preset", "sel-wh-sens", "sw-briefing", "sw-cap", "sw-orb",
+    "sw-orb_panels", "sw-prestart", "sw-runlog", "sw-send", "sw-signins", "sw-typed-speech",
+    "sw-wake", "sw-wh", "sw-wh-clap", "sw-wh-combo", "sw-wh-details", "sw-wh-launch",
+    "sw-wh-vscode", "useBackend", "voice-search", "wh-add-input", "wh-phrase", "wh-response"))
+# The lists Settings fills from Python (rows built with textContent).
+SETTING_LIST_IDS = frozenset(("routines-list", "reminders-list", "wh-open-list"))
+
+
+# _settings_panes_html: the markup between the pane container and the no-match line
+def _settings_panes_html(html=None):
+    html = HTML if html is None else html
+    return html.split('<div class="set-pane" id="set-pane">', 1)[1].split(
+        '<div class="set-empty" id="set-no-match"', 1)[0]
+
+
+# _setting_control_ids: every setting control id in the panes, in page order,
+# repeats kept (so a copy shows up as a duplicate)
+def _setting_control_ids(html=None):
+    found = re.findall(r'<(?:input|select|textarea|button)\b[^>]*\bid="([^"]+)"'
+                       r'|<div class="sw" id="([^"]+)"', _settings_panes_html(html))
+    return [a or b for a, b in found]
+
+
+# _pane_html: one category's section, from its opening tag to its </section>
+def _pane_html(cat):
+    panes = _settings_panes_html()
+    return panes[panes.index(f'id="pane-{cat}"'):].split("</section>", 1)[0]
+
+
+# _pane_of: which category pane (data-cat) holds the element with this id
+def _pane_of(el, html=None):
+    panes = _settings_panes_html(html)
+    at = panes.index(f'id="{el}"')
+    starts = [(m.start(), m.group(1)) for m in
+              re.finditer(r'<section class="set-section" id="pane-(\w+)"', panes)]
+    return [c for s, c in starts if s < at][-1]
+
+
+def test_settings_controls_are_the_recorded_set_each_exactly_once():
+    ids = _setting_control_ids()
+    assert len(ids) == len(set(ids)), sorted({i for i in ids if ids.count(i) > 1})
+    assert set(ids) == SETTING_CONTROL_IDS, (sorted(SETTING_CONTROL_IDS - set(ids)),
+                                             sorted(set(ids) - SETTING_CONTROL_IDS))
+    for el in SETTING_CONTROL_IDS | SETTING_LIST_IDS:
+        assert HTML.count(f'id="{el}"') == 1, el          # nowhere else on the page either
+        assert _pane_of(el) in SETTINGS_CATEGORIES, el
+    # The two link buttons (Docs, GitHub) stay, once each.
+    panes = _settings_panes_html()
+    assert panes.count("onclick=\"openLink('https://mistai.org/docs')\"") == 1
+    assert panes.count("onclick=\"openLink('https://github.com/Misto0o/MistAI-Desktop')\"") == 1
 
 
 def test_every_old_setting_id_appears_exactly_once_in_the_settings_modal():
@@ -1125,8 +1299,9 @@ def test_never_read_ids_appear_once_and_the_row_sits_in_privacy():
     assert "runStep('neverread',loadNeverRead)" in js
     save = js.split("btnNeverReadSave.onclick=", 1)[1].split("};", 1)[0]
     assert "pywebview.api.set_never_read_apps(neverReadDraft)" in save
-    assert "else if(neverReadOpen())closeNeverRead();" in js       # Esc closes the popup first
-    assert "closeNeverRead();" in _fn("closeAPIModal")
+    # Esc closes the popup first; closing Settings closes it too (shared popup layers).
+    assert "openPopup(neverReadModal,{close:closeNeverRead," in _fn("openNeverRead")
+    assert "closePopupsAbove(apiModal);" in _fn("closeAPIModal")
     assert {"get_never_read_apps", "set_never_read_apps"} <= set(dir(Api))
 
 
@@ -1148,31 +1323,62 @@ def test_never_read_sites_row_and_popup_ids_appear_once():
     assert "pywebview.api.set_never_read_sites(neverReadSitesDraft)" in save
     assert "pywebview.api.normalize_never_read_site(text)" in js
     assert "pywebview.api.get_never_read_sites()" in _fn("loadNeverRead")
-    assert "else if(neverReadSitesOpen())closeNeverReadSites();" in js
+    assert "openPopup(neverReadSitesModal,{close:closeNeverReadSites," in _fn("openNeverReadSites")
     assert {"get_never_read_sites", "set_never_read_sites",
             "normalize_never_read_site"} <= set(dir(Api))
 
 
-def test_settings_modal_has_seven_categories_rail_search_and_a_close():
+# Where every setting control lives (UI stage 2, 2026-12-15): one category each.
+SETTING_CATEGORY_OF = {
+    "general": ("sel-gender", "btn-talk-change", "btn-talk-reset", "btn-talk-off", "sw-briefing",
+                "sw-send", "btn-forget-approvals"),
+    "speech": ("sel-speech", "sw-typed-speech", "voice-search", "rng-voice-rate",
+               "rng-voice-pitch", "btn-voice-preview", "btn-voice-reset"),
+    "screen": ("sw-orb", "sw-orb_panels", "sw-cap"),
+    "memory": ("btn-add-facts", "btn-routines-clear", "btn-unfinished-forget", "btn-job-cancel"),
+    "welcome": ("sw-wh", "sel-wh-preset", "wh-phrase", "wh-response", "sw-wake", "sw-wh-launch",
+                "sw-wh-clap", "sw-wh-combo", "sel-wh-sens", "sw-wh-vscode", "btn-wh-add-app",
+                "btn-wh-add-folder", "btn-wh-add-site", "btn-wh-add-vscode", "sel-wh-open-apps",
+                "wh-add-input", "btn-wh-add-ok", "btn-wh-add-cancel", "chk-wh-recap-notes",
+                "chk-wh-recap-reminders", "chk-wh-recap-unfinished", "sw-wh-details"),
+    "browser": ("sw-signins", "sel-signins-browser", "btn-refresh-signins", "btn-signin-browser",
+                "sw-prestart"),
+    "privacy": ("btn-neverread-edit", "btn-neverreadsites-edit", "sw-runlog", "btn-open-logs",
+                "btn-wh-clear"),
+    "about": ("apiKeyInput", "btn-save-key", "useBackend"),
+}
+
+
+def test_settings_modal_has_eight_categories_rail_search_and_a_close():
     modal = _modal_html()
     tabs = re.findall(r'<button class="set-cat" role="tab" id="cat-(\w+)"', modal)
     panes = re.findall(r'<section class="set-section" id="pane-(\w+)"', modal)
     assert tuple(tabs) == SETTINGS_CATEGORIES == tuple(panes)
     labels = re.findall(r'role="tab" id="cat-\w+" data-cat="\w+" aria-controls="pane-\w+">([^<]+)<', modal)
-    assert labels == ["General", "Assistant", "Voice &amp; Listening", "Welcome Home", "Browser",
-                      "Privacy &amp; Data", "About &amp; Advanced"]
+    assert labels == ["General", "Speech", "On screen", "Memory", "Welcome Home", "Browser",
+                      "Privacy &amp; Data", "About"]
+    js = _script()
+    assert ("const SET_CATS=['general','speech','screen','memory','welcome','browser',"
+            "'privacy','about'];") in js
+    # Each pane carries its category's name for search results.
+    titles = re.findall(r'<section class="set-section" id="pane-\w+"[^>]*>\s*'
+                        r'<h2 class="set-section-title">([^<]+)</h2>', modal)
+    assert titles == labels
     assert '<input class="modal-input set-search" id="set-search" type="search"' in modal
     assert 'id="btn-settings-close"' in modal and 'aria-label="Close settings"' in modal
-    order = [modal.index(f'id="pane-{c}"') for c in SETTINGS_CATEGORIES]
-    where = {"sel-gender": 0, "sw-cap": 0, "sw-orb": 0, "sw-orb_panels": 0,
-             "routines-list": 1, "btn-routines-clear": 1, "btn-unfinished-forget": 1,
-             "sw-wake": 2, "sw-wh-launch": 2, "sw-wh-clap": 2, "sw-wh-combo": 2, "sel-wh-sens": 2,
-             "sel-speech": 2, "btn-talk-change": 2, "sw-wh": 3, "sel-wh-preset": 3,
-             "sw-signins": 4, "sw-prestart": 4, "sw-runlog": 5, "btn-open-logs": 5,
-             "btn-wh-clear": 5, "apiKeyInput": 6}
-    for el, cat in where.items():
-        at = modal.index(f'id="{el}"')
-        assert order[cat] < at and (cat == 6 or at < order[cat + 1]), el
+    # Every setting control is in exactly one category, and the map covers them all.
+    mapped = [el for els in SETTING_CATEGORY_OF.values() for el in els]
+    assert len(mapped) == len(set(mapped)) and set(mapped) == SETTING_CONTROL_IDS
+    for cat, els in SETTING_CATEGORY_OF.items():
+        for el in els:
+            assert _pane_of(el) == cat, (el, cat)
+    for el, cat in (("routines-list", "memory"), ("reminders-list", "memory"),
+                    ("wh-open-list", "welcome")):
+        assert _pane_of(el) == cat, el
+    # The voice picker and the speech level sit under Speech; nothing is left in
+    # the old Assistant and Voice & Listening categories.
+    for gone in ('id="pane-assistant"', 'id="pane-voice"', 'id="cat-assistant"', 'id="cat-voice"'):
+        assert gone not in HTML, gone
     # Saving is live; the key keeps its own Save; no old Save/Close footer.
     assert 'onclick="saveAPIKey()">Save key</button>' in modal
     assert "modal-buttons" not in modal
@@ -1206,14 +1412,17 @@ function tab(){const cls=new Set();return {classList:{toggle:(c,on)=>on?cls.add(
 const SET_CATS=['general','voice'];let settingsCat='general';
 const P={general:pane([el('Captions','Captions')]),voice:pane([el('Clap sensitivity','Clap sensitivity'),el('How much Mist speaks','How much Mist speaks')])};
 const T={general:tab(),voice:tab()};
+const box=tab();   // #set-pane: "searching" shows each category's title (results name it)
 const setSearch={value:'clap'},setNoMatch={hidden:true};
-globalThis.document={getElementById:id=>id.startsWith('pane-')?P[id.slice(5)]:T[id.slice(4)]};
+globalThis.document={getElementById:id=>id==='set-pane'?box:id.startsWith('pane-')?P[id.slice(5)]:T[id.slice(4)]};
 filterSettings();
 const a={shownG:P.general.classList.has('shown'),shownV:P.voice.classList.has('shown'),
-  rows:P.voice.rows.map(r=>r.hidden),cap:P.general.rows[0].hidden,dimG:T.general.classList.has('no-match'),none:setNoMatch.hidden};
+  rows:P.voice.rows.map(r=>r.hidden),cap:P.general.rows[0].hidden,dimG:T.general.classList.has('no-match'),none:setNoMatch.hidden,
+  titled:box.classList.has('searching')};
 setSearch.value='zzz';filterSettings();const b={none:setNoMatch.hidden};
 setSearch.value='';filterSettings();
-const c={shownG:P.general.classList.has('shown'),shownV:P.voice.classList.has('shown'),cap:P.general.rows[0].hidden};
+const c={shownG:P.general.classList.has('shown'),shownV:P.voice.classList.has('shown'),cap:P.general.rows[0].hidden,
+  titled:box.classList.has('searching')};
 console.log(JSON.stringify({a,b,c}));
 """)
     f = tmp_path / "search.js"
@@ -1222,9 +1431,12 @@ console.log(JSON.stringify({a,b,c}));
     assert out.returncode == 0, out.stderr
     r = json.loads(out.stdout)
     assert r["a"] == {"shownG": False, "shownV": True, "rows": [False, True], "cap": True,
-                      "dimG": True, "none": True}
+                      "dimG": True, "none": True, "titled": True}
     assert r["b"] == {"none": False}
-    assert r["c"] == {"shownG": True, "shownV": False, "cap": False}
+    assert r["c"] == {"shownG": True, "shownV": False, "cap": False, "titled": False}
+    css = HTML.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert ".set-section-title{display:none;" in css
+    assert ".set-pane.searching .set-section-title{display:block}" in css
 
 
 # ============================================================
@@ -2380,12 +2592,16 @@ def test_settings_page_has_the_welcome_home_controls():
     assert "Open VS Code and recap" not in HTML                 # relabelled, same id and key
     assert "'sw-wh-vscode':'open_vscode'" in HTML
     assert 'maxlength="40"' in sec and 'maxlength="200"' in sec
-    # Listening and claps sit under Voice & Listening; the notes under Privacy & Data.
-    voice = HTML[HTML.index('id="pane-voice"'):HTML.index('id="pane-welcome"')]
-    for el in ('id="sw-wh-launch"', 'id="sw-wh-clap"', 'id="sw-wh-combo"', 'id="sel-wh-sens"'):
-        assert el in voice, el
+    # Listening and claps sit under Welcome Home (UI stage 2; they only work for
+    # it), each under its own heading; the notes under Privacy & Data.
+    welcome = _pane_html("welcome")
+    for el in ('id="sw-wake"', 'id="sw-wh-launch"', 'id="sw-wh-clap"', 'id="sw-wh-combo"',
+               'id="sel-wh-sens"'):
+        assert el in welcome, el
     for text in ("Listen at launch", "Clap-only mode", "Require clap AND phrase"):
-        assert text in voice, text
+        assert text in welcome, text
+    assert (welcome.index('<h3 class="set-group">Listening</h3>') < welcome.index('id="sw-wake"')
+            < welcome.index('<h3 class="set-group">Claps</h3>') < welcome.index('id="sw-wh-clap"'))
     privacy = HTML[HTML.index('id="pane-privacy"'):HTML.index('id="pane-about"')]
     assert 'id="btn-wh-clear"' in privacy and 'data-label="Clear work notes"' in privacy
     assert "runStep('welcome',loadWelcome)" in HTML
@@ -4008,8 +4224,7 @@ class _Event:
 def test_the_page_has_the_notice_card_and_the_briefing_switch():
     modal = _modal_html()
     assert modal.count('id="sw-briefing"') == 1
-    assert modal.index('id="pane-assistant"') < modal.index('id="sw-briefing"') < modal.index(
-        'id="pane-voice"')
+    assert _pane_of("sw-briefing") == "general"     # UI stage 2: moved from Assistant
     assert "function handleNotice(kind,text)" in HTML and "runStep('briefing',loadBriefing)" in HTML
 
 
@@ -4141,9 +4356,9 @@ def test_only_spoken_lines_reach_subtitles_and_the_caption_window_is_gone():
 
 
 def test_the_subtitles_row_and_button_keep_their_ids():
-    general = HTML.split('id="pane-general"', 1)[1].split('id="pane-voice"', 1)[0]
-    row = general.split('id="row-subtitles"', 1)[1].split("</div>\n          </div>", 1)[0]
-    assert 'data-dep="orb"' in general.split('id="row-subtitles"', 1)[1][:80]
+    screen = _pane_html("screen")                 # UI stage 2: moved from General to On screen
+    row = screen.split('id="row-subtitles"', 1)[1].split("</div>\n          </div>", 1)[0]
+    assert 'data-dep="orb"' in screen.split('id="row-subtitles"', 1)[1][:80]
     assert '<span class="set-name">Subtitles</span>' in row and "Needs the floating orb." in row
     assert 'id="sw-cap"' in row
     assert HTML.count('id="sw-cap"') == HTML.count('id="ctrl-caption"') == 1
@@ -4473,8 +4688,7 @@ def test_settings_lists_upcoming_reminders_and_cancels_one(monkeypatch, tmp_path
     modal = _modal_html()
     for el in ("reminders-list", "reminders-note"):
         assert modal.count(f'id="{el}"') == 1, el
-    assert modal.index('id="pane-assistant"') < modal.index('id="reminders-list"') \
-        < modal.index('id="pane-voice"')
+    assert _pane_of("reminders-list") == "memory"   # UI stage 2: moved from Assistant
     assert "runStep('reminders',loadReminders)" in HTML
     assert "pywebview.api.cancel_reminder(it.id)" in HTML
     assert "pywebview.api.get_upcoming_reminders()" in HTML
@@ -4782,8 +4996,8 @@ def test_settings_shows_the_running_job_with_a_cancel_button():
     modal = _modal_html()
     for el in ("job-hint", "job-note", "btn-job-cancel"):
         assert modal.count(f'id="{el}"') == 1, el
-    assert modal.index('id="reminders-list"') < modal.index('id="btn-job-cancel"') \
-        < modal.index('id="pane-voice"')
+    assert _pane_of("btn-job-cancel") == "memory"   # UI stage 2: moved from Assistant
+    assert modal.index('id="reminders-list"') < modal.index('id="btn-job-cancel"')
     assert "runStep('job',loadJob)" in HTML
     assert "pywebview.api.cancel_job()" in HTML and "pywebview.api.get_current_job()" in HTML
     assert "r.job_cancelled" in HTML                     # the Stop button's message
