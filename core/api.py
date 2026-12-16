@@ -123,9 +123,11 @@ from .config import (
     normalize_person_name,
     normalize_process_name,
     process_matches,
+    recipient_differs,
     recipient_match,
     restore_after_task_enabled,
     secret_output_reason,
+    shown_chat_name,
     step_param_for_log,
     task_ack_enabled,
     trace_reads_enabled,
@@ -2257,8 +2259,25 @@ class WelcomeHomeActionsMixin:
                 by = ", ".join(f"{k} {v}" for k, v in sorted(per.items())) or "none"
                 print(f"[Mic] input clipping {'detected' if change == 'on' else 'stopped'}: "
                       f"{hits} of the last {seen} peaks at full scale (session: {by})")
+                if change == "on":
+                    self._clip_chat_note()
         except Exception:
             pass
+
+    # ---- _clip_chat_note: the clipping note in the chat, once per session ----
+    def _clip_chat_note(self):
+        """Shows greeting.CLIP_CHAT_NOTE in the chat (text only, never
+        spoken) the first time clipping starts this session. True when shown."""
+        if self.__dict__.get("_clip_chat_noted"):
+            return False
+        self.__dict__["_clip_chat_noted"] = True
+        try:
+            self._notify_js(f'handleSystemNote("{esc(greeting.CLIP_CHAT_NOTE)}")')
+            print("[Mic] clipping note shown in chat")
+            return True
+        except Exception as e:
+            print(f"[Mic] clipping note not shown ({type(e).__name__})")
+            return False
 
     def _note_audio_peak(self, audio, source="clip"):
         """The peak of a recognizer AudioData clip, noted (never raises)."""
@@ -8835,6 +8854,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return False
 
         self._last_send_exact = False
+        self._qm_open_chat = ""
         # Sending to the wrong person is worse than failing to send. OCR/UIA
         # is unreliable in Electron chat clients, so this fast path requires
         # configured vision and a recipient check at all three stages
@@ -8906,11 +8926,30 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return False
         # Both checks named exactly this person (a close match is not exact).
         self._last_send_exact = bool(exact_switcher and exact_header)
+        # A close match whose name is not the requested one (case, spaces and
+        # punctuation ignored) is never passed as the same person: the
+        # question shows both names (AgentLoop._send_question).
+        differs = recipient_differs(header, recipient)
+        self._qm_open_chat = (shown_chat_name(header) or "a different name") if differs else ""
 
         # Ask before sending, "when_unsure": AgentLoop deferred the question
         # to here, where the exactness of the match is known. It returns
-        # (proceed, asked); nothing is typed unless proceed.
+        # (proceed, asked); nothing is typed unless proceed. In every other
+        # mode a different open-chat name is asked about (_send_name_confirm),
+        # and with no way to ask nothing is typed.
         hook = getattr(self, "_send_confirm", None)
+        if not callable(hook) and differs:
+            hook = getattr(self, "_send_name_confirm", None)
+            if callable(hook):
+                hook = (lambda _exact, ask=hook: ask())
+            else:
+                print("[QuickMessage] open chat name differs; no one to ask, not sent")
+                self.last_result_text = (
+                    f"The open chat is '{self._qm_open_chat}', not exactly "
+                    f"'{recipient}'. NOTHING was typed or sent. Use ask_user to "
+                    "confirm the exact name before retrying."
+                )
+                return False
         if callable(hook):
             proceed, asked = hook(self._last_send_exact)
             if not proceed:
@@ -8952,7 +8991,11 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return False
         pyautogui.press("enter")
 
-        self.last_result_text = f"Sent to '{recipient}' in {app}"
+        if self._qm_open_chat:
+            self.last_result_text = (f"Sent to '{self._qm_open_chat}' in {app} (asked for "
+                                     f"'{recipient}'; the user approved the shown name)")
+        else:
+            self.last_result_text = f"Sent to '{recipient}' in {app}"
         return True
 
     def _qm_read_name(self, question, recipient, label, retry_unreadable=False):

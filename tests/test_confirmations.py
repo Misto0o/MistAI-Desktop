@@ -1776,6 +1776,89 @@ def test_never_still_never_sends_to_a_mismatched_chat(monkeypatch):
     assert rec.keys.count("enter") == 1
 
 
+# -- the open chat's name in the question (stt-names stage 1) ------------------------------
+# A close match (recipient_match's difflib accept) whose name is not the
+# requested one, ignoring case, spaces and punctuation, is shown in a
+# question in every mode: "You said X; the open chat is Y". Exact = silent.
+
+OPEN_CHAT_CONTACT = "John Smith"
+OPEN_CHAT_SEND = {"action": "quick_message",
+                  "parameter": f"discord|{OPEN_CHAT_CONTACT}|{ASK_BEFORE_SENDING_MESSAGE}"}
+OPEN_CHAT_GOAL = f"tell {OPEN_CHAT_CONTACT} on Discord: {ASK_BEFORE_SENDING_MESSAGE}"
+
+
+# ---- _open_chat_run: one send to John Smith with the given on-screen names ----
+def _open_chat_run(monkeypatch, seen, answers, mode):
+    return _ask_before_sending_run(monkeypatch, [OPEN_CHAT_SEND, ASK_BEFORE_SENDING_DONE], answers,
+                                   mode=mode, goal=OPEN_CHAT_GOAL, seen=seen)
+
+
+# ---- _names_questions: the questions that showed both names ----
+def _names_questions(rec):
+    return [q for q in rec.asked if q.startswith("You said ")]
+
+
+@pytest.mark.parametrize("mode, asked", [("when_unsure", 0), ("never", 0), ("always", 1)])
+def test_open_chat_exact_name_stays_silent(monkeypatch, mode, asked):
+    rec = _open_chat_run(monkeypatch, [OPEN_CHAT_CONTACT] * 3, ["yes"], mode)
+    assert len(rec.asked) == asked and _names_questions(rec) == []
+    assert _ask_before_sending_sent(rec)
+
+
+@pytest.mark.parametrize("mode", ["when_unsure", "never", "always"])
+@pytest.mark.parametrize("seen", ["JOHN SMITH.", "john-smith", "JohnSmith", '"john smith"'])
+def test_open_chat_case_spaces_punctuation_only_never_shows_both(monkeypatch, mode, seen):
+    rec = _open_chat_run(monkeypatch, [seen] * 3, ["yes", "yes"], mode)
+    assert _names_questions(rec) == [] and _ask_before_sending_sent(rec)
+
+
+@pytest.mark.parametrize("mode, before", [("when_unsure", 0), ("never", 0), ("always", 1)])
+def test_open_chat_near_miss_shows_both_names_and_a_yes_sends(monkeypatch, capsys, mode, before):
+    rec = _open_chat_run(monkeypatch, ["Jon Smith"] * 3, ["yes", "yes"], mode)
+    names = _names_questions(rec)
+    assert len(names) == 1 and len(rec.asked) == before + 1
+    assert names[0] == (f"You said {OPEN_CHAT_CONTACT}; the open chat is Jon Smith. "
+                        f"Send '{ASK_BEFORE_SENDING_MESSAGE}' to Jon Smith on discord?")
+    assert _ask_before_sending_sent(rec)
+    out = capsys.readouterr().out
+    assert "Jon" not in out and "pelican" not in out             # never logged
+
+
+@pytest.mark.parametrize("mode", ["when_unsure", "never", "always"])
+def test_open_chat_near_miss_and_a_no_types_and_sends_nothing(monkeypatch, mode):
+    answers = ["yes", "no"] if mode == "always" else ["no"]
+    rec = _open_chat_run(monkeypatch, ["Jon Smith"] * 2, answers, mode)
+    assert len(_names_questions(rec)) == 1
+    assert ASK_BEFORE_SENDING_MESSAGE not in rec.clips and rec.keys.count("enter") == 1
+
+
+@pytest.mark.parametrize("mode", ["when_unsure", "never", "always"])
+@pytest.mark.parametrize("seen", ["Jon", "Someone Else"])
+def test_open_chat_short_near_miss_or_another_person_is_never_sent(monkeypatch, mode, seen):
+    # "Jon" for "John Smith" and a different name fail the check outright:
+    # nothing typed, nothing sent, no names question.
+    rec = _open_chat_run(monkeypatch, [seen] * 3, ["yes", "yes"], mode)
+    assert _names_questions(rec) == []
+    assert ASK_BEFORE_SENDING_MESSAGE not in rec.clips and "enter" not in rec.keys
+
+
+@pytest.mark.parametrize("seen, expected, differs", [
+    ("John Smith", "john smith", False), ("JOHN-SMITH!", "John Smith", False),
+    ("JohnSmith", "John Smith", False), ("Jon Smith", "John Smith", True),
+    ("Jon", "John", True), ("Someone Else", "John Smith", True), ("", "John", True),
+])
+def test_recipient_differs_ignores_only_case_spaces_and_punctuation(seen, expected, differs):
+    from core.config import recipient_differs
+    assert recipient_differs(seen, expected) is differs
+
+
+def test_shown_chat_name_is_one_trimmed_line():
+    from core.config import shown_chat_name
+    assert shown_chat_name('  "Jon Smith".\nonline now') == "Jon Smith"
+    assert shown_chat_name("x" * 90) == "x" * 60
+    assert shown_chat_name("") == ""
+
+
 def test_the_setting_is_read_at_call_time(monkeypatch):
     rec = _ask_before_sending_run(monkeypatch, [ASK_BEFORE_SENDING_SEND, ASK_BEFORE_SENDING_DONE], [], mode="never")
     assert rec.asked == []
@@ -2460,10 +2543,23 @@ def test_unreadable_header_before_typing_is_not_retried(monkeypatch):
     assert len(api.prompts) == 2
 
 
-def test_a_close_match_sends_but_is_not_exact(monkeypatch):
+def test_a_close_match_is_never_sent_without_showing_the_name(monkeypatch):
+    # The header is a close match ("Quindlewip"): with no one to ask (no
+    # confirmation hook), nothing is typed or sent.
     api = _quick_message_checks_api(monkeypatch, ["Zorblax Quindlewhip.", "Zorblax Quindlewip", "Zorblax Quindlewip"])
-    assert _send(api) is True
+    assert _send(api) is False
     assert api._last_send_exact is False
+    assert QUICK_MESSAGE_CHECKS_MESSAGE not in api.clips and api.keys.count("enter") == 1
+    assert "'Zorblax Quindlewip'" in api.last_result_text and "NOTHING was typed" in api.last_result_text
+
+
+def test_a_close_match_sends_after_the_name_question_says_yes(monkeypatch):
+    api = _quick_message_checks_api(monkeypatch, ["Zorblax Quindlewhip.", "Zorblax Quindlewip", "Zorblax Quindlewip"])
+    asked = []
+    api._send_name_confirm = lambda: (asked.append(api._qm_open_chat) or True, False)
+    assert _send(api) is True
+    assert asked == ["Zorblax Quindlewip"] and api._last_send_exact is False
+    assert api.last_result_text.startswith("Sent to 'Zorblax Quindlewip'")
 
 
 def test_quotes_and_case_still_exact(monkeypatch):

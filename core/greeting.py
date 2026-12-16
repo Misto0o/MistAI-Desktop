@@ -1007,6 +1007,10 @@ CLIP_DBFS = -0.1
 CLIP_WINDOW = 10
 CLIP_REPEAT = 3
 CLIP_HINT = "Input is clipping, move the mic away or lower input volume."
+# The chat's one-time note when clipping starts (shown once per session,
+# never spoken; the Settings hint above stays).
+CLIP_CHAT_NOTE = ("Your microphone is too loud, so speech recognition may suffer. "
+                  "Lower the input volume in Windows: Settings > System > Sound > Input.")
 
 
 def peak_dbfs(peak, sample_width=2):

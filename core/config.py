@@ -1188,6 +1188,27 @@ def recipient_match(seen, expected):
     return False, False
 
 
+# ---- recipient_differs: is the name on screen not the requested one? ----
+def recipient_differs(seen, expected):
+    """True unless both names are the same after normalize_person_name with
+    spaces removed (case, spaces and punctuation ignored). A close match
+    from recipient_match (difflib) differs: it must be shown, never passed
+    as the same person."""
+    a = normalize_person_name(seen).replace(" ", "")
+    b = normalize_person_name(expected).replace(" ", "")
+    return not (a and a == b)
+
+
+# ---- shown_chat_name: a vision-read chat name, cut for a question ----
+def shown_chat_name(seen, limit=60):
+    """The first line of a vision answer, quotes and spaces trimmed, cut at
+    ``limit`` characters: the name a confirmation question shows."""
+    lines = [ln for ln in str(seen or "").splitlines() if ln.strip()]
+    first = lines[0] if lines else ""
+    first = " ".join(first.split()).strip(" \"'`.")
+    return first[:limit].rstrip()
+
+
 # ============================================================
 # ASK BEFORE SENDING
 # ============================================================
@@ -2270,21 +2291,41 @@ class APIKeyManager:
 
 # A native crash (an access violation, heap corruption 0xC0000374) kills the
 # process with no Python traceback. faulthandler then writes the stack of
-# every thread to <logs>/crash.log: function names, files and line numbers
-# only, never values, so it holds no content. One handle stays open for the
-# whole process (faulthandler writes to its file descriptor at crash time).
-# It needs a real file: a frozen windowed app has no stderr at all.
+# every thread to crash.log in Mist's data folder (next to memory.db):
+# function names, files and line numbers only, never values, so it holds no
+# content. One handle stays open for the whole process (faulthandler writes
+# to its file descriptor at crash time). It needs a real file: a frozen
+# windowed app has no stderr at all. faulthandler takes one target, so the
+# file replaces its stderr output (the run log never sees a native crash).
+# Capped: a file past CRASH_LOG_MAX_BYTES at start becomes crash.1.log (the
+# one before it is replaced) and a fresh crash.log starts.
 
 _crash_log_file = None
+CRASH_LOG_MAX_BYTES = 200_000
 
 
+# ---- crash_log_dir: Mist's data folder, the one holding memory.db ----
 def crash_log_dir():
-    return os.path.join(os.path.expanduser("~"), "MistAI", "logs")
+    return os.path.dirname(os.path.abspath(memory_db_path()))
+
+
+# ---- _cap_crash_log: start a fresh crash.log once it passed the cap ----
+def _cap_crash_log(path, max_bytes=None):
+    """Moves ``path`` to crash.1.log when it is over ``max_bytes``. True
+    when it was moved; never raises."""
+    limit = CRASH_LOG_MAX_BYTES if max_bytes is None else max_bytes
+    try:
+        if os.path.getsize(path) <= limit:
+            return False
+        os.replace(path, os.path.join(os.path.dirname(path), "crash.1.log"))
+        return True
+    except OSError:
+        return False
 
 
 def enable_crash_log(folder=None):
-    """faulthandler for every thread into <folder>/crash.log (append). The
-    path, or "" when it could not be set up; never raises."""
+    """faulthandler for every thread into <folder>/crash.log (append, capped).
+    The path, or "" when it could not be set up; never raises."""
     global _crash_log_file
     import faulthandler
     import time
@@ -2293,7 +2334,9 @@ def enable_crash_log(folder=None):
         if _crash_log_file is None or _crash_log_file.closed:
             folder = folder or crash_log_dir()
             os.makedirs(folder, exist_ok=True)
-            f = open(os.path.join(folder, "crash.log"), "a", encoding="utf-8")
+            path = os.path.join(folder, "crash.log")
+            _cap_crash_log(path)
+            f = open(path, "a", encoding="utf-8")
             f.write(f"--- process {os.getpid()} started {time.strftime('%Y-%m-%d %H:%M:%S')}"
                     f" (frozen: {'yes' if getattr(sys, 'frozen', False) else 'no'})\n")
             f.flush()

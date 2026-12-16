@@ -12,7 +12,7 @@ Ctrl+V, restore). Input only ever goes to Calculator (the input-target guard).
 Close anything private first and leave mouse and keyboard alone while it runs.
 
 Each variant runs in its own child process (a native crash kills only that
-child) with faulthandler writing to ~/MistAI/logs/crash.log; the parent reads
+child) with faulthandler writing to ~/MistAI/crash.log; the parent reads
 that child's section of crash.log to tell whether it crashed. Variants:
 
     events-tk          window events on, the click indicator's Tk thread on

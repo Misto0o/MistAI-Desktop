@@ -2278,6 +2278,61 @@ def test_crash_log_never_raises_when_the_logs_folder_is_unavailable(monkeypatch,
     assert capsys.readouterr().out.strip().startswith("[CrashLog] not enabled (")
 
 
+def test_crash_log_lives_next_to_the_database(monkeypatch, tmp_path):
+    from core import config as config_mod
+
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "data" / "memory.db"))
+    assert config_mod.crash_log_dir() == str(tmp_path / "data")
+
+
+def test_crash_log_is_created_and_capped(monkeypatch, tmp_path):
+    config_mod, calls = _crash_log_fake(monkeypatch)
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "memory.db"))
+    big = tmp_path / "crash.log"
+    big.write_text("x" * (config_mod.CRASH_LOG_MAX_BYTES + 10), encoding="utf-8")
+    path = config_mod.enable_crash_log()                     # the data folder by default
+    try:
+        assert path == str(big) and len(calls) == 1
+        assert (tmp_path / "crash.1.log").stat().st_size > config_mod.CRASH_LOG_MAX_BYTES
+        assert big.read_text(encoding="utf-8").startswith("--- process ")   # a fresh file
+    finally:
+        config_mod._crash_log_file.close()
+    # Under the cap: appended to, never moved.
+    monkeypatch.setattr(config_mod, "_crash_log_file", None)
+    (tmp_path / "crash.1.log").unlink()
+    config_mod.enable_crash_log()
+    try:
+        assert not (tmp_path / "crash.1.log").exists()
+        assert big.read_text(encoding="utf-8").count("--- process ") == 2
+    finally:
+        config_mod._crash_log_file.close()
+
+
+def test_crash_log_holds_stack_frames_never_user_text(monkeypatch, tmp_path):
+    import faulthandler as real_fh
+
+    config_mod, _calls = _crash_log_fake(monkeypatch)
+    path = config_mod.enable_crash_log(str(tmp_path))
+    canary = "send-canary-Jon-Smith-7731 my secret message"
+
+    # ---- _crash_frame_with_user_text: a frame whose locals hold user text ----
+    def _crash_frame_with_user_text(text):
+        held = text.upper()                                  # noqa: F841 (a local value)
+        # The real faulthandler's dump (the same writer a crash uses), into
+        # the crash file; pytest's own faulthandler registration is untouched.
+        real_fh.dump_traceback(file=config_mod._crash_log_file, all_threads=True)
+
+    try:
+        _crash_frame_with_user_text(canary)
+        config_mod._crash_log_file.flush()
+    finally:
+        config_mod._crash_log_file.close()
+    body = open(path, encoding="utf-8").read()
+    assert "_crash_frame_with_user_text" in body and "File " in body     # the stack is there
+    assert "canary" not in body.lower() and "secret" not in body.lower()
+    assert "JON-SMITH" not in body and "Jon-Smith" not in body
+
+
 def test_the_app_and_the_harness_enable_the_crash_log_at_start():
     import ast
 

@@ -65,8 +65,8 @@ from core.config import (  # noqa: E402
 
 
 def main():
-    # A native crash leaves every thread's stack in ~/MistAI/logs/crash.log
-    # (frames only, no content); works frozen, where there is no stderr.
+    # A native crash leaves every thread's stack in ~/MistAI/crash.log, next to
+    # memory.db (frames only, no content, capped at ~200 KB); works frozen.
     enable_crash_log()
     # The console, also saved to ~/MistAI/logs/run_<time>.log + last_run.log
     # (core/run_log.py; Settings "Save run logs", MISTAI_RUN_LOG=0 = off).

@@ -4199,6 +4199,51 @@ def test_repeated_clipping_logs_counts_only_and_shows_the_hint(capsys):
     assert api.get_input_clipping()["hint"] == ""
 
 
+def _clip_note_api():
+    api = _clip_api()
+    api.notes = []
+    api._notify_js = lambda js: api.notes.append(js)
+    return api
+
+
+def test_clipping_shows_one_chat_note_per_session(capsys):
+    api = _clip_note_api()
+    for _ in range(3):
+        api._note_input_peak(-0.0, "clip")
+    assert api.notes == [f'handleSystemNote("{greeting_mod.CLIP_CHAT_NOTE}")']
+    assert "Windows" in greeting_mod.CLIP_CHAT_NOTE and "input volume" in greeting_mod.CLIP_CHAT_NOTE
+    # Stops, starts again: the log says so, the chat note is not repeated.
+    for _ in range(10):
+        api._note_input_peak(-30.0, "clip")
+    for _ in range(3):
+        api._note_input_peak(-0.0, "clap")
+    assert api._clip_watch().clipping and len(api.notes) == 1
+    out = capsys.readouterr().out
+    assert out.count("[Mic] input clipping detected") == 2
+    assert out.count("[Mic] clipping note shown in chat") == 1
+    assert api.get_input_clipping()["hint"] == greeting_mod.CLIP_HINT    # Settings hint kept
+
+
+def test_no_clipping_note_when_the_input_is_fine():
+    api = _clip_note_api()
+    for _ in range(12):
+        api._note_input_peak(-6.0, "clip")
+    api._note_input_peak(-0.0, "clip")                       # one loud peak is not clipping
+    api._note_input_peak(-0.0, "clip")
+    assert api.notes == [] and not api._clip_watch().clipping
+
+
+def test_the_clipping_note_is_never_spoken():
+    api = _clip_note_api()
+    spoken = []
+    api.speak = lambda *a, **k: spoken.append(a)
+    api.speak_answer = lambda *a, **k: spoken.append(a)
+    api.speak_narration = lambda *a, **k: spoken.append(a)
+    for _ in range(3):
+        api._note_input_peak(0.0, "clip")
+    assert len(api.notes) == 1 and spoken == []
+
+
 def test_a_bad_clip_never_raises():
     api = _clip_api()
     api._note_audio_peak(object())

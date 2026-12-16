@@ -1639,7 +1639,7 @@ class AgentLoop:
                     print("  [Confirm] remembered approval used")
                 return True, False
             state["asked"] = True
-            question = self._confirmation_question("quick_message", parameter)
+            question = self._send_question(parameter)
             verdict = self._ask_confirmation(question, input_mode, offer_remember=True)
             if verdict == "unclear":
                 verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode, retry=True,
@@ -1653,6 +1653,46 @@ class AgentLoop:
 
         state["hook"] = hook
         return False, state, False
+
+    # ---- _send_question: the send question, with the open chat's name when it differs ----
+    def _send_question(self, parameter):
+        """quick_message's question. When the action found an open chat whose
+        name is not the requested one (ignoring case, spaces and punctuation;
+        Api._qm_open_chat, a close match), both names are shown: "You said X;
+        the open chat is Y. Send '...' to Y on app?". Shown and spoken only,
+        never logged."""
+        seen = str(getattr(self.api, "_qm_open_chat", "") or "").strip()
+        parts = [p.strip() for p in str(parameter).split("|", 2)]
+        if seen and len(parts) == 3 and all(parts):
+            app, contact, message = parts
+            message = confirm_excerpt(message, CONFIRM_MESSAGE_CHARS)
+            return (f"You said {contact}; the open chat is {seen}. "
+                    f"Send '{message}' to {seen} on {app}?")
+        return self._confirmation_question("quick_message", parameter)
+
+    # ---- _send_name_state: ask when the open chat's name differs (every send mode) ----
+    def _send_name_state(self, parameter, input_mode, on_step, step):
+        """A deferred-send state for quick_message when no "when_unsure" hook
+        runs ("always", "never", or a send already approved in this task):
+        its name_hook asks only when the open chat's name differs from the
+        requested one, so a merely similar name never passes unseen. Outcomes
+        go through the same deferred path as _send_gate's hook."""
+        state = {"asked": False, "verdict": None, "hook": None}
+
+        def name_hook():
+            print("  [Confirm] open chat name differs from the request")
+            state["asked"] = True
+            question = self._send_question(parameter)
+            verdict = self._ask_confirmation(question, input_mode)
+            if verdict == "unclear":
+                verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode, retry=True)
+            state["verdict"] = verdict
+            if verdict is not None and on_step:
+                on_step(step, "confirm", parameter, question)
+            return verdict == "yes", True
+
+        state["name_hook"] = name_hook
+        return state
 
     def _voice_timing(self, method, *args, **kwargs):
         """Api._voice_start / _voice_mark ([VoiceTiming] diagnostics), when
@@ -3155,6 +3195,9 @@ class AgentLoop:
             if needs_confirm and action == "quick_message":
                 needs_confirm, deferred_send, offer_remember = self._send_gate(
                     param, input_mode, on_step, steps_taken)
+            if action == "quick_message" and deferred_send is None:
+                # Any mode: a close-but-different chat name is shown and asked.
+                deferred_send = self._send_name_state(param, input_mode, on_step, steps_taken)
             gate_confirmed = False
             if needs_confirm:
                 confirm_q = self._confirmation_question(action, gate_param)
@@ -3521,6 +3564,7 @@ class AgentLoop:
             waited0 = self.__dict__.get("_user_wait_total", 0.0)   # guard questions inside
             if deferred_send is not None:
                 self.api._send_confirm = deferred_send["hook"]
+                self.api._send_name_confirm = deferred_send.get("name_hook")
             # The destructive guard (core/guard.py, in Executor.run) asks
             # through this phase's confirmation flow; a step this gate already
             # confirmed is not asked about twice.
@@ -3533,6 +3577,7 @@ class AgentLoop:
                 self.api._guard_preapproved = None
                 if deferred_send is not None:
                     self.api._send_confirm = None
+                    self.api._send_name_confirm = None
             waited = self.__dict__.get("_user_wait_total", 0.0) - waited0
             self.record_time("exec", max(0.0, time.monotonic() - t0 - waited), step_times)
             self._print_step_times(steps_taken, step_times)
