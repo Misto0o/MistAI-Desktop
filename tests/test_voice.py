@@ -5028,14 +5028,194 @@ def test_preview_speaks_through_the_normal_speech_path(capsys):
 def test_the_voice_picker_rows_sit_under_voice_and_listening():
     modal = HTML.split('<div class="modal settings-modal" id="apiModal">', 1)[1]
     voice = modal[modal.index('id="pane-voice"'):modal.index('id="pane-welcome"')]
-    for el in ("sel-voice", "chk-voice-all", "rng-voice-rate", "rng-voice-pitch",
-               "btn-voice-preview", "btn-voice-reset", "voice-note"):
+    for el in ("voice-search", "voice-listbox", "voice-pop", "voice-count", "rng-voice-rate",
+               "rng-voice-pitch", "btn-voice-preview", "btn-voice-reset", "voice-note"):
         assert HTML.count(f'id="{el}"') == 1 and voice.count(f'id="{el}"') == 1, el
+    # The native select and the "All languages" box are gone: every language loads.
+    for gone in ("sel-voice", "chk-voice-all", "chkVoiceAll", "selVoice", "All languages"):
+        assert gone not in HTML, gone
+    assert 'role="combobox"' in voice and 'aria-controls="voice-listbox"' in voice
+    assert 'role="listbox"' in voice and 'for="voice-search"' in voice
     assert 'min="-30" max="20"' in voice and 'min="-20" max="20"' in voice
     js = _script()
     assert "runStep('voice',loadVoice)" in js
-    assert "pywebview.api.get_voice_settings(chkVoiceAll.checked)" in js
+    assert "pywebview.api.get_voice_settings(true)" in js
+    assert "innerHTML" not in _voice_picker_js()                     # text only
     assert "pywebview.api.set_voice_settings(fields.voice,fields.rate,fields.pitch)" in js
     assert "pywebview.api.preview_voice()" in js and "pywebview.api.reset_voice_settings()" in js
     assert {"get_voice_settings", "set_voice_settings", "reset_voice_settings",
             "preview_voice"} <= set(dir(Api))
+
+
+# The page's voice picker script (VOICE PICKER section, up to TALK SHORTCUT)
+def _voice_picker_js():
+    js = _script()
+    return js[js.index("// VOICE PICKER (Api.get_voice_settings"):js.index("// TALK SHORTCUT")]
+
+
+# Run a script in node and return its JSON output
+def _node_json(tmp_path, code):
+    import subprocess
+    f = tmp_path / "voice.js"
+    f.write_text(code, encoding="utf-8")
+    out = subprocess.run(["node", str(f)], capture_output=True, text=True, encoding="utf-8",
+                         timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+_PICKER_VOICES = [
+    {"name": "de-DE-ConradNeural", "gender": "Male", "locale": "de-DE", "tags": ["Friendly"]},
+    {"name": "en-GB-OliverNeural", "gender": "Male", "locale": "en-GB", "tags": ["Positive"]},
+    {"name": "en-GB-SoniaNeural", "gender": "Female", "locale": "en-GB", "tags": ["Positive"]},
+    {"name": "en-IN-PrabhatNeural", "gender": "Male", "locale": "en-IN", "tags": ["Friendly"]},
+    {"name": "en-US-AndrewMultilingualNeural", "gender": "Male", "locale": "en-US",
+     "tags": ["Warm", "Confident", "Authentic", "Honest"]},
+    {"name": "en-US-JennyNeural", "gender": "Female", "locale": "en-US", "tags": ["Considerate"]},
+    {"name": "hi-IN-SwaraNeural", "gender": "Female", "locale": "hi-IN", "tags": ["Friendly"]},
+    {"name": "zh-CN-XiaoxiaoNeural", "gender": "Female", "locale": "zh-CN", "tags": ["Warm"]},
+]
+
+
+@needs_node
+def test_the_voice_filter_matches_name_gender_style_and_language(tmp_path):
+    js = _script()
+    block = js[js.index("// VOICE FILTER (pure"):js.index("// END VOICE FILTER")]
+    queries = ["", "oliver", "OLI", "female", "male", "warm", "brit", "indian", "german",
+               "multi male", "british female", "en-gb", "zzz", "  "]
+    code = block + """
+const voices = %s;
+const NAMES = {'en-GB': ['British English', 'English (United Kingdom)'], 'en-IN': ['English (India)'],
+  'en-US': ['American English'], 'de-DE': ['German (Germany)'], 'hi-IN': ['Hindi (India)'],
+  'zh-CN': ['Chinese (China)']};
+const names = (loc) => NAMES[loc] || [];
+const short = (vs) => vs.map(v => v.name.split('-')[2].replace('Neural', ''));
+const out = {};
+for (const q of %s) out[q] = short(filterVoices(voices, q, names));
+out['brit (no names)'] = short(filterVoices(voices, 'brit'));
+console.log(JSON.stringify(out));
+""" % (json.dumps(_PICKER_VOICES), json.dumps(queries))
+    r = _node_json(tmp_path, code)
+    # Empty: everything, English first, each group in the given order.
+    assert r[""] == r["  "] == ["Oliver", "Sonia", "Prabhat", "AndrewMultilingual", "Jenny",
+                                "Conrad", "Swara", "Xiaoxiao"]
+    assert r["oliver"] == r["OLI"] == ["Oliver"]                        # name, any case
+    assert r["female"] == ["Sonia", "Jenny", "Swara", "Xiaoxiao"]      # gender
+    assert r["male"] == ["Oliver", "Prabhat", "AndrewMultilingual", "Conrad"]   # never "female"
+    assert r["warm"] == ["AndrewMultilingual", "Xiaoxiao"]              # style tag, English first
+    assert r["brit"] == ["Oliver", "Sonia"]                             # language name prefix
+    assert r["indian"] == ["Prabhat", "Swara"]                          # "india" inside "indian"
+    assert r["german"] == ["Conrad"]
+    assert r["multi male"] == ["AndrewMultilingual"]                    # every word must match
+    assert r["british female"] == ["Sonia"]
+    assert r["en-gb"] == ["Oliver", "Sonia"]                            # locale
+    assert r["zzz"] == []                                               # no matches
+    assert r["brit (no names)"] == []                                   # names come from names()
+
+
+# A tiny DOM for the voice picker script alone: elements by id, events, attributes
+_PICKER_DOM = r"""
+function mk(tag, id) {
+  const e = {tag, id: id || '', children: [], dataset: {}, attrs: {}, value: '', title: '',
+    className: '', handlers: {}, _t: '',
+    classList: {s: new Set(), add(c) { this.s.add(c); }, remove(c) { this.s.delete(c); },
+                contains(c) { return this.s.has(c); }},
+    addEventListener(t, f) { (this.handlers[t] = this.handlers[t] || []).push(f); },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; },
+    appendChild(c) { c.parent = this; this.children.push(c); return c; },
+    select() { this.selected = true; },
+    contains(x) { for (let n = x; n; n = n.parent) if (n === this) return true; return false; },
+    fire(t, ev) { for (const f of this.handlers[t] || []) f(ev); }};
+  Object.defineProperty(e, 'textContent', {get() { return e._t; },
+    set(v) { e._t = String(v); if (v === '') e.children = []; }});
+  return e;
+}
+const els = {};
+globalThis.document = {getElementById: (id) => els[id] || (els[id] = mk('div', id)),
+                       createElement: (t) => mk(t)};
+const winHandlers = {};
+globalThis.window = globalThis;
+window.addEventListener = (t, f) => { (winHandlers[t] = winHandlers[t] || []).push(f); };
+const combo = document.getElementById('voice-combo'), pop = document.getElementById('voice-pop');
+const box = document.getElementById('voice-search');
+box.parent = combo; pop.parent = combo; document.getElementById('voice-listbox').parent = pop;
+let ready = true;
+const saved = [];
+const VOICES = %VOICES%;
+const state = (voice) => ({voice, rate: 0, pitch: 0, voices: VOICES, source: 'online',
+  all_languages: true, limits: {rate: [-30, 20], pitch: [-20, 20]}});
+globalThis.pywebview = {api: {
+  get_voice_settings: async (all) => { saved.push(['get', all]); return state('en-US-AndrewMultilingualNeural'); },
+  set_voice_settings: async (v, r, p) => { saved.push(['set', v, r, p]);
+    return Object.assign(state(v === null ? 'en-US-AndrewMultilingualNeural' : v), {success: true, all_languages: false}); },
+}};
+"""
+
+
+@needs_node
+def test_the_voice_list_keyboard_and_mouse_handling(tmp_path):
+    code = _PICKER_DOM.replace("%VOICES%", json.dumps(_PICKER_VOICES)) + _voice_picker_js() + r"""
+const tick = () => new Promise(r => setTimeout(r, 0));
+const key = (k) => { const ev = {key: k, prevented: false, stopped: false,
+  preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }};
+  box.fire('keydown', ev); return ev; };
+const list = document.getElementById('voice-listbox');
+const snap = () => ({open: pop.hidden === false, expanded: box.attrs['aria-expanded'],
+  value: box.value, active: box.attrs['aria-activedescendant'],
+  options: list.children.map(li => li.dataset.name || 'DEFAULT'),
+  first: list.children.length ? list.children[0].children[0].textContent : '',
+  current: list.children.filter(li => li.classList.contains('current')).map(li => li.dataset.name),
+  selected: list.children.filter(li => li.attrs['aria-selected'] === 'true').map(li => li.id),
+  count: document.getElementById('voice-count').textContent});
+const type = (t) => { box.value = t; box.fire('input'); };
+(async () => {
+  const out = {};
+  await loadVoice(); out.loaded = snap();
+  out.downEv = key('ArrowDown').prevented; out.opened = snap();
+  type('brit'); out.brit = snap();
+  key('ArrowDown'); out.down1 = snap().active; key('ArrowDown'); out.down2 = snap().active;
+  key('ArrowUp'); out.up = snap().active;
+  const enter = key('Enter'); await tick(); out.enter = enter.prevented; out.picked = snap();
+  const escClosed = key('Escape'); out.escClosed = escClosed.stopped;       // Settings may close
+  key('ArrowDown'); type('jen');
+  const esc = key('Escape'); out.esc = [esc.stopped, esc.prevented]; out.afterEsc = snap();
+  key('ArrowDown'); type('zzz'); out.none = snap(); key('Enter'); await tick();
+  const tab = key('Tab'); out.tab = [tab.prevented, snap().open];
+  box.fire('click'); out.clickOpen = snap().open;
+  for (const f of winHandlers['pointerdown']) f({target: box}); out.insideStays = snap().open;
+  for (const f of winHandlers['pointerdown']) f({target: mk('div')}); out.outsideCloses = !snap().open;
+  box.fire('click'); type('default'); out.def = snap();
+  list.children[0].fire('click'); await tick(); out.defPicked = snap().value;
+  out.saved = saved;
+  console.log(JSON.stringify(out));
+})();
+"""
+    r = _node_json(tmp_path, code)
+    assert r["saved"][0] == ["get", True]                                # always every language
+    assert not r["loaded"]["open"] and r["loaded"].get("expanded") is None
+    assert r["loaded"]["value"].startswith("Andrew Multilingual · ")  # the chosen voice
+    assert r["downEv"] is True
+    o = r["opened"]
+    assert o["open"] and o["expanded"] == "true"
+    assert o["options"][0] == "DEFAULT" and o["first"] == 'Default (follows "Addresses you as")'
+    assert o["options"][1:4] == ["en-GB-OliverNeural", "en-GB-SoniaNeural", "en-IN-PrabhatNeural"]
+    assert o["current"] == ["en-US-AndrewMultilingualNeural"]
+    assert o["active"] == "voice-opt-4" and o["selected"] == ["voice-opt-4"]   # the chosen one
+    assert r["brit"]["options"] == ["en-GB-OliverNeural", "en-GB-SoniaNeural"]  # real Intl names
+    assert r["brit"]["active"] == "voice-opt-0" and r["brit"]["count"] == "2 voices match."
+    assert (r["down1"], r["down2"], r["up"]) == ("voice-opt-1", "voice-opt-1", "voice-opt-0")
+    assert r["enter"] is True
+    assert not r["picked"]["open"] and r["picked"]["value"].startswith("Oliver · ")
+    assert ["set", "en-GB-OliverNeural", None, None] in r["saved"]
+    assert r["escClosed"] is False                       # nothing open: Escape closes Settings
+    assert r["esc"] == [True, True]                      # open: Escape only closes the list
+    assert not r["afterEsc"]["open"] and r["afterEsc"]["value"].startswith("Oliver")
+    assert r["none"]["options"] == [] and r["none"]["count"] == "No voices match."
+    assert r["tab"] == [False, False]                    # Tab closes and moves on
+    assert r["clickOpen"] and r["insideStays"] and r["outsideCloses"]
+    assert r["def"]["options"] == ["DEFAULT"]
+    assert r["defPicked"] == 'Default (follows "Addresses you as")'
+    sets = [s for s in r["saved"] if s[0] == "set"]
+    assert sets == [["set", "en-GB-OliverNeural", None, None], ["set", "", None, None]]
+    # A reply with the English-only list (all_languages false) keeps every language.
+    assert "if(s.all_languages||!voiceAll.length)voiceAll=s.voices;" in _voice_picker_js()

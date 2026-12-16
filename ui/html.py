@@ -185,8 +185,14 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .set-section.shown{display:block}
 .set-group{font:600 .68em 'DM Mono',monospace;color:var(--accent2);text-transform:uppercase;letter-spacing:.06em;margin:16px 0 4px}
 .set-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid rgba(0,217,255,0.06)}
-.set-row-wide .set-ctrls{flex:0 1 360px}
 .set-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+/* Wide rows (the Voice picker, the API key): the description keeps at least
+   200px and grows; the controls take at most 420px and may shrink (min-width
+   0, so a long value never pushes the description); when both no longer fit,
+   the controls wrap under the description. */
+.set-row-wide{flex-wrap:wrap}
+.set-row-wide .set-text{flex:1 1 220px;min-width:200px}
+.set-row-wide .set-ctrls{flex:1 1 280px;max-width:420px;min-width:0}
 .set-name{font-size:.84em;color:var(--text)}
 .set-hint{font-size:.7em;color:var(--muted2);line-height:1.4}
 .set-hint:empty,.set-reason:empty{display:none}
@@ -207,6 +213,29 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .set-sub .set-input{width:200px;font-size:1.2em}.set-sub .set-select{max-width:160px}
 .set-check{display:inline-flex;align-items:center;gap:4px;font-size:.72em;color:var(--muted);cursor:pointer}.set-check input{margin:0;accent-color:var(--accent)}
 .set-list li .set-ctrls{flex:none;gap:10px}
+/* The searchable voice list: a text box (closed: the chosen voice, cut with
+   an ellipsis) and a list that opens under it, inside the controls column,
+   so it is never wider than the box and never covers the description. */
+.combo{position:relative;flex-wrap:nowrap}
+.combo-input{width:100%;margin:0;padding:7px 30px 7px 11px;font-size:.8em;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.combo-input:focus{outline:none;border-color:var(--accent);box-shadow:var(--focus)}
+.combo::after{content:'';position:absolute;right:13px;top:50%;width:6px;height:6px;border-right:1.5px solid var(--muted2);border-bottom:1.5px solid var(--muted2);transform:translateY(-70%) rotate(45deg);pointer-events:none;transition:transform var(--ease)}
+.combo.open::after{transform:translateY(-25%) rotate(225deg);border-color:var(--accent)}
+.combo-pop{position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:5;display:flex;flex-direction:column;background:var(--surface);border:1px solid rgba(0,217,255,0.28);border-radius:var(--radius);box-shadow:0 14px 34px rgba(0,0,0,.6);max-height:300px;overflow:hidden}
+.combo-list{list-style:none;margin:0;padding:4px;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.combo-list::-webkit-scrollbar{width:4px}
+.combo-list::-webkit-scrollbar-thumb{background:rgba(0,217,255,0.2);border-radius:3px}
+.combo-opt{position:relative;display:flex;flex-direction:column;gap:1px;padding:7px 10px 7px 26px;border-radius:var(--radius-sm);border-left:2px solid transparent;cursor:pointer}
+.combo-opt:hover{background:var(--surface2)}
+.combo-opt[aria-selected="true"]{background:rgba(0,217,255,0.09);border-left-color:var(--accent)}
+.combo-opt.current::before{content:'\\2713';position:absolute;left:9px;top:7px;font-size:.75em;color:var(--accent)}
+.combo-opt.sep{margin-top:9px}
+.combo-opt.sep::after{content:'';position:absolute;left:8px;right:8px;top:-5px;height:1px;background:var(--border)}
+.opt-name{font-size:.8em;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.opt-meta{font-size:.68em;color:var(--muted2);line-height:1.35}
+.combo-opt.unavailable .opt-name{color:var(--muted2)}
+.combo-foot{flex:none;font:.64em 'DM Mono',monospace;color:var(--muted);padding:7px 12px 8px;border-top:1px solid var(--border)}
+.combo-foot:empty{display:none}
 .link-btn{background:none;border:none;padding:0;color:var(--muted2);font:inherit;text-decoration:underline;cursor:pointer}
 .link-btn:hover{color:var(--red)}
 .listen-chip{cursor:pointer;font-size:.68em}
@@ -444,9 +473,9 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
             <select id="sel-speech" class="set-select"><option value="quiet">Quiet</option><option value="brief">Brief</option><option value="normal">Normal</option><option value="full">Full</option></select>
           </div>
           <h3 class="set-group">Voice</h3>
-          <div class="set-row set-row-wide" data-label="Voice picker neural edge-tts accent">
-            <div class="set-text"><label class="set-name" for="sel-voice">Voice</label><span class="set-hint" id="voice-hint">Default follows "Addresses you as". Applies to the next line.</span><span class="card-note" id="voice-note" role="status"></span></div>
-            <div class="set-ctrls"><select id="sel-voice" class="set-select" aria-label="Voice"><option value="">Default</option></select><label class="set-check"><input type="checkbox" id="chk-voice-all"/>All languages</label></div>
+          <div class="set-row set-row-wide" data-label="Voice picker neural edge-tts accent language search">
+            <div class="set-text"><label class="set-name" for="voice-search">Voice</label><span class="set-hint" id="voice-hint">Default follows "Addresses you as". Applies to the next line.</span><span class="card-note" id="voice-note" role="status"></span></div>
+            <div class="set-ctrls combo" id="voice-combo"><input type="text" id="voice-search" class="modal-input combo-input" role="combobox" aria-expanded="false" aria-controls="voice-listbox" aria-autocomplete="list" aria-describedby="voice-hint" autocomplete="off" spellcheck="false" placeholder="Search: name, gender, style, language"/><div class="combo-pop" id="voice-pop" hidden><ul class="combo-list" id="voice-listbox" role="listbox" aria-label="Voices"></ul><div class="combo-foot" id="voice-count" aria-live="polite"></div></div></div>
           </div>
           <div class="set-row" data-label="Speaking rate speed voice">
             <div class="set-text"><label class="set-name" for="rng-voice-rate">Speaking rate</label><span class="set-hint">Slower or faster than normal, in percent.</span></div>
@@ -1599,32 +1628,189 @@ selSpeech.onchange=async()=>{
 // VOICE PICKER (Api.get_voice_settings / set_voice_settings /
 // reset_voice_settings / preview_voice): the edge-tts voice ("" = Default,
 // from "Addresses you as"), rate and pitch sliders (saved on release), a
-// Preview through the normal speech path and Reset. English voices unless
-// "All languages" is ticked. Python validates and clamps.
-const selVoice=document.getElementById('sel-voice'),voiceNote=document.getElementById('voice-note');
-const chkVoiceAll=document.getElementById('chk-voice-all');
+// Preview through the normal speech path and Reset. The voice is a searchable
+// list (#voice-search + #voice-listbox): every language is loaded, English
+// first. Python validates and clamps.
+const voiceNote=document.getElementById('voice-note');
+const voiceSearch=document.getElementById('voice-search'),voiceCombo=document.getElementById('voice-combo');
+const voicePop=document.getElementById('voice-pop'),voiceList=document.getElementById('voice-listbox');
+const voiceCount=document.getElementById('voice-count');
 const rngVoiceRate=document.getElementById('rng-voice-rate'),rngVoicePitch=document.getElementById('rng-voice-pitch');
 function voiceSigned(n,unit){n=Number(n)||0;return (n>=0?'+':'')+n+unit;}
 function showVoiceValues(){
   document.getElementById('val-voice-rate').textContent=voiceSigned(rngVoiceRate.value,'%');
   document.getElementById('val-voice-pitch').textContent=voiceSigned(rngVoicePitch.value,'Hz');
 }
-function voiceLabel(v){
-  const short=String(v.name||'').replace(/Neural$/,'').split('-');
-  const who=short.length>2?short.slice(2).join(' ')+' ('+short.slice(0,2).join('-')+')':String(v.name||'');
-  const parts=[who];
-  if(v.gender)parts.push(String(v.gender));
-  if(v.tags&&v.tags.length)parts.push(v.tags.map(String).join(', '));
-  if(v.unavailable)parts.push('not available');
-  return parts.join(' \u00b7 ');
+
+// VOICE FILTER (pure; tests run this block in node, from here to END VOICE FILTER)
+// voiceWords: the lower-case words of a text, names split at capitals
+// ("AndrewMultilingual" = andrew, multilingual)
+function voiceWords(text){
+  return String(text||'').replace(/([a-z])([A-Z])/g,'$1 $2').toLowerCase()
+    .split(/[^\\p{L}\\p{N}]+/u).filter(Boolean);
 }
+// voiceSearchWords: every word a voice is found by: name, gender, style tags,
+// locale and the language names names(locale) returns
+function voiceSearchWords(v,names){
+  const extra=names?(names(String(v.locale||''))||[]):[];
+  return voiceWords([v.name,v.gender,(v.tags||[]).join(' '),v.locale].concat(extra).join(' '));
+}
+// voiceWordHit: a typed word matches a voice word it starts ("brit" =
+// british), or a 4+ letter voice word it starts with ("indian" = india);
+// "male" never matches "female"
+function voiceWordHit(q,words){
+  return words.some(w=>w.startsWith(q)||(w.length>=4&&q.startsWith(w)));
+}
+// voiceIsEnglish: an en / en-XX locale
+function voiceIsEnglish(v){return /^en(-|$)/i.test(String(v.locale||''));}
+// filterVoices: the voices matching every typed word, English first, each
+// group in the given order; an empty query keeps them all
+function filterVoices(voices,query,names){
+  const q=voiceWords(query);
+  const hits=(voices||[]).filter(v=>{const w=voiceSearchWords(v,names);return q.every(x=>voiceWordHit(x,w));});
+  return hits.filter(voiceIsEnglish).concat(hits.filter(v=>!voiceIsEnglish(v)));
+}
+// END VOICE FILTER
+
+const VOICE_SHOW_MAX=80;
+const VOICE_DEFAULT_LABEL='Default (follows "Addresses you as")';
+let voiceAll=[],voiceCurrent='',voiceQuery='',voiceShown=[],voiceActive=-1;
+const voiceLangCache={};
+// voiceLangNames: the locale's language names (English, and the PC's own
+// language when that differs) from Intl.DisplayNames; [] when unknown
+function voiceLangNames(locale){
+  if(voiceLangCache[locale])return voiceLangCache[locale];
+  const out=[];
+  const ui=(typeof navigator!=='undefined'&&navigator.language)||'en';
+  for(const lang of (ui.toLowerCase().startsWith('en')?['en']:['en',ui])){
+    for(const display of ['dialect','standard']){
+      try{const n=new Intl.DisplayNames([lang],{type:'language',languageDisplay:display}).of(locale);if(n&&n!==locale&&!out.includes(n))out.push(n);}
+      catch(e){}
+    }
+  }
+  return voiceLangCache[locale]=out;
+}
+// voiceShortName: "en-US-AndrewMultilingualNeural" = "Andrew Multilingual"
+function voiceShortName(v){
+  const name=String(v.name||''),loc=String(v.locale||'');
+  const s=(loc&&name.startsWith(loc+'-')?name.slice(loc.length+1):name).replace(/Neural$/,'');
+  return s.replace(/([a-z])([A-Z])/g,'$1 $2')||name;
+}
+// voiceMeta: the list's second line: language, gender, style, availability
+function voiceMeta(v){
+  const tags=(v.tags||[]).map(String).join(', ');
+  return [voiceLangNames(String(v.locale||''))[0]||v.locale,v.gender,tags,v.unavailable?'not available':'']
+    .filter(Boolean).map(String).join(' \u00b7 ');
+}
+// voiceLabel: the closed box's text for one voice
+function voiceLabel(v){
+  return [voiceShortName(v),voiceLangNames(String(v.locale||''))[0]||v.locale,v.gender,v.unavailable?'not available':'']
+    .filter(Boolean).map(String).join(' \u00b7 ');
+}
+// voiceLabelFor: the closed text for a saved name ("" = Default)
+function voiceLabelFor(name){
+  if(!name)return VOICE_DEFAULT_LABEL;
+  const v=voiceAll.find(x=>String(x.name)===name);
+  return v?voiceLabel(v):name;
+}
+// showVoiceLabel: the closed box shows the chosen voice
+function showVoiceLabel(){voiceSearch.value=voiceLabelFor(voiceCurrent);voiceSearch.title=voiceSearch.value;}
+// voiceListOpen: true while the list is shown
+function voiceListOpen(){return voicePop.hidden===false;}
+// setVoiceActive: highlight option i (aria-activedescendant), scrolled into view
+function setVoiceActive(i){
+  voiceActive=voiceShown.length?Math.max(0,Math.min(i,voiceShown.length-1)):-1;
+  for(const li of voiceList.children)li.setAttribute('aria-selected',li.id==='voice-opt-'+voiceActive?'true':'false');
+  voiceSearch.setAttribute('aria-activedescendant',voiceActive>=0?'voice-opt-'+voiceActive:'');
+  const li=voiceList.children[voiceActive];
+  if(li&&li.scrollIntoView)li.scrollIntoView({block:'nearest'});
+}
+// renderVoiceList: the options for the typed text (Default first when it
+// matches), at most VOICE_SHOW_MAX, and the count line; text only
+function renderVoiceList(){
+  const hits=filterVoices(voiceAll,voiceQuery,voiceLangNames);
+  const q=voiceWords(voiceQuery),dw=voiceWords(VOICE_DEFAULT_LABEL);
+  const showDefault=q.every(x=>voiceWordHit(x,dw));
+  voiceShown=(showDefault?[null]:[]).concat(hits.slice(0,VOICE_SHOW_MAX));
+  voiceList.textContent='';
+  voiceShown.forEach((v,i)=>{
+    const li=document.createElement('li');
+    li.id='voice-opt-'+i;li.className='combo-opt';li.setAttribute('role','option');
+    const name=v?String(v.name||''):'';
+    li.dataset.name=name;
+    if(name===voiceCurrent)li.classList.add('current');
+    if(v&&v.unavailable)li.classList.add('unavailable');
+    const prev=voiceShown[i-1];
+    if(v&&prev&&voiceIsEnglish(prev)&&!voiceIsEnglish(v))li.classList.add('sep');
+    const top=document.createElement('span');top.className='opt-name';
+    top.textContent=v?voiceShortName(v):VOICE_DEFAULT_LABEL;li.appendChild(top);
+    if(v){const meta=document.createElement('span');meta.className='opt-meta';meta.textContent=voiceMeta(v);li.appendChild(meta);}
+    li.addEventListener('click',()=>pickVoice(i));
+    voiceList.appendChild(li);
+  });
+  voiceCount.textContent=!voiceShown.length?'No voices match.':!hits.length?'':
+    hits.length>VOICE_SHOW_MAX?'Showing '+VOICE_SHOW_MAX+' of '+hits.length+' voices. Type to narrow.':
+    !q.length?hits.length+' voices, English first.':hits.length===1?'1 voice matches.':hits.length+' voices match.';
+  const cur=voiceShown.findIndex(v=>(v?String(v.name||''):'')===voiceCurrent);
+  setVoiceActive(q.length||cur<0?0:cur);
+}
+// openVoiceList: show every voice (the box's text selected, so typing
+// replaces it) with the chosen one highlighted
+function openVoiceList(){
+  if(voiceListOpen())return;
+  voiceQuery='';
+  voicePop.hidden=false;voiceCombo.classList.add('open');voiceSearch.setAttribute('aria-expanded','true');
+  renderVoiceList();
+  if(voiceSearch.select)voiceSearch.select();
+  if(voicePop.scrollIntoView)voicePop.scrollIntoView({block:'nearest'});
+}
+// closeVoiceList: hide the list and show the chosen voice again
+function closeVoiceList(){
+  voicePop.hidden=true;voiceCombo.classList.remove('open');
+  voiceSearch.setAttribute('aria-expanded','false');voiceSearch.setAttribute('aria-activedescendant','');
+  voiceQuery='';voiceActive=-1;
+  showVoiceLabel();
+}
+// pickVoice: choose option i; a different voice is saved and applied
+function pickVoice(i){
+  const v=voiceShown[i];
+  if(v===undefined)return;
+  const name=v?String(v.name||''):'';
+  closeVoiceList();
+  if(name===voiceCurrent)return;
+  voiceCurrent=name;showVoiceLabel();
+  saveVoice({voice:name,rate:null,pitch:null});
+}
+voicePop.hidden=true;
+voicePop.addEventListener('mousedown',e=>e.preventDefault());   // focus stays in the box
+voiceSearch.addEventListener('click',openVoiceList);
+voiceSearch.addEventListener('blur',()=>{if(voiceListOpen())closeVoiceList();});
+voiceSearch.addEventListener('input',()=>{
+  if(!voiceListOpen())openVoiceList();
+  voiceQuery=voiceSearch.value;
+  renderVoiceList();
+});
+voiceSearch.addEventListener('keydown',e=>{
+  const open=voiceListOpen();
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault();
+    if(!open)openVoiceList();else setVoiceActive(voiceActive+(e.key==='ArrowDown'?1:-1));
+  }else if(e.key==='Enter'){
+    e.preventDefault();
+    if(open&&voiceActive>=0)pickVoice(voiceActive);else if(!open)openVoiceList();
+  }else if(e.key==='Escape'){
+    // Escape closes the list (or drops typed text) before it may close Settings
+    if(open||voiceSearch.value!==voiceLabelFor(voiceCurrent)){e.preventDefault();e.stopPropagation();closeVoiceList();}
+  }else if(e.key==='Tab'&&open)closeVoiceList();
+});
+window.addEventListener('pointerdown',e=>{
+  if(voiceListOpen()&&voiceCombo.contains&&!voiceCombo.contains(e.target))closeVoiceList();
+});
 function showVoice(s,err){
   if(s&&Array.isArray(s.voices)){
-    selVoice.textContent='';
-    const def=document.createElement('option');def.value='';def.textContent='Default';selVoice.appendChild(def);
-    for(const v of s.voices){const o=document.createElement('option');o.value=String(v.name);o.textContent=voiceLabel(v);selVoice.appendChild(o);}
-    selVoice.value=String(s.voice||'');
-    chkVoiceAll.checked=!!s.all_languages;
+    if(s.all_languages||!voiceAll.length)voiceAll=s.voices;
+    voiceCurrent=String(s.voice||'');
+    if(voiceListOpen())renderVoiceList();else showVoiceLabel();
     if(s.limits){rngVoiceRate.min=s.limits.rate[0];rngVoiceRate.max=s.limits.rate[1];rngVoicePitch.min=s.limits.pitch[0];rngVoicePitch.max=s.limits.pitch[1];}
     rngVoiceRate.value=String(s.rate||0);rngVoicePitch.value=String(s.pitch||0);
     showVoiceValues();
@@ -1634,7 +1820,7 @@ function showVoice(s,err){
   voiceNote.className='card-note'+(err?' error':'');
 }
 async function loadVoice(){
-  try{showVoice(await pywebview.api.get_voice_settings(chkVoiceAll.checked));}
+  try{showVoice(await pywebview.api.get_voice_settings(true));}
   catch(e){console.error('[voice] could not load the setting:',e);showVoice(null,'Could not load this setting');}
 }
 async function saveVoice(fields){
@@ -1642,16 +1828,14 @@ async function saveVoice(fields){
   try{
     const r=await pywebview.api.set_voice_settings(fields.voice,fields.rate,fields.pitch);
     if(r&&!r.success){showVoice(r,r.error||'Could not save this setting');return;}
-    if(chkVoiceAll.checked)await loadVoice();else showVoice(r,'');
+    showVoice(r,'');
   }catch(e){console.error('[voice] save failed:',e);await loadVoice();}
 }
-selVoice.onchange=()=>saveVoice({voice:selVoice.value,rate:null,pitch:null});
 rngVoiceRate.oninput=showVoiceValues;rngVoicePitch.oninput=showVoiceValues;
 rngVoiceRate.onchange=()=>saveVoice({voice:null,rate:Number(rngVoiceRate.value),pitch:null});
 rngVoicePitch.onchange=()=>saveVoice({voice:null,rate:null,pitch:Number(rngVoicePitch.value)});
-chkVoiceAll.onchange=loadVoice;
 document.getElementById('btn-voice-reset').onclick=async()=>{
-  try{const r=await pywebview.api.reset_voice_settings();chkVoiceAll.checked=false;showVoice(r,(r&&!r.success)?(r.error||'Could not save this setting'):'');}
+  try{const r=await pywebview.api.reset_voice_settings();showVoice(r,(r&&!r.success)?(r.error||'Could not save this setting'):'');}
   catch(e){console.error('[voice] reset failed:',e);await loadVoice();}
 };
 document.getElementById('btn-voice-preview').onclick=async()=>{
