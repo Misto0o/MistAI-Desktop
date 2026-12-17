@@ -435,8 +435,8 @@ def test_a_step_that_never_answers_does_not_block_the_others(tmp_path):
 # Settings > ABOUT ME > "Add facts about me" (ui/html.py #btn-add-facts,
 # #factsModal). The page only shows what the REAL Api.add_my_facts() reports
 # (computed here against a temporary database). Node tests skip when Node is
-# missing. "Import my facts" (Api.import_my_facts, the file import) has no
-# button any more but stays for tools/ui_smoke.py.
+# missing. "Import my facts" (Api.import_my_facts, the file import) is a
+# button in the Facts popup again (UI stage 3b), not in Settings.
 # ==========================================================================
 
 
@@ -461,7 +461,10 @@ def real_result(monkeypatch, tmp_path):
 
 def test_the_add_facts_button_sits_in_about_me_and_opens_a_popup():
     assert '<button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts</button>' in HTML
-    assert 'id="btn-import-facts"' not in HTML and "Import my facts" not in HTML
+    # UI stage 3b (2026-12-16), changed on purpose: "Import my facts" is back,
+    # once, inside the Facts popup (not in the Settings panes).
+    assert HTML.count('id="btn-import-facts"') == 1 and HTML.count(">Import my facts</button>") == 1
+    assert 'id="btn-import-facts"' not in _settings_panes_html()
     memory = _pane_html("memory")         # UI stage 2: About me moved from General to Memory
     assert memory.index('<h3 class="set-group">About me</h3>') < memory.index('id="btn-add-facts"')
     assert '<div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="facts-title">' in HTML
@@ -5613,6 +5616,18 @@ _LIST_API_JS = r"""
     FACTS = [{id: 99, text: t, saved: '2026-12-16'}, ...FACTS];
     return {success: true, added: 1, message: 'Saved 1 fact.'};
   }),
+  import_my_facts: api('import_my_facts', () => {
+    apiLog.push(['import_facts']);
+    if (CONFIG.importMode === 'missing') return {success: true, added: 0, skipped: 0, missing: true,
+      file: 'my_facts.json', folder: 'MistAI', message: 'No facts file found. To import facts, create C:/x/my_facts.json with a JSON list of facts.'};
+    if (CONFIG.importMode === 'bad') return {success: false, added: 0, skipped: 0,
+      message: 'Could not read my_facts.json (JSONDecodeError). Nothing imported.'};
+    const have = FACTS.some(f => f.id === 70);
+    if (have) return {success: true, added: 0, skipped: 2, message: 'Added 0, skipped 2 (2 duplicates).'};
+    FACTS = [{id: 71, text: 'I work nights', saved: '2026-12-16'},
+             {id: 70, text: 'I like tea', saved: '2026-12-16'}, ...FACTS];
+    return {success: true, added: 2, skipped: 0, message: 'Added 2, skipped 0.'};
+  }),
   list_reminders: api('list_reminders', () => ({reminders: REMS.slice(), count: REMS.length})),
   add_my_reminder: api('add_my_reminder', (t, w) => {
     apiLog.push(['add_rem', t, w]);
@@ -5763,6 +5778,72 @@ def test_the_facts_popup_empty_state_has_a_hint_and_the_add_box(tmp_path):
                                     {"js": "snapList('empty', 'factslist-list');"}], facts=[])
     assert r["probe"] == [["empty", ["No facts yet. Add one below, or tell Mist "
                                      "'remember that I park on level 3'."]]]
+
+
+# FACTS POPUP CONTROL IDS (UI stage 3b, 2026-12-16): the Facts popup's
+# controls, in page order. The Stage 2 snapshot (SETTING_CONTROL_IDS) covers
+# the Settings panes only, so the popup's new "Import my facts" button
+# (btn-import-facts) is recorded here, added on purpose.
+FACTS_POPUP_CONTROL_IDS = ("factslist-search", "factslist-input", "btn-factslist-add",
+                           "btn-import-facts", "btn-factslist-close")
+
+
+def test_the_facts_popup_controls_are_the_recorded_set_and_import_sits_by_the_add_box():
+    popup = HTML.split('<div class="modal list-modal" id="factsListModal">', 1)[1].split(
+        "<!-- REMINDERS POPUP", 1)[0]
+    ids = re.findall(r'<(?:input|select|textarea|button)\b[^>]*\bid="([^"]+)"', popup)
+    assert tuple(ids) == FACTS_POPUP_CONTROL_IDS
+    add_row = popup.split('<div class="pop-add">', 1)[1].split("</div>", 1)[0]
+    assert ('id="btn-factslist-add">Add</button><button class="btn-cancel set-btn" '
+            'id="btn-import-facts"') in add_row and ">Import my facts</button>" in add_row
+    js = _script()
+    assert "btnImportFacts.onclick=importFactsFile;" in js
+    fn = _fn("importFactsFile")
+    assert "pywebview.api.import_my_facts()" in fn and "await loadFacts();" in fn
+    assert "innerHTML" not in fn and "console.log" not in fn
+    assert "console.error('[facts] import failed:',(e&&e.name)||'error');" in fn
+    # Keyboard: the shared popup layers trap Tab over every visible control.
+    assert "items:()=>visibleControls(factsListModal)" in _fn("openFactsList")
+
+
+@needs_node
+def test_import_my_facts_shows_a_one_line_result_and_refreshes_list_and_tile(tmp_path):
+    r = _run_list_popups(tmp_path, [
+        {"click": "btn-stat-facts"},
+        {"js": "probe.push(['tile0', document.getElementById('stat-facts').textContent]);"
+               "factsSearch.value = 'zebra'; factsSearch.oninput();"
+               "document.getElementById('btn-import-facts').onclick();"},
+        {"js": "snapList('imported', 'factslist-list');"
+               "probe.push(['note', factsListNote.textContent, factsListNote.className,"
+               " document.getElementById('stat-facts').textContent, factsSearch.value]);"
+               "document.getElementById('btn-import-facts').onclick();"},
+        {"js": "probe.push(['again', factsListNote.textContent, rows('factslist-list').length,"
+               " document.getElementById('stat-facts').textContent]);"},
+    ], facts=_FACTS3)
+    p = dict((x[0], x[1:]) for x in r["probe"])
+    assert p["tile0"] == ["3"]
+    assert [t.split(" | ")[0] for t in p["imported"][0]] == [
+        "I work nights", "I like tea", "I park on level 3", "My dentist is Dr. Lee", "I like green tea"]
+    assert p["note"] == ["Added 2, skipped 0.", "card-note", "5", ""]   # tile from the same list
+    assert p["again"] == ["Added 0, skipped 2 (2 duplicates).", 5, "5"]  # no duplicates
+    assert r["apiLog"] == [["import_facts"], ["import_facts"]]
+    assert r["consoleErrors"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("mode, note, cls", [
+    ("missing", "No my_facts.json in your MistAI folder yet (a JSON list of facts).", "card-note"),
+    ("bad", "Could not read my_facts.json (JSONDecodeError). Nothing imported.", "card-note error"),
+])
+def test_import_my_facts_missing_file_is_a_hint_and_bad_file_an_error(tmp_path, mode, note, cls):
+    r = _run_list_popups(tmp_path, [
+        {"click": "btn-manage-facts"},
+        {"js": "document.getElementById('btn-import-facts').onclick();"},
+        {"js": "probe.push(['note', factsListNote.textContent, factsListNote.className,"
+               " rows('factslist-list').length]);"},
+    ], facts=_FACTS3, importMode=mode)
+    assert r["probe"] == [["note", note, cls, 3]]
+    assert "C:/x" not in json.dumps(r["probe"])               # the hint names the file, not a path
 
 
 @needs_node

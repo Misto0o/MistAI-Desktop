@@ -670,7 +670,8 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
 <!-- FACTS POPUP (the sidebar Facts tile, Settings > Memory > Manage): the
      user's saved facts from Api.get_my_facts (the list the tile counts),
      searchable; Edit in place (Api.edit_my_fact), Delete after an inline
-     Yes/No (Api.delete_my_fact), Add (Api.add_my_facts). Every change saves
+     Yes/No (Api.delete_my_fact), Add (Api.add_my_facts), Import my facts
+     (Api.import_my_facts, the my_facts.json file). Every change saves
      at once; Esc or Close closes; Tab stays inside. -->
 <div class="modal list-modal" id="factsListModal">
   <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="factslist-title">
@@ -678,7 +679,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
     <span class="set-help">Things Mist remembers about you and uses when they help. Changes save at once.</span>
     <input class="modal-input" id="factslist-search" type="search" maxlength="100" placeholder="Search facts" aria-label="Search facts" autocomplete="off"/>
     <ul class="set-list pop-list" id="factslist-list" aria-label="Facts about me"></ul>
-    <div class="pop-add"><input class="modal-input" id="factslist-input" maxlength="500" placeholder="Add a fact, e.g. I park on level 3" aria-label="New fact" autocomplete="off"/><button class="btn-cancel set-btn" id="btn-factslist-add">Add</button></div>
+    <div class="pop-add"><input class="modal-input" id="factslist-input" maxlength="500" placeholder="Add a fact, e.g. I park on level 3" aria-label="New fact" autocomplete="off"/><button class="btn-cancel set-btn" id="btn-factslist-add">Add</button><button class="btn-cancel set-btn" id="btn-import-facts" title="Import the facts in my_facts.json in your MistAI folder">Import my facts</button></div>
     <div class="card-note" id="factslist-note" role="status"></div>
     <div class="modal-buttons">
       <button class="btn-cancel" id="btn-factslist-close">Close</button>
@@ -2174,7 +2175,7 @@ const factsListModal=document.getElementById('factsListModal'),factsListEl=docum
 const factsSearch=document.getElementById('factslist-search'),factsAddInput=document.getElementById('factslist-input');
 const factsListNote=document.getElementById('factslist-note'),btnFactsListAdd=document.getElementById('btn-factslist-add');
 const btnFactsListClose=document.getElementById('btn-factslist-close'),btnManageFacts=document.getElementById('btn-manage-facts');
-const btnStatFacts=document.getElementById('btn-stat-facts');
+const btnStatFacts=document.getElementById('btn-stat-facts'),btnImportFacts=document.getElementById('btn-import-facts');
 let factsItems=[],factsListBack=null,factsBusy=false;
 // applyFacts: keep the list Python returned, update the tile, draw it
 function applyFacts(r){
@@ -2270,6 +2271,26 @@ async function addFactFromList(){
     popupMessage(factsListNote,'Could not save the fact.',true);
   }finally{factsBusy=false;factsAddInput.focus();}
 }
+// importFactsFile: Import my facts (Api.import_my_facts, the my_facts.json
+// file); a one-line result, or a short hint naming the file when it does not
+// exist; the list and the tile refresh from Api.get_my_facts (loadFacts)
+async function importFactsFile(){
+  if(!ready||factsBusy)return;
+  factsBusy=true;btnImportFacts.disabled=true;
+  try{
+    const r=await pywebview.api.import_my_facts();
+    if(r&&r.missing){
+      popupMessage(factsListNote,'No '+String(r.file||'my_facts.json')+' in your '+String(r.folder||'MistAI')+' folder yet (a JSON list of facts).',false);
+    }else{
+      const ok=!!(r&&r.success);
+      popupMessage(factsListNote,String((r&&r.message)||(ok?'Imported.':'Could not import the facts.')),!ok);
+      if(ok){factsSearch.value='';await loadFacts();}
+    }
+  }catch(e){
+    console.error('[facts] import failed:',(e&&e.name)||'error');
+    popupMessage(factsListNote,'Could not import the facts.',true);
+  }finally{factsBusy=false;btnImportFacts.disabled=false;btnImportFacts.focus();}
+}
 // openFactsList: show the popup on top and load the list
 async function openFactsList(){
   if(!ready||popupOpen(factsListModal))return;
@@ -2290,6 +2311,7 @@ function closeFactsList(){
 factsSearch.oninput=renderFacts;
 enterKey(factsAddInput,addFactFromList);
 btnFactsListAdd.onclick=addFactFromList;
+btnImportFacts.onclick=importFactsFile;
 btnFactsListClose.onclick=closeFactsList;
 btnManageFacts.onclick=openFactsList;
 btnStatFacts.onclick=openFactsList;

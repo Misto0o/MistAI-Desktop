@@ -147,7 +147,7 @@ from . import memory as memory_mod
 from . import config
 from .floating_orb import chat_step_label, signal_scope, waiting_scope
 from .memory import (Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS,
-                     FACT_MAX_CHARS)
+                     FACT_MAX_CHARS, FACTS_PER_SAVE_MAX, _normalize_fact)
 from .screen import WindowWatch, CohereVision
 from .tools import ToolRegistry, command_timeout, RUN_COMMAND_MAX_TIMEOUT_S
 from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
@@ -10302,34 +10302,100 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         return self.last_result_text
 
 
+    # ------------------------------------------------------------
+    # IMPORT MY FACTS (my_facts.json, Facts popup button)
+    # ------------------------------------------------------------
+    # The file must be a JSON list of strings (or {"content": "..."}). Each
+    # entry goes through parse_fact_lines (the Add box's rules: bullets
+    # dropped, spaces collapsed, FACT_MAX_CHARS), at most FACTS_PER_SAVE_MAX
+    # per import, then the same Memory.import_facts. Every skipped entry is
+    # counted by reason. Logs counts and exception types only, never text.
+
     def import_my_facts(self):
-        """Import the user's own facts from config.my_facts_path(): a JSON list
-        of strings (or of {"content": ...}). Only when the user asks; facts
-        already saved (in any category) are skipped. Never logs fact text."""
+        """Import the user's facts file. Returns {success, added, skipped,
+        restored, already, not_text, empty, too_long, over, duplicates,
+        message}; a missing file adds {missing, file, folder}."""
         path = my_facts_path()
+        name = os.path.basename(path) or "my_facts.json"
         if not os.path.isfile(path):
-            # Not an error: the file is optional.
-            return {"success": True, "added": 0, "skipped": 0,
+            # Not an error: the file is optional. The popup shows a hint.
+            return {"success": True, "added": 0, "skipped": 0, "missing": True,
+                    "file": name, "folder": os.path.basename(os.path.dirname(path)),
                     "message": f"No facts file found. To import facts, create {path} "
                                "with a JSON list of facts."}
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig") as f:
                 data = json.load(f)
         except (OSError, ValueError) as e:
+            print(f"[Memory] facts file not imported ({type(e).__name__})")
             return {"success": False, "added": 0, "skipped": 0,
-                    "message": f"Could not read {path} ({type(e).__name__})."}
-        items = data if isinstance(data, list) else []
-        facts = [i.get("content") if isinstance(i, dict) else i for i in items]
-        facts = [str(t) for t in facts if isinstance(t, str) and t.strip()]
-        if not facts:
-            return {"success": True, "added": 0, "skipped": 0,
-                    "message": f"{path} has no facts to import (expected a JSON list)."}
-        added, skipped, restored = self.memory.import_facts(facts)
-        summary = (f"Imported {added} fact{'s' if added != 1 else ''} "
-                   f"({skipped} already saved, {restored} restored).")
-        print(f"[Memory] {summary}")                 # counts only, never fact text
-        return {"success": True, "added": added, "skipped": skipped,
-                "restored": restored, "message": summary}
+                    "message": f"Could not read {name} ({type(e).__name__}). Nothing imported."}
+        if not isinstance(data, list):
+            print("[Memory] facts file not imported (not a list)")
+            return {"success": False, "added": 0, "skipped": 0,
+                    "message": f"Nothing imported: {name} must be a JSON list of facts, "
+                               "for example [\"I park on level 3\"]."}
+        facts, counts = self._fact_file_entries(data)
+        added = skipped_saved = restored = 0
+        if facts:
+            try:
+                added, skipped_saved, restored = self.memory.import_facts(facts)
+            except Exception as e:
+                print(f"[Memory] facts file not imported ({type(e).__name__})")
+                return {"success": False, "added": 0, "skipped": 0,
+                        "message": "Could not save the facts."}
+        counts["already"] += skipped_saved
+        dupes = counts["already"] + counts["duplicates"]
+        reasons = [(dupes, "duplicate", "duplicates"), (counts["too_long"], "too long", "too long"),
+                   (counts["empty"], "empty", "empty"), (counts["not_text"], "not text", "not text"),
+                   (counts["over"], "over the limit for one import",
+                    "over the limit for one import")]
+        skipped = sum(n for n, _one, _many in reasons)
+        message = f"Added {added + restored}, skipped {skipped}"
+        why = [f"{n} {one if n == 1 else many}" for n, one, many in reasons if n]
+        message += f" ({', '.join(why)})." if why else "."
+        if not data:
+            message += f" {name} has no facts in it."
+        print(f"[Memory] facts file imported: {added} added, {restored} restored, "
+              f"{dupes} duplicates, {counts['too_long']} too long, {counts['empty']} empty, "
+              f"{counts['not_text']} not text, {counts['over']} over the cap")
+        return {"success": True, "added": added, "skipped": skipped, "restored": restored,
+                "already": counts["already"], "not_text": counts["not_text"],
+                "empty": counts["empty"], "too_long": counts["too_long"], "over": counts["over"],
+                "duplicates": counts["duplicates"], "message": message}
+
+    # ------------------------------------------------------------
+    # FACTS FILE ENTRIES -> FACTS (pure)
+    # ------------------------------------------------------------
+    @staticmethod
+    def _fact_file_entries(items):
+        """(facts, counts) from the file's list. counts: not_text (not a string
+        or {"content": string}), empty, too_long, duplicates (repeated lines
+        inside one entry), already (an entry repeating an earlier one), over
+        (past FACTS_PER_SAVE_MAX)."""
+        counts = {"not_text": 0, "empty": 0, "too_long": 0, "duplicates": 0,
+                  "already": 0, "over": 0}
+        facts, seen = [], set()
+        for item in items:
+            text = item.get("content") if isinstance(item, dict) else item
+            if not isinstance(text, str):
+                counts["not_text"] += 1
+                continue
+            lines, info = parse_fact_lines(text)
+            counts["too_long"] += info["too_long"] + (1 if info["too_big"] else 0)
+            counts["duplicates"] += info["duplicates"]
+            if not lines and not info["too_long"] and not info["too_big"]:
+                counts["empty"] += 1
+            for line in lines:
+                key = _normalize_fact(line)
+                if key in seen:
+                    counts["already"] += 1
+                elif len(facts) >= FACTS_PER_SAVE_MAX:
+                    counts["over"] += 1
+                else:
+                    seen.add(key)
+                    facts.append(line)
+        return facts, counts
 
 
     # ------------------------------------------------------------

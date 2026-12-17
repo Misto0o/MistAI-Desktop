@@ -257,6 +257,48 @@ def test_the_in_code_facts_answer_only_questions_about_them():
     assert recall_builtin("") == []
 
 
+# -- Fact word match (facts-reach fix, PART 1) ------------------------------------------
+# The question and the fact are read the same way: punctuation dropped, case
+# folded, words of 3+ letters, common question words left out.
+
+def test_a_question_mark_does_not_hide_a_word(api):
+    api.remember_fact("My favorite food is pizza.")
+    api.remember_fact("My favorite color is green.")
+    assert api.memory.recall_facts(query="what is my favorite color?")[0] == (
+        "My favorite color is green.")
+    assert api.memory.recall_facts(query="Favorite COLOR!!")[0] == "My favorite color is green."
+
+
+def test_a_facts_last_word_matches_despite_its_full_stop(api):
+    api.remember_fact("My favorite color is green.")
+    assert api.memory.recall_facts(query="is green my favorite?") == ["My favorite color is green."]
+    assert api.memory.recall_facts(query="green") == ["My favorite color is green."]
+
+
+def test_the_match_ignores_case_on_both_sides(api):
+    api.remember_fact("I drive a TESLA to work")
+    assert api.memory.recall_facts(query="what do I drive, my tesla?") == [
+        "I drive a TESLA to work"]
+
+
+def test_three_letter_words_match_and_two_letter_words_do_not(api):
+    api.remember_fact("My dog is called Rex")
+    assert api.memory.recall_facts(query="what's my dog called") == ["My dog is called Rex"]
+    assert api.memory.recall_facts(query="is my") == []
+
+
+def test_question_words_alone_match_no_fact(api):
+    api.remember_fact("The garage code is in the blue notebook")
+    assert api.memory.recall_facts(query="what do you know about the") == []
+
+
+def test_match_words_helper_strips_punctuation_and_short_words():
+    from core.memory import _match_words
+
+    assert _match_words("Color? green. it's MY car!") == {"color", "green", "car"}
+    assert _match_words("") == set() and _match_words(None) == set()
+
+
 # -- Import my facts --------------------------------------------------------------------
 
 
@@ -287,17 +329,20 @@ def test_import_adds_new_facts_once_and_skips_duplicates_across_categories(
     ]), encoding="utf-8")
     first = api.import_my_facts()
     # The seeded line differs in case from the old row, so it is not EXACTLY
-    # that row: skipped, not restored.
-    assert first == {"success": True, "added": 2, "skipped": 2, "restored": 0,
-                     "message": "Imported 2 facts (2 already saved, 0 restored)."}
+    # that row: skipped, not restored. Stage 3b: blank and non-text entries
+    # are counted as skipped too (they were dropped silently before).
+    assert first == {"success": True, "added": 2, "skipped": 5, "restored": 0, "already": 2,
+                     "not_text": 2, "empty": 1, "too_long": 0, "over": 0, "duplicates": 0,
+                     "message": "Added 2, skipped 5 (2 duplicates, 1 empty, 2 not text)."}
     assert api.memory.get_stats()["facts"] == 2
     assert api.recall_facts(query="where do I park") == ["I park on level 3"]
 
     again = api.import_my_facts()
-    assert again["added"] == 0 and again["skipped"] == 4
+    assert again["added"] == 0 and again["skipped"] == 7 and again["already"] == 4
     assert api.memory.get_stats()["facts"] == 2
     out = capsys.readouterr().out
-    assert "Imported 2 facts (2 already saved, 0 restored)." in out
+    assert ("[Memory] facts file imported: 2 added, 0 restored, 2 duplicates, 0 too long, "
+            "1 empty, 2 not text, 0 over the cap") in out
     assert "dentist" not in out.lower() and "park" not in out.lower()   # never logs facts
 
 
@@ -389,7 +434,7 @@ def test_an_exact_seeded_duplicate_is_restored_then_counted_and_recalled(api, fa
     facts_file.write_text(json.dumps([copy, "I park on level 3"]), encoding="utf-8")
 
     r = api.import_my_facts()
-    assert r["message"] == "Imported 1 fact (0 already saved, 1 restored)."
+    assert r["message"] == "Added 2, skipped 0."              # 1 inserted + 1 restored
     assert (r["added"], r["skipped"], r["restored"]) == (1, 0, 1)
     after = _facts_table(api.memory)
     assert len(after) == len(before) + 1                       # nothing deleted
@@ -421,22 +466,80 @@ def test_a_missing_facts_file_is_a_plain_message(api, facts_file):
     assert r["success"] is True and r["added"] == 0
     assert r["message"].startswith("No facts file found. To import facts, create ")
     assert str(facts_file) in r["message"]
+    # Stage 3b: the popup shows a hint with the file name instead of an error.
+    assert r["missing"] is True and r["file"] == "my_facts.json"
+    assert r["folder"] == facts_file.parent.name
 
 
-@pytest.mark.parametrize("content, success, message_start", [
+# Stage 3b: a non-list is refused like bad JSON (it was "success" before);
+# an empty list imports nothing and says so.
+@pytest.mark.parametrize("content, success, message", [
     ("{not json", False, "Could not read "),
-    ('{"a": 1}', True, None),
-    ("[]", True, None),
+    ('{"a": 1}', False, "Nothing imported: my_facts.json must be a JSON list of facts"),
+    ('"just one string"', False, "Nothing imported: my_facts.json must be a JSON list"),
+    ("[]", True, "Added 0, skipped 0. my_facts.json has no facts in it."),
 ])
-def test_unreadable_or_empty_files(api, facts_file, content, success, message_start):
+def test_unreadable_or_empty_files(api, facts_file, content, success, message, capsys):
     facts_file.write_text(content, encoding="utf-8")
     r = api.import_my_facts()
-    assert r["success"] is success and r["added"] == 0
-    if message_start:
-        assert r["message"].startswith(message_start)
-    else:
-        assert r["message"].endswith("has no facts to import (expected a JSON list).")
+    assert r["success"] is success and r["added"] == 0 and r["skipped"] == 0
+    assert r["message"].startswith(message)
+    assert "missing" not in r
     assert api.memory.get_stats()["facts"] == 0
+    out = capsys.readouterr().out
+    assert "just one string" not in out and "not json" not in out
+
+
+def test_import_skips_and_counts_too_long_blank_and_over_the_cap(api, facts_file, monkeypatch, capsys):
+    from core import memory as m
+    from core import api as api_mod
+    monkeypatch.setattr(api_mod, "FACTS_PER_SAVE_MAX", 3)
+    facts_file.write_text(json.dumps([
+        "- I park on level 3",                       # bullet dropped, like the add box
+        "x" * (m.FACT_MAX_CHARS + 1),               # too long
+        "",                                          # empty
+        "   I   work   nights  ",                    # spaces collapsed
+        True, 42, ["nested"], {"content": 5},        # not text
+        "I like tea",
+        "I like coffee",                             # over the (patched) cap of 3
+    ]), encoding="utf-8")
+    r = api.import_my_facts()
+    assert (r["added"], r["too_long"], r["empty"], r["not_text"], r["over"]) == (3, 1, 1, 4, 1)
+    assert r["skipped"] == 7 and r["message"] == (
+        "Added 3, skipped 7 (1 too long, 1 empty, 4 not text, 1 over the limit for one import).")
+    saved = sorted(t for _id, t, _c, _s in api.memory.list_user_facts())
+    assert saved == ["I like tea", "I park on level 3", "I work nights"]
+    out = capsys.readouterr().out
+    assert "park" not in out and "nights" not in out and "xxxx" not in out
+
+
+def test_import_uses_the_hand_typed_save_rules_and_import_facts(api, facts_file):
+    calls = []
+    real = api.memory.import_facts
+    api.memory.import_facts = lambda facts: calls.append(list(facts)) or real(facts)
+    facts_file.write_text(json.dumps(["1. I park on level 3", "* my  dentist is Dr. Lee"]),
+                          encoding="utf-8")
+    r = api.import_my_facts()
+    from core.memory import parse_fact_lines
+    by_hand, _info = parse_fact_lines("1. I park on level 3\n* my  dentist is Dr. Lee")
+    assert calls == [by_hand] == [["I park on level 3", "my dentist is Dr. Lee"]]
+    assert r["message"] == "Added 2, skipped 0."
+    again = api.import_my_facts()                  # a second click adds nothing
+    assert again["added"] == 0 and again["skipped"] == 2 and again["already"] == 2
+    assert again["message"] == "Added 0, skipped 2 (2 duplicates)."
+    assert len(api.memory.list_user_facts()) == 2
+
+
+def test_import_reports_a_database_failure_without_text(api, facts_file, capsys):
+    facts_file.write_text(json.dumps(["my secret fact"]), encoding="utf-8")
+
+    def broken(_facts):
+        raise OSError("disk full with my secret fact")
+    api.memory.import_facts = broken
+    r = api.import_my_facts()
+    assert r == {"success": False, "added": 0, "skipped": 0, "message": "Could not save the facts."}
+    out = capsys.readouterr().out
+    assert "secret" not in out and "[Memory] facts file not imported (OSError)" in out
 
 
 def test_the_facts_file_lives_outside_the_repo_and_is_ignored(monkeypatch):

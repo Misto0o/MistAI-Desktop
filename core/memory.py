@@ -50,6 +50,27 @@ def _keywords(content):
     return " ".join(w.lower() for w in content.split() if len(w) > 3 and w.isalpha())
 
 
+# Common question and filler words of 3+ letters that say nothing about a
+# fact ("the", "what", "about"): left out of the fact word match so a
+# question frame never matches every fact.
+_MATCH_STOPWORDS = frozenset("""
+    the and you your yours are was were has have had for with this that these those
+    from about what which who whom whose how why when where can could would should
+    will does did not but any all our his her him she they them their there here
+    its mine myself yourself know tell please just also into than then very
+    """.split())
+
+
+# Words of a text for matching facts: punctuation stripped, case folded,
+# 3+ letters, common question words dropped (recall_facts, both sides).
+def _match_words(text):
+    """The set of letter-only words of 3+ letters in ``text``, lower case,
+    without _MATCH_STOPWORDS: "Color?" and a fact's last word "green." count
+    as "color" and "green"."""
+    words = re.findall(r"[^\W\d_]+", str(text or "").casefold())
+    return {w for w in words if len(w) >= 3 and w not in _MATCH_STOPWORDS}
+
+
 def _normalize_fact(text):
     return " ".join(str(text or "").casefold().split())
 
@@ -690,14 +711,17 @@ class Memory:
                     "ORDER BY importance DESC,id DESC LIMIT 50",
                     USER_FACT_CATEGORIES,
                 ).fetchall()
-                qw = set(w.lower() for w in query.split() if len(w) > 3)
+                qw = _match_words(query)
                 # Only facts that share a word with the question: an unrelated
                 # fact is not an answer (and would hide MistAI's own facts).
+                # Words come from the fact's text read the same way as the
+                # question (punctuation dropped), not the stored keywords, so
+                # a fact's last word ("... is green.") matches too.
                 scored = sorted(
                     [
                         (hits * 10 + imp, c)
                         for c, kw, imp in rows
-                        if (hits := len(qw & set((kw or "").split())))
+                        if (hits := len(qw & _match_words(c)))
                     ],
                     key=lambda x: -x[0],
                 )
