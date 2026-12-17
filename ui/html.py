@@ -56,6 +56,10 @@ header{
 .mini{text-align:center;background:var(--surface2);border-radius:6px;padding:6px 4px}
 .mini .v{font-family:'DM Mono',monospace;font-size:.85em;color:var(--accent);font-weight:600}
 .mini .l{font-size:.6em;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:2px}
+/* The Facts and Reminders tiles are buttons that open their popups; same look. */
+button.mini{display:block;width:100%;border:none;font:inherit;color:inherit;cursor:pointer}
+button.mini .v,button.mini .l{display:block}
+button.mini:hover{background:var(--surface)}
 .sw{width:30px;height:17px;background:rgba(0,217,255,0.08);border:1px solid var(--border);border-radius:9px;cursor:pointer;position:relative;transition:background .25s;flex-shrink:0;pointer-events:auto}
 .sw.on{background:var(--accent);box-shadow:0 0 8px rgba(0,217,255,0.6)}
 .sw::after{content:'';position:absolute;width:11px;height:11px;background:#fff;border-radius:50%;top:2px;left:2px;transition:left .25s}
@@ -256,6 +260,27 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 #neverReadSitesModal{z-index:1001}
 #neverReadSitesModal .modal-content{max-width:480px}
 .neverread-add{display:flex;gap:10px;margin:0 0 8px}
+/* FACTS and REMINDERS popups: the list scrolls inside the popup, long text
+   wraps (never widens it), the add row wraps on narrow windows. */
+.list-modal{z-index:1001}
+.list-modal .modal-content{max-width:560px;max-height:calc(100vh - 40px);display:flex;flex-direction:column}
+.list-modal .modal-content>*{flex:none}
+.list-modal .modal-input{margin-bottom:8px}
+.pop-list{flex:0 1 auto;min-height:48px;max-height:min(52vh,460px);overflow-y:auto;overscroll-behavior:contain;margin:0 0 10px;padding-right:4px}
+.pop-list::-webkit-scrollbar{width:4px}
+.pop-list::-webkit-scrollbar-thumb{background:rgba(0,217,255,0.2);border-radius:3px}
+.set-list.pop-list li{align-items:flex-start}
+.pop-item{flex:1 1 auto;min-width:0}
+.pop-text{color:var(--text);line-height:1.45;overflow-wrap:anywhere;white-space:normal}
+.pop-meta{font-size:.9em;color:var(--muted2);margin-top:2px}
+.pop-meta.due{color:var(--amber)}
+.pop-acts{display:flex;align-items:center;gap:10px;flex:none;flex-wrap:wrap;justify-content:flex-end;max-width:45%}
+.pop-confirm{color:var(--amber)}
+.pop-edit{margin:0 0 4px;font-size:1em;resize:vertical}
+.set-list li.pop-empty{display:block;color:var(--muted2);line-height:1.5;padding:10px 0}
+.pop-add{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 4px}
+.pop-add .modal-input{flex:1 1 160px;width:auto;min-width:0;margin:0}
+.pop-add .set-btn{align-self:center}
 
 /* Shared states: one keyboard focus ring for everything focusable, the app
    font and the same easing on every text button, a visible pressed state,
@@ -299,8 +324,8 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
       <div class="stat-row"><span>Messages</span><b id="stat-msgs">0</b></div>
       <div class="stat-row"><span>Actions Run</span><b id="stat-actions">0</b></div>
       <div class="mini-grid">
-        <div class="mini"><div class="v" id="stat-facts">0</div><div class="l">Facts</div></div>
-        <div class="mini"><div class="v" id="stat-reminders">0</div><div class="l">Reminders</div></div>
+        <button class="mini" id="btn-stat-facts" aria-haspopup="dialog" title="See, edit and add your facts"><span class="v" id="stat-facts">0</span><span class="l">Facts</span></button>
+        <button class="mini" id="btn-stat-reminders" aria-haspopup="dialog" title="See, edit and add reminders"><span class="v" id="stat-reminders">0</span><span class="l">Reminders</span></button>
       </div>
     </div>
 
@@ -455,7 +480,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
           <h3 class="set-group">About me</h3>
           <div class="set-row" data-label="Facts about me memory">
             <div class="set-text"><span class="set-name">Facts about me</span><span class="set-hint">Things Mist remembers and uses when they help.</span><span class="card-note" id="facts-note" role="status"></span></div>
-            <button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts</button>
+            <div class="set-ctrls"><button class="btn-cancel set-btn" id="btn-manage-facts" aria-haspopup="dialog">Manage</button><button class="btn-cancel set-btn" id="btn-add-facts" aria-haspopup="dialog">Add facts</button></div>
           </div>
           <h3 class="set-group">Routines</h3>
           <div class="set-row" data-label="Routines saved routine trigger delete memory assistant">
@@ -466,6 +491,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
           <h3 class="set-group">Reminders</h3>
           <div class="set-row" data-label="Reminders upcoming reminder cancel delete memory assistant">
             <div class="set-text"><span class="set-name">Upcoming reminders</span><span class="set-hint">Say 'remind me in 10 minutes to stretch'.</span><span class="card-note" id="reminders-note" role="status"></span></div>
+            <button class="btn-cancel set-btn" id="btn-manage-reminders" aria-haspopup="dialog">Manage</button>
           </div>
           <ul class="set-list" id="reminders-list" aria-label="Upcoming reminders"></ul>
           <h3 class="set-group">Tasks</h3>
@@ -637,6 +663,43 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
     <div class="modal-buttons">
       <button class="btn-save" id="btn-facts-save">Save</button>
       <button class="btn-cancel" id="btn-facts-cancel">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- FACTS POPUP (the sidebar Facts tile, Settings > Memory > Manage): the
+     user's saved facts from Api.get_my_facts (the list the tile counts),
+     searchable; Edit in place (Api.edit_my_fact), Delete after an inline
+     Yes/No (Api.delete_my_fact), Add (Api.add_my_facts). Every change saves
+     at once; Esc or Close closes; Tab stays inside. -->
+<div class="modal list-modal" id="factsListModal">
+  <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="factslist-title">
+    <div class="modal-title" id="factslist-title">FACTS ABOUT ME</div>
+    <span class="set-help">Things Mist remembers about you and uses when they help. Changes save at once.</span>
+    <input class="modal-input" id="factslist-search" type="search" maxlength="100" placeholder="Search facts" aria-label="Search facts" autocomplete="off"/>
+    <ul class="set-list pop-list" id="factslist-list" aria-label="Facts about me"></ul>
+    <div class="pop-add"><input class="modal-input" id="factslist-input" maxlength="500" placeholder="Add a fact, e.g. I park on level 3" aria-label="New fact" autocomplete="off"/><button class="btn-cancel set-btn" id="btn-factslist-add">Add</button></div>
+    <div class="card-note" id="factslist-note" role="status"></div>
+    <div class="modal-buttons">
+      <button class="btn-cancel" id="btn-factslist-close">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- REMINDERS POPUP (the sidebar Reminders tile, Settings > Memory > Manage):
+     Api.list_reminders (the list the tile counts), soonest first, with how
+     long until each is due; Add (Api.add_my_reminder, the remind_me time
+     parser), Edit text and/or time (Api.edit_my_reminder), Cancel after an
+     inline Yes/No (Api.cancel_reminder). Esc or Close closes; Tab stays inside. -->
+<div class="modal list-modal" id="remindersModal">
+  <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="reminderspop-title">
+    <div class="modal-title" id="reminderspop-title">REMINDERS</div>
+    <span class="set-help">Soonest first. Mist tells you when one is due, even while it works.</span>
+    <ul class="set-list pop-list" id="reminderspop-list" aria-label="Reminders"></ul>
+    <div class="pop-add"><input class="modal-input" id="reminderspop-text" maxlength="500" placeholder="Remind me to..." aria-label="Reminder text" autocomplete="off"/><input class="modal-input" id="reminderspop-when" maxlength="80" placeholder="When, e.g. in 10 minutes" aria-label="When" autocomplete="off"/><button class="btn-cancel set-btn" id="btn-reminderspop-add">Add</button></div>
+    <div class="card-note" id="reminderspop-note" role="status"></div>
+    <div class="modal-buttons">
+      <button class="btn-cancel" id="btn-reminderspop-close">Close</button>
     </div>
   </div>
 </div>
@@ -1475,8 +1538,10 @@ btnRoutinesClear.onclick=async()=>{
   disarmRoutines();
   try{showRoutines(await pywebview.api.delete_all_routines());}catch(e){console.error('[routines] delete all failed:',e);}
 };
-// ASSISTANT > REMINDERS: upcoming reminders (Api.get_upcoming_reminders),
-// soonest first, each with a Cancel (Api.cancel_reminder).
+// MEMORY > REMINDERS: every pending reminder (Api.get_upcoming_reminders =
+// list_reminders, the list the sidebar tile counts; a due one not fired yet
+// says "due now"), soonest first, each with a Cancel (Api.cancel_reminder).
+// Manage opens the Reminders popup.
 const remindersList=document.getElementById('reminders-list'),remindersNote=document.getElementById('reminders-note');
 function showReminders(r){
   const items=(r&&Array.isArray(r.reminders))?r.reminders:[];
@@ -1484,7 +1549,7 @@ function showReminders(r){
   for(const it of items){
     const li=document.createElement('li');
     const label=document.createElement('span');
-    label.textContent=String(it.text)+(it.when?' ('+String(it.when)+')':' (note)');
+    label.textContent=String(it.text)+(it.state==='due'?' (due now)':it.when?' ('+String(it.when)+')':' (note)');
     const del=document.createElement('button');
     del.className='link-btn';del.textContent='Cancel';del.title='Cancel this reminder';
     del.onclick=async()=>{if(!ready)return;try{showReminders(await pywebview.api.cancel_reminder(it.id));}catch(e){console.error('[reminders] cancel failed:',e);}};
@@ -2060,6 +2125,346 @@ btnFactsSave.onclick=async()=>{
     factsPopupNote.className='card-note error';
   }finally{factsSaving=false;btnFactsSave.disabled=false;}
 };
+
+// LIST POPUP HELPERS (the Facts and Reminders popups). All text goes in
+// through textContent; ids stay numbers in closures, never in markup.
+// popupMessage: a popup's status line (the error look when error)
+function popupMessage(el,text,error){el.textContent=text||'';el.className=error?'card-note error':'card-note';}
+// setTileCount: a sidebar tile shows the count its popup's list just returned
+function setTileCount(id,n){const el=document.getElementById(id);if(el&&typeof n==='number')el.textContent=String(n);}
+// matchesWords: every typed word is in the text (case ignored)
+function matchesWords(text,words){const t=String(text||'').toLowerCase();return words.every(w=>t.includes(w));}
+// listButton: a small text button for a list row
+function listButton(label,title,fn){
+  const b=document.createElement('button');
+  b.className='link-btn';b.type='button';b.textContent=label;
+  if(title)b.title=title;
+  b.onclick=fn;
+  return b;
+}
+// emptyRow: the one-line hint a list shows when it has nothing to show
+function emptyRow(list,text){const li=document.createElement('li');li.className='pop-empty';li.textContent=text;list.appendChild(li);}
+// confirmInline: a row's buttons become "question Yes No" (No has focus)
+function confirmInline(acts,question,onYes,onNo){
+  acts.textContent='';
+  const q=document.createElement('div');q.className='pop-confirm';q.textContent=question;
+  const no=listButton('No','',onNo);
+  acts.appendChild(q);acts.appendChild(listButton('Yes','',onYes));acts.appendChild(no);
+  no.focus();
+}
+// editKeys: Enter saves (Shift+Enter in a text box is a new line), Escape
+// discards the edit only (the popup stays open)
+function editKeys(el,save,discard){
+  el.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){e.stopPropagation();discard();}
+    else if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();save();}
+  });
+}
+// enterKey: Enter in an add box runs fn (Escape still closes the popup)
+function enterKey(el,fn){el.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();fn();}});}
+// listOpener: the element focus returns to when a list popup closes
+function listOpener(fallback){const a=document.activeElement;return a&&typeof a.focus==='function'?a:fallback;}
+
+// FACTS POPUP: the user's saved facts (Api.get_my_facts, the same list the
+// sidebar tile counts), filtered by the search box; Edit in place
+// (Api.edit_my_fact), Delete after Yes (Api.delete_my_fact), Add
+// (Api.add_my_facts). Opened from the sidebar Facts tile and Settings >
+// Memory > Manage (one implementation). Logs carry no fact text.
+const factsListModal=document.getElementById('factsListModal'),factsListEl=document.getElementById('factslist-list');
+const factsSearch=document.getElementById('factslist-search'),factsAddInput=document.getElementById('factslist-input');
+const factsListNote=document.getElementById('factslist-note'),btnFactsListAdd=document.getElementById('btn-factslist-add');
+const btnFactsListClose=document.getElementById('btn-factslist-close'),btnManageFacts=document.getElementById('btn-manage-facts');
+const btnStatFacts=document.getElementById('btn-stat-facts');
+let factsItems=[],factsListBack=null,factsBusy=false;
+// applyFacts: keep the list Python returned, update the tile, draw it
+function applyFacts(r){
+  if(r&&Array.isArray(r.facts))factsItems=r.facts.map(f=>({id:Number(f.id),text:String(f.text||''),saved:String(f.saved||'')}));
+  if(r)setTileCount('stat-facts',r.count);
+  renderFacts();
+}
+// loadFacts: fetch the list again
+async function loadFacts(){
+  try{applyFacts(await pywebview.api.get_my_facts());}
+  catch(e){console.error('[facts] list failed:',(e&&e.name)||'error');popupMessage(factsListNote,'Could not load the facts.',true);}
+}
+// renderFacts: the rows that match the search, or a short hint
+function renderFacts(){
+  const words=factsSearch.value.toLowerCase().split(/\\s+/).filter(Boolean);
+  const shown=factsItems.filter(f=>matchesWords(f.text,words));
+  factsListEl.textContent='';
+  for(const f of shown)factsListEl.appendChild(factRow(f));
+  if(!factsItems.length)emptyRow(factsListEl,"No facts yet. Add one below, or tell Mist 'remember that I park on level 3'.");
+  else if(!shown.length)emptyRow(factsListEl,'No facts match the search.');
+}
+// factRow: one fact, its saved date, Edit and Delete
+function factRow(f){
+  const li=document.createElement('li');
+  const box=document.createElement('div');box.className='pop-item';
+  const acts=document.createElement('div');acts.className='pop-acts';
+  const text=document.createElement('div');text.className='pop-text';text.textContent=f.text;
+  box.appendChild(text);
+  if(f.saved){const meta=document.createElement('div');meta.className='pop-meta';meta.textContent='Saved '+f.saved;box.appendChild(meta);}
+  const plain=()=>{
+    acts.textContent='';
+    const edit=listButton('Edit','Edit this fact',()=>editFact(box,acts,f));
+    const del=listButton('Delete','Delete this fact',()=>confirmInline(acts,'Delete this fact?',()=>deleteFact(f.id),()=>{plain();del.focus();}));
+    acts.appendChild(edit);acts.appendChild(del);
+  };
+  plain();
+  li.appendChild(box);li.appendChild(acts);
+  return li;
+}
+// editFact: the row becomes a text box with Save and Discard
+function editFact(box,acts,f){
+  box.textContent='';acts.textContent='';
+  const ta=document.createElement('textarea');
+  ta.className='modal-input pop-edit';ta.rows=3;ta.maxLength=500;ta.value=f.text;
+  ta.setAttribute('aria-label','Edit this fact');
+  const discard=()=>{renderFacts();factsSearch.focus();};
+  const save=()=>saveFactEdit(f.id,ta.value);
+  editKeys(ta,save,discard);
+  box.appendChild(ta);
+  acts.appendChild(listButton('Save','Save the change',save));
+  acts.appendChild(listButton('Discard','Keep the fact as it was',discard));
+  ta.focus();
+}
+// saveFactEdit: Python checks it like a save; a refusal keeps the box open
+async function saveFactEdit(id,text){
+  if(!ready||factsBusy)return;
+  factsBusy=true;
+  try{
+    const r=await pywebview.api.edit_my_fact(id,text);
+    const ok=!!(r&&r.success);
+    popupMessage(factsListNote,String((r&&r.message)||(ok?'Saved.':'Could not save the change.')),!ok);
+    if(ok||(r&&Array.isArray(r.facts)&&!r.facts.some(x=>Number(x.id)===id))){applyFacts(r);factsSearch.focus();}
+  }catch(e){
+    console.error('[facts] edit failed:',(e&&e.name)||'error');
+    popupMessage(factsListNote,'Could not save the change.',true);
+  }finally{factsBusy=false;}
+}
+// deleteFact: after the inline Yes
+async function deleteFact(id){
+  if(!ready||factsBusy)return;
+  factsBusy=true;
+  try{
+    const r=await pywebview.api.delete_my_fact(id);
+    popupMessage(factsListNote,String((r&&r.message)||''),!(r&&r.success));
+    applyFacts(r);
+  }catch(e){
+    console.error('[facts] delete failed:',(e&&e.name)||'error');
+    popupMessage(factsListNote,'Could not delete the fact.',true);
+  }finally{factsBusy=false;factsSearch.focus();}
+}
+// addFactFromList: the add box, through the same Api.add_my_facts as the Add facts popup
+async function addFactFromList(){
+  const text=factsAddInput.value.trim();
+  if(!text||!ready||factsBusy)return;
+  factsBusy=true;
+  try{
+    const r=await pywebview.api.add_my_facts(text);
+    const ok=!!(r&&r.success);
+    popupMessage(factsListNote,String((r&&r.message)||(ok?'Saved.':'Could not save the fact.')),!ok);
+    if(ok){factsAddInput.value='';factsSearch.value='';await loadFacts();}
+  }catch(e){
+    console.error('[facts] add failed:',(e&&e.name)||'error');
+    popupMessage(factsListNote,'Could not save the fact.',true);
+  }finally{factsBusy=false;factsAddInput.focus();}
+}
+// openFactsList: show the popup on top and load the list
+async function openFactsList(){
+  if(!ready||popupOpen(factsListModal))return;
+  factsListBack=listOpener(btnStatFacts);
+  factsSearch.value='';factsAddInput.value='';factsItems=[];
+  factsListEl.textContent='';popupMessage(factsListNote,'',false);
+  openPopup(factsListModal,{close:closeFactsList,first:factsSearch,items:()=>visibleControls(factsListModal)});
+  await loadFacts();
+}
+// closeFactsList: hide it, drop the texts from the page, focus the opener
+function closeFactsList(){
+  if(!closePopup(factsListModal))return;
+  factsItems=[];factsListEl.textContent='';factsAddInput.value='';factsSearch.value='';
+  const back=factsListBack;factsListBack=null;
+  if(back&&back.focus)back.focus();
+  updateStats();
+}
+factsSearch.oninput=renderFacts;
+enterKey(factsAddInput,addFactFromList);
+btnFactsListAdd.onclick=addFactFromList;
+btnFactsListClose.onclick=closeFactsList;
+btnManageFacts.onclick=openFactsList;
+btnStatFacts.onclick=openFactsList;
+
+// REMINDERS POPUP: every pending reminder (Api.list_reminders, the same list
+// the sidebar tile and Settings > Memory count), soonest first, then notes,
+// each with how long until it is due; Add (Api.add_my_reminder: the
+// remind_me time parser), Edit text and/or time (Api.edit_my_reminder; a
+// blank time keeps it), Cancel after Yes (Api.cancel_reminder). The times
+// refresh every 30 s while it is open. Logs carry no reminder text.
+const remindersModal=document.getElementById('remindersModal'),remPopList=document.getElementById('reminderspop-list');
+const remText=document.getElementById('reminderspop-text'),remWhen=document.getElementById('reminderspop-when');
+const remPopNote=document.getElementById('reminderspop-note'),btnRemAdd=document.getElementById('btn-reminderspop-add');
+const btnRemClose=document.getElementById('btn-reminderspop-close'),btnManageReminders=document.getElementById('btn-manage-reminders');
+const btnStatReminders=document.getElementById('btn-stat-reminders');
+let remItems=[],remLoadedAt=0,remTicker=null,remRows=[],remEditing=false,remBusy=false,remBack=null;
+// untilText: "in 5 min", "in 2 h 10 min", "in 3 days 4 h"
+function untilText(s){
+  if(s<60)return 'in under a minute';
+  const m=Math.round(s/60);
+  if(m<60)return 'in '+m+' min';
+  const h=Math.floor(m/60),mm=m%60;
+  if(h<24)return 'in '+h+' h'+(mm?' '+mm+' min':'');
+  const d=Math.floor(h/24),hh=h%24;
+  return 'in '+d+(d===1?' day':' days')+(hh?' '+hh+' h':'');
+}
+// reminderMeta: [the time line, due?] for one reminder, counted from the load
+function reminderMeta(it){
+  if(it.state==='note'||typeof it.in_s!=='number')return [it.when?String(it.when):'Note, no time',false];
+  const left=it.in_s-(Date.now()-remLoadedAt)/1000;
+  const when=it.when?String(it.when):'';
+  if(left<=0)return ['Due now'+(when?' \\u00b7 '+when:''),true];
+  return [(when?when+' \\u00b7 ':'')+untilText(left),false];
+}
+// applyReminders: keep the list Python returned, update the tile, draw it
+function applyReminders(r){
+  if(r&&Array.isArray(r.reminders)){
+    remItems=r.reminders.map(it=>({id:Number(it.id),text:String(it.text||''),when:String(it.when||''),
+      state:String(it.state||''),in_s:typeof it.in_s==='number'?it.in_s:null}));
+    remLoadedAt=Date.now();
+  }
+  if(r)setTileCount('stat-reminders',r.count);
+  renderReminders();
+}
+// loadRemindersPopup: fetch the list again
+async function loadRemindersPopup(){
+  try{applyReminders(await pywebview.api.list_reminders());}
+  catch(e){console.error('[reminders] list failed:',(e&&e.name)||'error');popupMessage(remPopNote,'Could not load the reminders.',true);}
+}
+// renderReminders: one row per reminder, or a short hint
+function renderReminders(){
+  remEditing=false;remRows=[];
+  remPopList.textContent='';
+  for(const it of remItems)remPopList.appendChild(reminderRow(it));
+  if(!remItems.length)emptyRow(remPopList,"No reminders. Add one below, or tell Mist 'remind me in 10 minutes to stretch'.");
+}
+// reminderRow: the text, when it is due, Edit and Cancel
+function reminderRow(it){
+  const li=document.createElement('li');
+  const box=document.createElement('div');box.className='pop-item';
+  const acts=document.createElement('div');acts.className='pop-acts';
+  const text=document.createElement('div');text.className='pop-text';text.textContent=it.text;
+  const meta=document.createElement('div');
+  const [line,due]=reminderMeta(it);
+  meta.className=due?'pop-meta due':'pop-meta';meta.textContent=line;
+  box.appendChild(text);box.appendChild(meta);
+  remRows.push({it:it,meta:meta});
+  const plain=()=>{
+    remEditing=false;acts.textContent='';
+    const edit=listButton('Edit','Change the text or the time',()=>editReminder(box,acts,it));
+    const cancel=listButton('Cancel','Cancel this reminder',()=>{remEditing=true;confirmInline(acts,'Cancel this reminder?',()=>cancelReminderFromList(it.id),()=>{plain();cancel.focus();});});
+    acts.appendChild(edit);acts.appendChild(cancel);
+  };
+  plain();
+  li.appendChild(box);li.appendChild(acts);
+  return li;
+}
+// editReminder: the row becomes a text box and a time box (blank = keep)
+function editReminder(box,acts,it){
+  remEditing=true;
+  box.textContent='';acts.textContent='';
+  const t=document.createElement('input');
+  t.className='modal-input';t.maxLength=500;t.value=it.text;t.setAttribute('aria-label','Reminder text');
+  const w=document.createElement('input');
+  w.className='modal-input';w.maxLength=80;w.value='';w.setAttribute('aria-label','New time');
+  w.placeholder=it.state==='note'?'Add a time, or leave blank':'New time, or blank to keep '+(it.when||'it');
+  const discard=()=>{renderReminders();remText.focus();};
+  const save=()=>saveReminderEdit(it.id,t.value,w.value);
+  editKeys(t,save,discard);editKeys(w,save,discard);
+  box.appendChild(t);box.appendChild(w);
+  acts.appendChild(listButton('Save','Save the change',save));
+  acts.appendChild(listButton('Discard','Keep the reminder as it was',discard));
+  t.focus();
+}
+// saveReminderEdit: Python re-parses the time; a refusal keeps the boxes
+async function saveReminderEdit(id,text,when){
+  if(!ready||remBusy)return;
+  remBusy=true;
+  try{
+    const r=await pywebview.api.edit_my_reminder(id,text,when);
+    const ok=!!(r&&r.success);
+    popupMessage(remPopNote,String((r&&r.message)||(ok?'Saved.':'Could not save the change.')),!ok);
+    if(ok||(r&&Array.isArray(r.reminders)&&!r.reminders.some(x=>Number(x.id)===id))){applyReminders(r);remText.focus();}
+  }catch(e){
+    console.error('[reminders] edit failed:',(e&&e.name)||'error');
+    popupMessage(remPopNote,'Could not save the change.',true);
+  }finally{remBusy=false;}
+}
+// cancelReminderFromList: after the inline Yes
+async function cancelReminderFromList(id){
+  if(!ready||remBusy)return;
+  remBusy=true;
+  try{
+    const r=await pywebview.api.cancel_reminder(id);
+    popupMessage(remPopNote,r&&r.success?'Cancelled.':'That reminder is no longer saved.',!(r&&r.success));
+    applyReminders(r);
+  }catch(e){
+    console.error('[reminders] cancel failed:',(e&&e.name)||'error');
+    popupMessage(remPopNote,'Could not cancel the reminder.',true);
+  }finally{remBusy=false;remText.focus();}
+}
+// addReminderFromList: the add row (a blank time saves a note)
+async function addReminderFromList(){
+  if(!ready||remBusy||!remText.value.trim())return;
+  remBusy=true;
+  try{
+    const r=await pywebview.api.add_my_reminder(remText.value,remWhen.value);
+    const ok=!!(r&&r.success);
+    popupMessage(remPopNote,String((r&&r.message)||(ok?'Saved.':'Could not save the reminder.')),!ok);
+    if(ok){remText.value='';remWhen.value='';}
+    if(r)applyReminders(r);
+  }catch(e){
+    console.error('[reminders] add failed:',(e&&e.name)||'error');
+    popupMessage(remPopNote,'Could not save the reminder.',true);
+  }finally{remBusy=false;(remText.value?remWhen:remText).focus();}
+}
+// tickReminders: refresh the "in N min" lines; reload once one falls due
+// (it may have fired), unless a row is being edited or confirmed
+function tickReminders(){
+  if(!popupOpen(remindersModal))return;
+  let due=false;
+  for(const row of remRows){
+    const [line,isDue]=reminderMeta(row.it);
+    row.meta.textContent=line;row.meta.className=isDue?'pop-meta due':'pop-meta';
+    if(isDue)due=true;
+  }
+  if(due&&!remEditing&&!remBusy)loadRemindersPopup();
+}
+// openRemindersPopup: show the popup on top, load the list, start the clock
+async function openRemindersPopup(){
+  if(!ready||popupOpen(remindersModal))return;
+  remBack=listOpener(btnStatReminders);
+  remText.value='';remWhen.value='';remItems=[];remRows=[];
+  remPopList.textContent='';popupMessage(remPopNote,'',false);
+  openPopup(remindersModal,{close:closeRemindersPopup,first:remText,items:()=>visibleControls(remindersModal)});
+  if(remTicker)clearInterval(remTicker);
+  remTicker=setInterval(tickReminders,30000);
+  await loadRemindersPopup();
+}
+// closeRemindersPopup: hide it, stop the clock, drop the texts, focus the opener
+function closeRemindersPopup(){
+  if(!closePopup(remindersModal))return;
+  if(remTicker){clearInterval(remTicker);remTicker=null;}
+  remItems=[];remRows=[];remPopList.textContent='';remText.value='';remWhen.value='';
+  const back=remBack;remBack=null;
+  if(back&&back.focus)back.focus();
+  updateStats();
+  if(popupOpen(apiModal))loadReminders();     // the Settings list shows the same list
+}
+enterKey(remText,addReminderFromList);
+enterKey(remWhen,addReminderFromList);
+btnRemAdd.onclick=addReminderFromList;
+btnRemClose.onclick=closeRemindersPopup;
+btnManageReminders.onclick=openRemindersPopup;
+btnStatReminders.onclick=openRemindersPopup;
 
 // PRIVACY & DATA > NEVER-READ APPS (config NEVER-READ APPS): a popup over
 // Settings. It edits a draft of the list (Remove per entry, a name box); Save sends the whole draft to

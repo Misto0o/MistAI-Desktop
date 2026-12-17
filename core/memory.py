@@ -717,6 +717,71 @@ class Memory:
                 ).fetchall()
         return [r[0] for r in rows]
 
+    # ------------------------------------------------------------
+    # The user's facts as a list (Settings / the sidebar's Facts popup)
+    # ------------------------------------------------------------
+    def list_user_facts(self):
+        """The user's own facts (USER_FACT_CATEGORIES), newest first:
+        [(id, content, category, timestamp)]. The sidebar count and the
+        popup both come from this one list. Seeded rows are never listed."""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT id,content,category,timestamp FROM facts "
+                f"WHERE category IN ({_USER_CATS}) ORDER BY id DESC",
+                USER_FACT_CATEGORIES,
+            ).fetchall()
+
+    # ------------------------------------------------------------
+    # Edit one of the user's facts (the save path's rules: one line)
+    # ------------------------------------------------------------
+    def update_fact(self, fact_id, text):
+        """Replace one user fact's text. The new text goes through
+        parse_fact_lines, like a save: it must be exactly one fact of at most
+        FACT_MAX_CHARS, and not the same as another of the user's facts (any
+        case). Keywords are recomputed. Only rows in USER_FACT_CATEGORIES
+        change. Returns (ok, label): label in "edited", "unchanged", "empty",
+        "too-long", "one-line", "duplicate", "not-found"."""
+        raw = text if isinstance(text, str) else ""
+        if len(raw) > FACTS_TEXT_MAX_CHARS:
+            return False, "too-long"
+        facts, info = parse_fact_lines(raw)
+        if info["too_long"]:
+            return False, "too-long"
+        if not facts:
+            return False, "empty"
+        if len(facts) > 1 or info["duplicates"]:
+            return False, "one-line"
+        line = facts[0]
+        key = _normalize_fact(line)
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                f"SELECT content FROM facts WHERE id=? AND category IN ({_USER_CATS})",
+                (int(fact_id), *USER_FACT_CATEGORIES)).fetchone()
+            if row is None:
+                return False, "not-found"
+            if row[0] == line:
+                return True, "unchanged"
+            others = self.conn.execute(
+                f"SELECT content FROM facts WHERE id<>? AND category IN ({_USER_CATS})",
+                (int(fact_id), *USER_FACT_CATEGORIES)).fetchall()
+            if any(_normalize_fact(c) == key for (c,) in others):
+                return False, "duplicate"
+            self.conn.execute(
+                "UPDATE facts SET content=?, keywords=? WHERE id=? AND category IN "
+                f"({_USER_CATS})", (line, _keywords(line), int(fact_id), *USER_FACT_CATEGORIES))
+        return True, "edited"
+
+    # ------------------------------------------------------------
+    # Delete one of the user's facts (never a seeded or other row)
+    # ------------------------------------------------------------
+    def delete_fact(self, fact_id):
+        """Remove one fact in USER_FACT_CATEGORIES. True when a row went."""
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                f"DELETE FROM facts WHERE id=? AND category IN ({_USER_CATS})",
+                (int(fact_id), *USER_FACT_CATEGORIES))
+        return cur.rowcount == 1
+
     def log_app_usage(self, app):
         with self._lock:
             self.conn.execute(
@@ -776,16 +841,50 @@ class Memory:
     def complete_reminder(self, rid, fired_at=None):
         """Mark a reminder done. With ``fired_at`` it is the firing claim:
         only the caller whose UPDATE changed the row (fired_at was still NULL)
-        gets True, so two checkers or two instances never fire one twice."""
+        gets True, so two checkers or two instances never fire one twice. The
+        row must also still be due at ``fired_at``: a reminder the user moved
+        later (update_reminder) after the checker read it is not fired."""
         with self._lock:
             if fired_at is None:
                 cur = self.conn.execute("UPDATE reminders SET done=1 WHERE id=?", (rid,))
             else:
                 cur = self.conn.execute(
-                    "UPDATE reminders SET done=1, fired_at=? WHERE id=? AND fired_at IS NULL",
-                    (int(fired_at), rid))
+                    "UPDATE reminders SET done=1, fired_at=? WHERE id=? AND fired_at IS NULL"
+                    " AND (due_at IS NULL OR due_at <= ?)",
+                    (int(fired_at), rid, int(fired_at)))
             self.conn.commit()
             return cur.rowcount == 1
+
+    # ------------------------------------------------------------
+    # Edit a pending reminder's text and/or time (Settings popup)
+    # ------------------------------------------------------------
+    def update_reminder(self, rid, content=None, due_time=None, due_at=None, set_due=False):
+        """Change one reminder that has not fired and is not done: ``content``
+        when given; with ``set_due`` the time (``due_at`` epoch, ``due_time``
+        the raw text). One UPDATE guarded by ``fired_at IS NULL``, so it and
+        the checker's claim (complete_reminder) never both win. Returns
+        "edited", "fired" (it already went off or was completed) or
+        "not-found"."""
+        sets, args = [], []
+        if content is not None:
+            sets.append("content=?")
+            args.append(content)
+        if set_due:
+            sets += ["due_at=?", "due_time=?"]
+            args += [None if due_at is None else int(due_at), due_time]
+        with self._lock:
+            if sets:
+                cur = self.conn.execute(
+                    f"UPDATE reminders SET {', '.join(sets)} WHERE id=? AND done=0"
+                    " AND fired_at IS NULL", (*args, int(rid)))
+                self.conn.commit()
+                if cur.rowcount == 1:
+                    return "edited"
+            row = self.conn.execute(
+                "SELECT done, fired_at FROM reminders WHERE id=?", (int(rid),)).fetchone()
+        if row is None:
+            return "not-found"
+        return "fired" if (row[0] or row[1] is not None) else "edited"
 
     def delete_reminder(self, rid):
         """Settings' cancel: remove one reminder. True when a row went."""

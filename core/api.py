@@ -146,7 +146,8 @@ from . import research
 from . import memory as memory_mod
 from . import config
 from .floating_orb import chat_step_label, signal_scope, waiting_scope
-from .memory import Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS
+from .memory import (Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS,
+                     FACT_MAX_CHARS)
 from .screen import WindowWatch, CohereVision
 from .tools import ToolRegistry, command_timeout, RUN_COMMAND_MAX_TIMEOUT_S
 from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
@@ -3686,19 +3687,38 @@ class InitiativeActionsMixin:
                                 speech_wait_s=self.REMINDER_SPEECH_WAIT_S, speech_kind="reminder")
 
     # ------------------------------------------------------------
-    # Settings > Assistant > Reminders: the upcoming list and cancel
+    # Settings > Memory > Reminders and the Reminders popup: ONE list
     # ------------------------------------------------------------
-    def get_upcoming_reminders(self):
-        """Pending reminders (dated soonest first, then notes): id, text,
-        when ("" for a note)."""
+    # Every pending reminder (not fired, not done; Memory.get_pending_reminders,
+    # the same rows get_stats counts), dated soonest first, then notes. The
+    # sidebar tile (get_memory_stats), the Settings list and the popup all
+    # use this one list, so they never disagree: a reminder that is due but
+    # not fired yet is listed as "due" (it used to be counted but hidden).
+    REMINDER_UI_TEXT_MAX = 500
+    REMINDER_UI_TIME_HINT = "Try 'in 10 minutes', '4pm' or 'tomorrow at 9'."
+
+    def list_reminders(self, now=None):
+        """{"reminders": [{id, text, when, due_at, in_s, state}], "count"}.
+        state: "upcoming", "due" (its time passed, not fired yet) or "note"
+        (no time); in_s = seconds until due (None for a note)."""
+        now = time.time() if now is None else now
         try:
             items = self.get_reminders()
-        except Exception:
+        except Exception as e:
+            print(f"[Reminder] list failed ({type(e).__name__})")
             items = []
-        now = time.time()
-        return {"reminders": [{"id": int(r["id"]), "text": str(r["text"] or ""),
-                               "when": r["when"]} for r in items
-                              if r.get("due_at") is None or r["due_at"] > now]}
+        out = []
+        for r in items:
+            due_at = r.get("due_at")
+            state = "note" if due_at is None else ("due" if due_at <= now else "upcoming")
+            out.append({"id": int(r["id"]), "text": str(r["text"] or ""), "when": r["when"],
+                        "due_at": due_at, "state": state,
+                        "in_s": None if due_at is None else int(due_at - now)})
+        return {"reminders": out, "count": len(out)}
+
+    # The old name the Settings list calls: the same one list
+    def get_upcoming_reminders(self):
+        return self.list_reminders()
 
     def cancel_reminder(self, reminder_id):
         try:
@@ -3706,7 +3726,96 @@ class InitiativeActionsMixin:
         except Exception:
             ok = False
         print(f"[Reminder] cancelled ({1 if ok else 0})")
-        return {"success": ok, **self.get_upcoming_reminders()}
+        return {"success": ok, **self.list_reminders()}
+
+    # Wake the checker so it re-plans its wait after a time changed
+    def _wake_reminder_checker(self):
+        wake = self.__dict__.get("_reminder_wake")
+        if wake is not None:
+            wake.set()
+
+    # A typed time -> (due_at, problem message or ""); "" when = a note
+    def _ui_reminder_when(self, when):
+        due, problem = memory_mod.parse_reminder_when(str(when or ""))
+        if problem:
+            return None, problem, ("Couldn't read that time: "
+                                   + memory_mod.REMINDER_WHEN_PROBLEMS[problem] + " "
+                                   + self.REMINDER_UI_TIME_HINT)
+        return due, None, ""
+
+    # One clean line of reminder text, or None when empty/too long
+    def _ui_reminder_text(self, text):
+        line = " ".join(str(text or "").split())
+        if not line or len(line) > self.REMINDER_UI_TEXT_MAX:
+            return None
+        return line
+
+    # The popup's Add: the remind_me parser and store, no model involved
+    def add_my_reminder(self, text, when):
+        line = self._ui_reminder_text(text)
+        if line is None:
+            print("[Reminder] not set (no text)" if not str(text or "").strip()
+                  else "[Reminder] not set (too-long)")
+            return {"success": False, **self.list_reminders(),
+                    "message": ("Type what to remind you about." if not str(text or "").strip()
+                                else f"Keep it under {self.REMINDER_UI_TEXT_MAX} characters.")}
+        due, problem, msg = self._ui_reminder_when(when)
+        if problem:
+            print(f"[Reminder] not set ({problem})")
+            return {"success": False, "message": msg, **self.list_reminders()}
+        when_text = " ".join(str(when or "").split()) or None
+        try:
+            rid = self.memory.add_reminder(line, due_time=when_text, due_at=due)
+        except Exception as e:
+            print(f"[Reminder] not set ({type(e).__name__})")
+            return {"success": False, "message": "Could not save the reminder.", **self.list_reminders()}
+        if due is None:
+            print(f"[Reminder] set (id {rid}, note)")
+            message = "Saved as a note (no time)."
+        else:
+            print(f"[Reminder] set (id {rid}, due in {max(0, int(due - time.time()))}s)")
+            message = f"Reminder set for {memory_mod.format_reminder_due(due)}."
+            self._wake_reminder_checker()
+        return {"success": True, "id": rid, "message": message, **self.list_reminders()}
+
+    # The popup's Edit: new text and/or a new time (blank time = keep it)
+    def edit_my_reminder(self, reminder_id, text, when=""):
+        try:
+            rid = int(reminder_id)
+        except (TypeError, ValueError):
+            return {"success": False, "message": "That reminder is no longer saved.",
+                    **self.list_reminders()}
+        line = self._ui_reminder_text(text)
+        if line is None:
+            print(f"[Reminder] not edited (text, id {rid})")
+            return {"success": False, **self.list_reminders(),
+                    "message": ("A reminder needs some text. Cancel it instead."
+                                if not str(text or "").strip()
+                                else f"Keep it under {self.REMINDER_UI_TEXT_MAX} characters.")}
+        when_text = " ".join(str(when or "").split())
+        due, problem, set_due = None, None, bool(when_text)
+        if set_due:
+            due, problem, msg = self._ui_reminder_when(when_text)
+            if problem:
+                print(f"[Reminder] not edited ({problem}, id {rid})")
+                return {"success": False, "message": msg, **self.list_reminders()}
+        try:
+            outcome = self.memory.update_reminder(rid, content=line, due_time=when_text or None,
+                                                  due_at=due, set_due=set_due)
+        except Exception as e:
+            print(f"[Reminder] not edited ({type(e).__name__}, id {rid})")
+            return {"success": False, "message": "Could not save the change.", **self.list_reminders()}
+        if outcome != "edited":
+            print(f"[Reminder] not edited ({outcome}, id {rid})")
+            return {"success": False, **self.list_reminders(),
+                    "message": ("That reminder already went off, so it can't be changed."
+                                if outcome == "fired" else "That reminder is no longer saved.")}
+        print(f"[Reminder] edited (id {rid}, {'time' if set_due else 'text'})")
+        if set_due:
+            self._wake_reminder_checker()
+        message = ("Saved. Due " + memory_mod.format_reminder_due(due) + "." if due is not None
+                   else "Saved as a note (no time)." if set_due else "Saved.")
+        return {"success": True, "message": message, **self.list_reminders()}
 
     # ------------------------------------------------------------
     # BACKGROUND JOBS
@@ -6318,8 +6427,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         return {
             "conversation_length": s["conversations"],
             "actions_performed": s["actions"],
-            "facts_remembered": s["facts"],
-            "pending_reminders": s["pending_reminders"],
+            # The sidebar tiles count the very lists their popups show
+            # (get_my_facts, list_reminders), so the two never disagree.
+            "facts_remembered": self.get_my_facts()["count"],
+            "pending_reminders": self.list_reminders()["count"],
             "wake_word_active": self.wake_word_active,
             "proactive_mode": False,
             "subtitles": self.subtitles_on(),
@@ -10256,6 +10367,63 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
               f"{skipped} already saved, {info['too_long']} too long, {info['over']} over the cap")
         return {"success": True, "added": saved, "skipped": skipped,
                 "too_long": info["too_long"], "over": info["over"], "message": " ".join(parts)}
+
+    # ------------------------------------------------------------
+    # FACTS POPUP (sidebar Facts tile, Settings > Memory > Manage)
+    # ------------------------------------------------------------
+    # One list (Memory.list_user_facts) feeds the popup AND the sidebar count
+    # (get_memory_stats), so they can never disagree. Edits go through
+    # Memory.update_fact (parse_fact_lines' rules: one line, FACT_MAX_CHARS,
+    # no duplicate); deletes touch only the user's own categories. Logs ids
+    # and counts only, never fact text.
+    FACT_EDIT_MESSAGES = {
+        "edited": "Saved.",
+        "unchanged": "Nothing changed.",
+        "empty": "A fact can't be empty. Delete it instead.",
+        "too-long": f"That is too long (over {FACT_MAX_CHARS} characters).",
+        "one-line": "Keep it to one fact on one line. Add the others separately.",
+        "duplicate": "That fact is already saved.",
+        "not-found": "That fact is no longer saved.",
+    }
+
+    # The user's facts for the popup: [{id, text, saved}] newest first
+    def _fact_items(self):
+        out = []
+        for rid, content, _cat, stamp in self.memory.list_user_facts():
+            out.append({"id": int(rid), "text": str(content or ""), "saved": str(stamp or "")[:10]})
+        return out
+
+    # Settings/sidebar: every saved fact and the count the tile shows
+    def get_my_facts(self):
+        try:
+            facts = self._fact_items()
+        except Exception as e:
+            print(f"[Memory] facts list failed ({type(e).__name__})")
+            facts = []
+        return {"facts": facts, "count": len(facts), "max_chars": FACT_MAX_CHARS}
+
+    # Edit one fact's text in place; the result carries the fresh list
+    def edit_my_fact(self, fact_id, text):
+        try:
+            fid = int(fact_id)
+            ok, label = self.memory.update_fact(fid, text)
+        except Exception as e:
+            print(f"[Memory] fact edit failed ({type(e).__name__})")
+            return {"success": False, "message": "Could not save the change.", **self.get_my_facts()}
+        print(f"[Memory] fact {label} (id {fid})" if ok else f"[Memory] fact not edited ({label}, id {fid})")
+        return {"success": ok, "message": self.FACT_EDIT_MESSAGES.get(label, ""), **self.get_my_facts()}
+
+    # Delete one fact; the result carries the fresh list
+    def delete_my_fact(self, fact_id):
+        try:
+            fid = int(fact_id)
+            ok = bool(self.memory.delete_fact(fid))
+        except Exception as e:
+            print(f"[Memory] fact delete failed ({type(e).__name__})")
+            return {"success": False, "message": "Could not delete the fact.", **self.get_my_facts()}
+        print(f"[Memory] fact deleted (id {fid})" if ok else f"[Memory] fact not deleted (not-found, id {fid})")
+        return {"success": ok, "message": "Deleted." if ok else self.FACT_EDIT_MESSAGES["not-found"],
+                **self.get_my_facts()}
 
     def find_file_roots(self):
         """Folders find_file searches, in order: the active workspace root,

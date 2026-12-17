@@ -65,6 +65,7 @@
 #   58. REMINDERS THAT FIRE
 #   59. BACKGROUND JOBS
 #   60. BACKGROUND RESEARCH
+#   61. FACTS AND REMINDERS POPUPS
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -1205,7 +1206,10 @@ SETTING_CONTROL_IDS = frozenset((
     "sel-wh-open-apps", "sel-wh-preset", "sel-wh-sens", "sw-briefing", "sw-cap", "sw-orb",
     "sw-orb_panels", "sw-prestart", "sw-runlog", "sw-send", "sw-signins", "sw-typed-speech",
     "sw-wake", "sw-wh", "sw-wh-clap", "sw-wh-combo", "sw-wh-details", "sw-wh-launch",
-    "sw-wh-vscode", "useBackend", "voice-search", "wh-add-input", "wh-phrase", "wh-response"))
+    "sw-wh-vscode", "useBackend", "voice-search", "wh-add-input", "wh-phrase", "wh-response",
+    # UI stage 3 (2026-12-16), added on purpose: Settings > Memory's buttons
+    # that open the Facts and Reminders popups (the sidebar tiles open them too).
+    "btn-manage-facts", "btn-manage-reminders"))
 # The lists Settings fills from Python (rows built with textContent).
 SETTING_LIST_IDS = frozenset(("routines-list", "reminders-list", "wh-open-list"))
 
@@ -1335,7 +1339,8 @@ SETTING_CATEGORY_OF = {
     "speech": ("sel-speech", "sw-typed-speech", "voice-search", "rng-voice-rate",
                "rng-voice-pitch", "btn-voice-preview", "btn-voice-reset"),
     "screen": ("sw-orb", "sw-orb_panels", "sw-cap"),
-    "memory": ("btn-add-facts", "btn-routines-clear", "btn-unfinished-forget", "btn-job-cancel"),
+    "memory": ("btn-add-facts", "btn-routines-clear", "btn-unfinished-forget", "btn-job-cancel",
+               "btn-manage-facts", "btn-manage-reminders"),          # UI stage 3
     "welcome": ("sw-wh", "sel-wh-preset", "wh-phrase", "wh-response", "sw-wake", "sw-wh-launch",
                 "sw-wh-clap", "sw-wh-combo", "sel-wh-sens", "sw-wh-vscode", "btn-wh-add-app",
                 "btn-wh-add-folder", "btn-wh-add-site", "btn-wh-add-vscode", "sel-wh-open-apps",
@@ -4730,11 +4735,15 @@ def test_settings_lists_upcoming_reminders_and_cancels_one(monkeypatch, tmp_path
         api.memory.add_reminder("old free text", "4pm")
         api.memory.add_reminder("due now", "x", due_at=now - 5)
         got = api.get_upcoming_reminders()["reminders"]
-        assert [r["text"] for r in got] == ["soon", "late", "old free text"]
-        assert got[0]["id"] == soon and got[0]["when"].endswith(("AM", "PM"))
-        assert got[2]["when"] == "4pm (not scheduled)"
+        # UI stage 3: a reminder due but not fired yet is listed ("due"), not
+        # hidden, so this list and the sidebar count (which always counted
+        # it) agree; it used to be left out here.
+        assert [r["text"] for r in got] == ["due now", "soon", "late", "old free text"]
+        assert [r["state"] for r in got] == ["due", "upcoming", "upcoming", "note"]
+        assert got[1]["id"] == soon and got[1]["when"].endswith(("AM", "PM"))
+        assert got[3]["when"] == "4pm (not scheduled)"
         after = api.cancel_reminder(soon)
-        assert after["success"] is True and [r["id"] for r in after["reminders"]][0] == late
+        assert after["success"] is True and [r["id"] for r in after["reminders"]][1] == late
         assert api.cancel_reminder(soon)["success"] is False
         out = capsys.readouterr().out
         assert "[Reminder] cancelled (1)" in out and "soon" not in out
@@ -4747,6 +4756,150 @@ def test_settings_lists_upcoming_reminders_and_cancels_one(monkeypatch, tmp_path
     assert "runStep('reminders',loadReminders)" in HTML
     assert "pywebview.api.cancel_reminder(it.id)" in HTML
     assert "pywebview.api.get_upcoming_reminders()" in HTML
+
+
+# ------------------------------------------------------------
+# UI stage 3: the Reminders popup's backend (add, edit, cancel)
+# ------------------------------------------------------------
+def test_the_popup_adds_a_reminder_with_the_when_parser_and_wakes_the_checker(monkeypatch, tmp_path,
+                                                                             capsys):
+    api = _rem_api(monkeypatch, tmp_path)
+    wake = threading.Event()
+    api.__dict__["_reminder_wake"] = wake
+    try:
+        r = api.add_my_reminder("  stretch   the hamstrings ", "in 2 minutes")
+        assert r["success"] is True and r["message"].startswith("Reminder set for ")
+        assert wake.is_set()
+        (item,) = r["reminders"]
+        assert item["text"] == _REM_TEXT and item["state"] == "upcoming"
+        assert 110 <= item["in_s"] <= 120 and r["count"] == 1
+        note = api.add_my_reminder("buy milk", "")
+        assert note["success"] is True and note["message"] == "Saved as a note (no time)."
+        assert [x["state"] for x in note["reminders"]] == ["upcoming", "note"]
+        assert note["reminders"][1]["in_s"] is None
+        out = capsys.readouterr().out
+        assert f"[Reminder] set (id {r['id']}, due in " in out and "set (id 2, note)" in out
+        assert "stretch" not in out and "milk" not in out
+    finally:
+        api.memory.conn.close()
+
+
+@pytest.mark.parametrize("when, label", [("whenever you like", "unparsed"),
+                                         ("tomorrow", "no-time"), ("in 0 minutes", "zero")])
+def test_an_unparsable_time_is_refused_with_a_clear_message(monkeypatch, tmp_path, capsys,
+                                                            when, label):
+    from core import memory as memory_mod
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        r = api.add_my_reminder("stretch", when)
+        assert r["success"] is False and r["count"] == 0
+        assert r["message"] == ("Couldn't read that time: " + memory_mod.REMINDER_WHEN_PROBLEMS[label]
+                                + " Try 'in 10 minutes', '4pm' or 'tomorrow at 9'.")
+        assert _rem_rows(api) == []                            # nothing stored
+        assert api.add_my_reminder("   ", "in 5 minutes")["message"] == "Type what to remind you about."
+        assert api.add_my_reminder("x" * 501, "in 5 minutes")["success"] is False
+        out = capsys.readouterr().out
+        assert f"[Reminder] not set ({label})" in out and "stretch" not in out
+        assert when.split()[0] not in out.replace("[Reminder]", "")
+    finally:
+        api.memory.conn.close()
+
+
+def test_the_popup_edits_a_reminders_time_and_text(monkeypatch, tmp_path, capsys):
+    api = _rem_api(monkeypatch, tmp_path)
+    wake = threading.Event()
+    api.__dict__["_reminder_wake"] = wake
+    try:
+        rid = api.add_my_reminder("stretch", "in 1 hour")["id"]
+        wake.clear()
+        r = api.edit_my_reminder(rid, "stretch", "in 3 hours")           # the time only
+        assert r["success"] is True and r["message"].startswith("Saved. Due ")
+        assert wake.is_set() and 3 * 3600 - 10 <= r["reminders"][0]["in_s"] <= 3 * 3600
+        wake.clear()
+        r = api.edit_my_reminder(rid, "stretch the hamstrings", "")       # blank time = keep it
+        assert r["success"] is True and r["message"] == "Saved." and not wake.is_set()
+        assert r["reminders"][0]["text"] == _REM_TEXT
+        assert 3 * 3600 - 20 <= r["reminders"][0]["in_s"] <= 3 * 3600     # the time stayed
+        bad = api.edit_my_reminder(rid, "stretch", "someday maybe")
+        assert bad["success"] is False and bad["message"].startswith("Couldn't read that time: ")
+        assert bad["reminders"][0]["text"] == _REM_TEXT                  # nothing changed
+        empty = api.edit_my_reminder(rid, "  ", "")
+        assert empty["success"] is False and "needs some text" in empty["message"]
+        assert api.edit_my_reminder(9999, "x", "")["message"] == "That reminder is no longer saved."
+        out = capsys.readouterr().out
+        assert f"[Reminder] edited (id {rid}, time)" in out and f"edited (id {rid}, text)" in out
+        assert f"[Reminder] not edited (unparsed, id {rid})" in out
+        assert "stretch" not in out and "hamstrings" not in out and "someday" not in out
+    finally:
+        api.memory.conn.close()
+
+
+def test_cancelling_from_the_popup_returns_the_fresh_list(monkeypatch, tmp_path):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        a = api.add_my_reminder("first", "in 1 hour")["id"]
+        b = api.add_my_reminder("second", "in 2 hours")["id"]
+        r = api.cancel_reminder(a)
+        assert r["success"] is True and [x["id"] for x in r["reminders"]] == [b] and r["count"] == 1
+    finally:
+        api.memory.conn.close()
+
+
+def test_editing_a_reminder_that_just_fired_is_refused_and_never_refires(monkeypatch, tmp_path,
+                                                                        capsys):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        now = time.time()
+        rid = api.memory.add_reminder("stretch", "x", due_at=now - 1)
+        assert api._reminder_tick(now) == 1                          # it fires
+        r = api.edit_my_reminder(rid, "stretch later", "in 1 hour")
+        assert r["success"] is False
+        assert r["message"] == "That reminder already went off, so it can't be changed."
+        assert _rem_rows(api) == [("stretch", 1, True, True)]        # untouched, still fired
+        assert api._reminder_tick(now + 7200) == 0                   # never fires twice
+        assert "[Reminder] not edited (fired, id " in capsys.readouterr().out
+    finally:
+        api.memory.conn.close()
+
+
+def test_a_reminder_moved_later_after_the_checker_read_it_is_not_fired(monkeypatch, tmp_path):
+    api = _rem_api(monkeypatch, tmp_path)
+    try:
+        now = time.time()
+        rid = api.memory.add_reminder("stretch", "x", due_at=now - 1)
+        read = api.memory.due_reminders(now)                          # the checker reads it...
+        assert [r[0] for r in read] == [rid]
+        assert api.edit_my_reminder(rid, "stretch", "in 1 hour")["success"] is True   # ...user moves it
+        assert api.complete_reminder(rid, fired_at=now)["claimed"] is False         # ...claim loses
+        (item,) = api.list_reminders()["reminders"]
+        assert item["state"] == "upcoming"
+        assert api._reminder_tick(now + 3700) == 1                    # fires at its new time, once
+        assert api._reminder_tick(now + 3800) == 0
+    finally:
+        api.memory.conn.close()
+
+
+def test_the_sidebar_counts_come_from_the_popup_lists(monkeypatch, tmp_path):
+    api = _rem_api(monkeypatch, tmp_path)
+    api.live = SimpleNamespace(snapshot={"foreground_window": ""})
+    api.wake_word_active = False
+    api.subtitles_on = lambda: False
+    api.api_manager = SimpleNamespace(has_key=True)
+    api.enhanced_available = False
+    api._agent_lock = threading.Lock()
+    api._agent_task = None
+    try:
+        now = time.time()
+        api.memory.add_reminder("due, not fired", "x", due_at=now - 5)   # the old mismatch
+        api.memory.add_reminder("later", "x", due_at=now + 600)
+        api.memory.add_reminder("a note")
+        api.add_my_facts("I park on level 3\nI like tea")
+        s = api.get_memory_stats()
+        assert s["pending_reminders"] == api.list_reminders()["count"] == 3
+        assert s["pending_reminders"] == len(api.get_upcoming_reminders()["reminders"])
+        assert s["facts_remembered"] == api.get_my_facts()["count"] == 2
+    finally:
+        api.memory.conn.close()
 
 
 # ============================================================
@@ -5429,3 +5582,270 @@ def test_last_result_items_given_by_a_job_leave_a_tasks_listing_alone():
     assert store.items() == ["https://b.com/"] and store.untrusted()      # a cut URL is left out
     store.set_answer("Found it.")
     assert store.items() == [r"C:\Users\x\a.txt"] and not store.untrusted()
+
+
+# ============================================================
+# FACTS AND REMINDERS POPUPS
+# ============================================================
+# UI stage 3: the sidebar Facts / Reminders tiles and Settings > Memory >
+# Manage open one popup each, built on the shared popup layers. These run the
+# page's REAL script in node on the fake DOM of _HARNESS (with setting
+# textContent clearing children, as a real DOM does) and fake Api calls that
+# keep a small in-memory list.
+
+# The fake Api list calls, injected into _HARNESS's pywebview.api
+_LIST_API_JS = r"""
+  get_my_facts: api('get_my_facts', () => ({facts: FACTS.slice(), count: FACTS.length, max_chars: 500})),
+  edit_my_fact: api('edit_my_fact', (id, t) => {
+    apiLog.push(['edit_fact', id, t]);
+    if (!String(t).trim()) return {success: false, message: "A fact can't be empty. Delete it instead.",
+                                   facts: FACTS.slice(), count: FACTS.length};
+    FACTS = FACTS.map(f => f.id === id ? {...f, text: String(t).trim()} : f);
+    return {success: true, message: 'Saved.', facts: FACTS.slice(), count: FACTS.length};
+  }),
+  delete_my_fact: api('delete_my_fact', (id) => {
+    apiLog.push(['delete_fact', id]);
+    FACTS = FACTS.filter(f => f.id !== id);
+    return {success: true, message: 'Deleted.', facts: FACTS.slice(), count: FACTS.length};
+  }),
+  add_my_facts: api('add_my_facts', (t) => {
+    apiLog.push(['add_fact', t]);
+    FACTS = [{id: 99, text: t, saved: '2026-12-16'}, ...FACTS];
+    return {success: true, added: 1, message: 'Saved 1 fact.'};
+  }),
+  list_reminders: api('list_reminders', () => ({reminders: REMS.slice(), count: REMS.length})),
+  add_my_reminder: api('add_my_reminder', (t, w) => {
+    apiLog.push(['add_rem', t, w]);
+    if (w === 'bogus') return {success: false, reminders: REMS.slice(), count: REMS.length,
+      message: "Couldn't read that time: I could not read that time. Try 'in 10 minutes', '4pm' or 'tomorrow at 9'."};
+    REMS = [...REMS, {id: 50, text: t, when: 'Wed 5:00 PM', state: 'upcoming', in_s: 3600}];
+    return {success: true, message: 'Reminder set for Wed 5:00 PM.', reminders: REMS.slice(), count: REMS.length};
+  }),
+  edit_my_reminder: api('edit_my_reminder', (id, t, w) => {
+    apiLog.push(['edit_rem', id, t, w]);
+    REMS = REMS.map(r => r.id === id ? {...r, text: t, in_s: w ? 7200 : r.in_s} : r);
+    return {success: true, message: 'Saved.', reminders: REMS.slice(), count: REMS.length};
+  }),
+  cancel_reminder: api('cancel_reminder', (id) => {
+    apiLog.push(['cancel_rem', id]);
+    REMS = REMS.filter(r => r.id !== id);
+    return {success: true, reminders: REMS.slice(), count: REMS.length};
+  }),
+"""
+
+# The probe helpers the actions call: row texts and buttons of a list
+_LIST_PROBE_JS = r"""
+let FACTS = CONFIG.facts || [], REMS = CONFIG.rems || [];
+const apiLog = [], probe = [];
+const rows = (id) => document.getElementById(id).children;
+const rowText = (li) => deepText(li);
+const btn = (li, label) => li.children[1].children.find(b => b.textContent === label);
+const snapList = (tag, id) => probe.push([tag, rows(id).map(rowText)]);
+"""
+
+
+# _run_list_popups: the page in node with the list fakes; returns the output
+def _run_list_popups(tmp_path, actions, **config):
+    harness = (_HARNESS
+               .replace("    set innerHTML(_v) { this.children = []; }, get innerHTML() { return ''; },",
+                        "    set innerHTML(_v) { this.children = []; }, get innerHTML() { return ''; },\n"
+                        "    get textContent() { return this._t || ''; },"
+                        " set textContent(v) { this._t = String(v); this.children = []; },")
+               .replace("const calls = [], factsSent = [];",
+                        "const calls = [], factsSent = [];" + _LIST_PROBE_JS)
+               .replace("  ask_mistai: api(", _LIST_API_JS + "  ask_mistai: api(")
+               .replace("out.actions = out_actions;",
+                        "out.actions = out_actions; out.probe = probe; out.apiLog = apiLog;"))
+    assert harness.count("get textContent()") == 1 and harness.count("list_reminders: api(") == 1
+    cfg = {"gender": "female", "set_gender": _real_outputs(), "flags": {"is_dev": True},
+           "actions": actions, **config}
+    script = tmp_path / "lists.js"
+    script.write_text(harness.replace("%CONFIG%", json.dumps(cfg)).replace("%PAGE%", _script()),
+                      encoding="utf-8")
+    out = subprocess.run(["node", str(script)], capture_output=True, text=True, encoding="utf-8",
+                         timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+_ESC = {"js": "for (const fn of listeners['keydown']) fn({key: 'Escape', target: {}});"}
+_FACTS3 = [{"id": 3, "text": "I park on level 3", "saved": "2026-12-16"},
+           {"id": 2, "text": "My dentist is Dr. Lee", "saved": "2026-12-15"},
+           {"id": 1, "text": "I like green tea", "saved": "2026-12-14"}]
+
+
+def test_the_list_popups_markup_tiles_and_settings_buttons():
+    # The sidebar tiles are buttons that keep the count ids updateStats writes.
+    for kind in ("facts", "reminders"):
+        assert re.search(rf'<button class="mini" id="btn-stat-{kind}" aria-haspopup="dialog"[^>]*>'
+                         rf'<span class="v" id="stat-{kind}">0</span>', HTML), kind
+        assert f"btnStat{kind.capitalize()}.onclick=open" in _script()
+    assert _pane_of("btn-manage-facts") == "memory" == _pane_of("btn-manage-reminders")
+    js = _script()
+    # One implementation: the tile and the Settings button open the same popup.
+    assert "btnManageFacts.onclick=openFactsList;" in js and "btnStatFacts.onclick=openFactsList;" in js
+    assert ("btnManageReminders.onclick=openRemindersPopup;" in js
+            and "btnStatReminders.onclick=openRemindersPopup;" in js)
+    for modal, title in (("factsListModal", "factslist-title"), ("remindersModal", "reminderspop-title")):
+        assert (f'<div class="modal list-modal" id="{modal}">\n  <div class="modal-content" role="dialog" '
+                f'aria-modal="true" aria-labelledby="{title}">') in HTML
+    for name in ("openFactsList", "openRemindersPopup"):
+        assert "openPopup(" in _fn(name)                     # the shared popup layers
+    # Safe DOM: the popups' code builds rows with textContent, never innerHTML.
+    block = js.split("// LIST POPUP HELPERS", 1)[1].split("// PRIVACY & DATA > NEVER-READ APPS", 1)[0]
+    assert "innerHTML" not in block and "console.log" not in block
+    assert "insertAdjacentHTML" not in block and "outerHTML" not in block
+    # Failures log only the error's name, never fact or reminder text.
+    for tag in ("facts", "reminders"):
+        for line in re.findall(r"console\.error\('\[" + tag + r"\][^;]*;", block):
+            assert line.endswith(":',(e&&e.name)||'error');"), line
+    # The list scrolls inside the popup and long text wraps.
+    css = HTML.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert ".pop-list{flex:0 1 auto;min-height:48px;max-height:min(52vh,460px);overflow-y:auto;" in css
+    assert ".pop-text{color:var(--text);line-height:1.45;overflow-wrap:anywhere;white-space:normal}" in css
+
+
+@needs_node
+def test_the_facts_popup_lists_searches_deletes_after_yes_edits_and_adds(tmp_path):
+    first = "rows('factslist-list')[0]"
+    r = _run_list_popups(tmp_path, [
+        {"click": "btn-stat-facts"},
+        {"js": "snapList('open', 'factslist-list');"
+               "probe.push(['tile', document.getElementById('stat-facts').textContent]);"},
+        {"js": "factsSearch.value = 'PARK'; factsSearch.oninput(); snapList('search', 'factslist-list');"
+               "factsSearch.value = 'zebra'; factsSearch.oninput(); snapList('none', 'factslist-list');"
+               "factsSearch.value = ''; factsSearch.oninput();"},
+        {"js": f"btn({first}, 'Delete').onclick(); snapList('confirm', 'factslist-list');"
+               f"btn({first}, 'No').onclick(); snapList('kept', 'factslist-list');"},
+        {"js": f"btn({first}, 'Delete').onclick(); btn({first}, 'Yes').onclick();"},
+        {"js": "snapList('deleted', 'factslist-list');"
+               "probe.push(['tile2', document.getElementById('stat-facts').textContent]);"},
+        {"js": f"btn({first}, 'Edit').onclick();"
+               f"probe.push(['editing', {first}.children[0].children[0].tag]);"
+               f"{first}.children[0].children[0].value = '   ';"
+               f"btn({first}, 'Save').onclick();"},
+        {"js": f"probe.push(['refused', {first}.children[0].children[0].tag,"
+               " document.getElementById('factslist-note').textContent,"
+               " document.getElementById('factslist-note').className]);"
+               f"{first}.children[0].children[0].value = 'My dentist is Dr. Kim';"
+               f"btn({first}, 'Save').onclick();"},
+        {"js": "snapList('edited', 'factslist-list');"
+               "factsAddInput.value = 'I work nights'; btnFactsListAdd.onclick();"},
+        {"js": "snapList('added', 'factslist-list'); probe.push(['addBox', factsAddInput.value]);"},
+        _ESC,
+        {"js": "probe.push(['closed', factsListModal.classList.contains('open'),"
+               " rows('factslist-list').length]);"},
+    ], facts=_FACTS3)
+    p = dict((x[0], x[1:]) for x in r["probe"])
+    assert p["open"] == [["I park on level 3 | Saved 2026-12-16 | Edit | Delete",
+                          "My dentist is Dr. Lee | Saved 2026-12-15 | Edit | Delete",
+                          "I like green tea | Saved 2026-12-14 | Edit | Delete"]]
+    assert p["tile"] == ["3"]                                # the tile shows the list's count
+    assert p["search"] == [["I park on level 3 | Saved 2026-12-16 | Edit | Delete"]]
+    assert p["none"] == [["No facts match the search."]]
+    assert p["confirm"][0][0] == "I park on level 3 | Saved 2026-12-16 | Delete this fact? | Yes | No"
+    assert p["kept"][0][0].endswith("| Edit | Delete")       # No changes nothing
+    assert p["deleted"][0][0].startswith("My dentist is Dr. Lee") and len(p["deleted"][0]) == 2
+    assert p["tile2"] == ["2"]
+    assert p["editing"] == ["textarea"]
+    assert p["refused"] == ["textarea", "A fact can't be empty. Delete it instead.", "card-note error"]
+    assert p["edited"][0][0].startswith("My dentist is Dr. Kim | Saved")
+    assert p["added"][0][0].startswith("I work nights") and p["addBox"] == [""]
+    assert p["closed"] == [False, 0]                         # Escape closes; no text left behind
+    assert r["apiLog"] == [["delete_fact", 3], ["edit_fact", 2, "   "],
+                           ["edit_fact", 2, "My dentist is Dr. Kim"], ["add_fact", "I work nights"]]
+    assert r["consoleErrors"] == [] and r["actions"][-1]["errors"] == []
+
+
+@needs_node
+def test_the_facts_popup_empty_state_has_a_hint_and_the_add_box(tmp_path):
+    r = _run_list_popups(tmp_path, [{"click": "btn-manage-facts"},
+                                    {"js": "snapList('empty', 'factslist-list');"}], facts=[])
+    assert r["probe"] == [["empty", ["No facts yet. Add one below, or tell Mist "
+                                     "'remember that I park on level 3'."]]]
+
+
+@needs_node
+def test_the_reminders_popup_shows_time_left_adds_edits_and_cancels(tmp_path):
+    rems = [{"id": 2, "text": "call the bank", "when": "Wed 3:00 PM", "state": "due", "in_s": -5},
+            {"id": 1, "text": "stretch", "when": "Wed 4:10 PM", "state": "upcoming", "in_s": 610},
+            {"id": 4, "text": "pay rent", "when": "Fri 9:00 AM", "state": "upcoming", "in_s": 2 * 86400 + 3 * 3600 + 30},
+            {"id": 3, "text": "buy milk", "when": "", "state": "note", "in_s": None}]
+    second = "rows('reminderspop-list')[1]"
+    r = _run_list_popups(tmp_path, [
+        {"click": "btn-stat-reminders"},
+        {"js": "snapList('open', 'reminderspop-list');"
+               "probe.push(['tile', document.getElementById('stat-reminders').textContent]);"
+               "probe.push(['until', untilText(30), untilText(600), untilText(7500), untilText(90000)]);"},
+        {"js": "remText.value = 'water plants'; remWhen.value = 'bogus'; btnRemAdd.onclick();"},
+        {"js": "probe.push(['bad', remPopNote.textContent, remPopNote.className, remText.value, remWhen.value]);"
+               "remWhen.value = 'in 1 hour'; btnRemAdd.onclick();"},
+        {"js": "snapList('added', 'reminderspop-list'); probe.push(['boxes', remText.value, remWhen.value]);"
+               f"btn({second}, 'Edit').onclick();"
+               f"probe.push(['editbox', {second}.children[0].children.map(c => c.tag),"
+               f" {second}.children[0].children[1].placeholder]);"
+               f"{second}.children[0].children[1].value = 'in 2 hours';"
+               f"btn({second}, 'Save').onclick();"},
+        {"js": f"snapList('edited', 'reminderspop-list'); btn({second}, 'Cancel').onclick();"
+               "snapList('confirm', 'reminderspop-list');"
+               f"btn({second}, 'Yes').onclick();"},
+        {"js": "snapList('cancelled', 'reminderspop-list');"
+               "probe.push(['tile2', document.getElementById('stat-reminders').textContent]);"},
+        _ESC,
+        {"js": "probe.push(['closed', remindersModal.classList.contains('open'), rows('reminderspop-list').length]);"},
+    ], rems=rems)
+    p = dict((x[0], x[1:]) for x in r["probe"])
+    dot = "·"
+    assert p["open"] == [[f"call the bank | Due now {dot} Wed 3:00 PM | Edit | Cancel",
+                          f"stretch | Wed 4:10 PM {dot} in 10 min | Edit | Cancel",
+                          f"pay rent | Fri 9:00 AM {dot} in 2 days 3 h | Edit | Cancel",
+                          "buy milk | Note, no time | Edit | Cancel"]]
+    assert p["tile"] == ["4"]
+    assert p["until"] == ["in under a minute", "in 10 min", "in 2 h 5 min", "in 1 day 1 h"]
+    assert p["bad"] == ["Couldn't read that time: I could not read that time. Try 'in 10 minutes', "
+                        "'4pm' or 'tomorrow at 9'.", "card-note error", "water plants", "bogus"]
+    assert p["added"][0][-1] == f"water plants | Wed 5:00 PM {dot} in 1 h | Edit | Cancel"
+    assert p["boxes"] == ["", ""]
+    assert p["editbox"] == [["input", "input"], "New time, or blank to keep Wed 4:10 PM"]
+    assert p["edited"][0][1] == f"stretch | Wed 4:10 PM {dot} in 2 h | Edit | Cancel"
+    assert p["confirm"][0][1] == f"stretch | Wed 4:10 PM {dot} in 2 h | Cancel this reminder? | Yes | No"
+    assert [t.split(" | ")[0] for t in p["cancelled"][0]] == ["call the bank", "pay rent", "buy milk",
+                                                               "water plants"]
+    assert p["tile2"] == ["4"]
+    assert p["closed"] == [False, 0]
+    assert 30000 in r["intervals"]                          # the "in N min" clock while open
+    assert r["apiLog"] == [["add_rem", "water plants", "bogus"], ["add_rem", "water plants", "in 1 hour"],
+                           ["edit_rem", 1, "stretch", "in 2 hours"], ["cancel_rem", 1]]
+    assert r["consoleErrors"] == []
+
+
+@needs_node
+def test_the_reminders_popup_empty_state_has_a_hint(tmp_path):
+    r = _run_list_popups(tmp_path, [{"click": "btn-manage-reminders"},
+                                    {"js": "snapList('empty', 'reminderspop-list');"}], rems=[])
+    assert r["probe"] == [["empty", ["No reminders. Add one below, or tell Mist "
+                                     "'remind me in 10 minutes to stretch'."]]]
+
+
+@needs_node
+def test_escape_closes_a_list_popup_over_settings_then_settings(tmp_path):
+    state = ("probe.push([%r, factsListModal.classList.contains('open'),"
+             " apiModal.classList.contains('open')]);")
+    edit_esc = ("rows('factslist-list')[0].children[0].children[0].handlers.keydown("
+                "{key: 'Escape', stopPropagation() {}, preventDefault() {}});")
+    r = _run_list_popups(tmp_path, [
+        {"js": "openAPIModal();"},
+        {"click": "btn-manage-facts"},
+        {"js": state % "both"},
+        {"js": "btn(rows('factslist-list')[0], 'Edit').onclick();" + edit_esc
+               + "probe.push(['editEsc', rows('factslist-list')[0].children[0].children[0].tag]);"
+               + state % "afterEditEsc"},
+        _ESC, {"js": state % "esc1"},
+        _ESC, {"js": state % "esc2"},
+    ], facts=_FACTS3)
+    p = dict((x[0], x[1:]) for x in r["probe"])
+    assert p["both"] == [True, True]
+    assert p["editEsc"] == ["div"] and p["afterEditEsc"] == [True, True]   # Escape ends the edit only
+    assert p["esc1"] == [False, True]                       # the popup first...
+    assert p["esc2"] == [False, False]                      # ...then Settings
+

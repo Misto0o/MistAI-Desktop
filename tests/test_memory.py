@@ -46,6 +46,7 @@
 #   39. ROUTINES STORAGE
 #   40. REMINDER TIMES
 #   41. REMINDER STORAGE
+#   42. FACTS POPUP STORAGE
 # ============================================================
 
 """Memory, stored content and project/workspace safety."""
@@ -2470,3 +2471,124 @@ def test_pending_reminders_are_soonest_first_then_notes_and_can_be_deleted(monke
         assert [r[0] for r in m.get_pending_reminders()] == [late]
     finally:
         _close(m)
+
+
+# ============================================================
+# FACTS POPUP STORAGE
+# ============================================================
+# UI stage 3: the Facts popup lists, edits and deletes the user's own facts
+# (Memory.list_user_facts / update_fact / delete_fact, Api.get_my_facts /
+# edit_my_fact / delete_my_fact). Edits follow the save path's rules
+# (parse_fact_lines: one line, FACT_MAX_CHARS, no duplicate); seeded rows are
+# never listed or touched; logs carry ids and counts only.
+
+# ------------------------------------------------------------
+# Every word of the user's fact texts, for the log checks
+# ------------------------------------------------------------
+_FP_SECRET_WORDS = ("dentist", "park", "tea", "garage", "zzzz")
+
+
+def test_facts_list_is_newest_first_with_ids_and_dates_and_skips_seeded_rows(api):
+    _old_seeded_rows(api.memory)
+    assert api.get_my_facts() == {"facts": [], "count": 0, "max_chars": 500}   # empty store
+    api.add_my_facts("My dentist is Dr. Lee\nI park on level 3")
+    api.remember_fact("I like green tea")                       # the agent's remember path
+    got = api.get_my_facts()
+    assert [f["text"] for f in got["facts"]] == [
+        "I like green tea", "I park on level 3", "My dentist is Dr. Lee"]
+    assert got["count"] == 3 == api.memory.get_stats()["facts"]
+    for f in got["facts"]:
+        assert set(f) == {"id", "text", "saved"} and isinstance(f["id"], int)
+        assert len(f["saved"]) == 10 and f["saved"][4] == "-"   # the stored date, YYYY-MM-DD
+    rows = api.memory.list_user_facts()
+    assert [r[2] for r in rows] == ["general", "imported", "imported"]
+
+
+def test_editing_a_fact_follows_the_save_rules(api):
+    api.add_my_facts("My dentist is Dr. Lee\nI park on level 3")
+    park = next(f["id"] for f in api.get_my_facts()["facts"] if f["text"].startswith("I park"))
+    r = api.edit_my_fact(park, "  - I park   on level 4 ")
+    assert r["success"] is True and r["message"] == "Saved."
+    assert "I park on level 4" in [f["text"] for f in r["facts"]]       # bullet and spaces cleaned
+    assert api.recall_facts(query="where do I park") == ["I park on level 4"]   # keywords redone
+    assert api.edit_my_fact(park, "I park on level 4")["message"] == "Nothing changed."
+    dup = api.edit_my_fact(park, "my DENTIST is dr. lee")
+    assert dup["success"] is False and dup["message"] == "That fact is already saved."
+    assert api.edit_my_fact(park, "I PARK on level 4")["success"] is True    # its own text, new case
+    for bad, msg in (("   ", "can't be empty"), ("one\ntwo", "one line"),
+                     ("x" * 501, "too long")):
+        r = api.edit_my_fact(park, bad)
+        assert r["success"] is False and msg in r["message"], bad
+    assert api.edit_my_fact(99999, "anything")["message"] == "That fact is no longer saved."
+    assert api.get_my_facts()["count"] == 2
+
+
+def test_a_very_long_fact_saves_lists_and_edits_whole(api):
+    long = "I keep " + " ".join(f"item{i}" for i in range(80))
+    long = long[:500]
+    assert len(long) == 500
+    assert api.add_my_facts(long)["added"] == 1
+    (fact,) = api.get_my_facts()["facts"]
+    assert fact["text"] == long                                       # never cut in the list
+    assert api.edit_my_fact(fact["id"], long[:-1] + "z")["success"] is True
+    assert api.edit_my_fact(fact["id"], long + "z")["success"] is False   # 501: refused, kept
+    assert api.get_my_facts()["facts"][0]["text"] == long[:-1] + "z"
+
+
+def test_deleting_a_fact_touches_only_the_users_own_rows(api):
+    _old_seeded_rows(api.memory)
+    api.add_my_facts("I park on level 3")
+    (fact,) = api.get_my_facts()["facts"]
+    seeded = [r[0] for r in api.memory.conn.execute("SELECT id FROM facts WHERE category='personal'")]
+    assert api.delete_my_fact(seeded[0])["success"] is False             # never a seeded row
+    assert api.edit_my_fact(seeded[0], "changed")["success"] is False
+    r = api.delete_my_fact(fact["id"])
+    assert r["success"] is True and r["facts"] == [] and r["count"] == 0
+    assert api.delete_my_fact(fact["id"])["success"] is False            # already gone
+    assert api.memory.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 3   # seeded kept
+    assert api.memory.get_stats()["facts"] == 0
+
+
+def test_a_deleted_fact_stays_deleted_after_a_restart(api, memory_db):
+    api.add_my_facts("I park on level 3\nI like tea")
+    tea = next(f["id"] for f in api.get_my_facts()["facts"] if "tea" in f["text"])
+    api.delete_my_fact(tea)
+    again = Memory()
+    try:
+        assert [r[1] for r in again.list_user_facts()] == ["I park on level 3"]
+    finally:
+        _close(again)
+
+
+def test_fact_popup_logs_carry_only_ids_and_counts(api, capsys):
+    api.add_my_facts("My dentist is Dr. Lee\nI park on level 3\nI like tea")
+    ids = {f["text"]: f["id"] for f in api.get_my_facts()["facts"]}
+    api.edit_my_fact(ids["I park on level 3"], "I park on the garage roof")
+    api.edit_my_fact(ids["I like tea"], "my dentist is dr. lee")
+    api.edit_my_fact(ids["I like tea"], "zzzz\nzzzz")
+    api.delete_my_fact(ids["My dentist is Dr. Lee"])
+    api.delete_my_fact(ids["My dentist is Dr. Lee"])
+    api.get_my_facts()
+    out = capsys.readouterr()
+    text = (out.out + out.err).lower()
+    for word in _FP_SECRET_WORDS:
+        assert word not in text, word
+    lines = [l for l in out.out.splitlines() if l.startswith("[Memory] fact")]
+    assert f"[Memory] fact edited (id {ids['I park on level 3']})" in lines
+    assert f"[Memory] fact not edited (duplicate, id {ids['I like tea']})" in lines
+    assert f"[Memory] fact not edited (one-line, id {ids['I like tea']})" in lines
+    assert f"[Memory] fact deleted (id {ids['My dentist is Dr. Lee']})" in lines
+    assert f"[Memory] fact not deleted (not-found, id {ids['My dentist is Dr. Lee']})" in lines
+
+
+def test_a_failing_store_reports_without_text(api, capsys):
+    def broken(*_a):
+        raise sqlite3.OperationalError("database is locked: my secret fact")
+    api.memory.update_fact = broken
+    api.memory.delete_fact = broken
+    assert api.edit_my_fact(1, "my secret fact")["success"] is False
+    assert api.delete_my_fact(1)["success"] is False
+    api.memory.list_user_facts = broken
+    assert api.get_my_facts() == {"facts": [], "count": 0, "max_chars": 500}
+    out = capsys.readouterr().out
+    assert "secret" not in out and "[Memory] fact edit failed (OperationalError)" in out
