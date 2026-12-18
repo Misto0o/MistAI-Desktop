@@ -2601,7 +2601,8 @@ def test_facts_list_is_newest_first_with_ids_and_dates_and_skips_seeded_rows(api
         "I like green tea", "I park on level 3", "My dentist is Dr. Lee"]
     assert got["count"] == 3 == api.memory.get_stats()["facts"]
     for f in got["facts"]:
-        assert set(f) == {"id", "text", "saved"} and isinstance(f["id"], int)
+        # outside: saved from outside text (safety batch 2a, memory FACT SOURCES)
+        assert set(f) == {"id", "text", "saved", "outside"} and isinstance(f["id"], int)
         assert len(f["saved"]) == 10 and f["saved"][4] == "-"   # the stored date, YYYY-MM-DD
     rows = api.memory.list_user_facts()
     assert [r[2] for r in rows] == ["general", "imported", "imported"]

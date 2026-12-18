@@ -65,6 +65,7 @@
 #   57. CARD NUMBER CHECKSUM
 #   58. OUTBOUND SCRUB
 #   59. INJECTION FLAGS
+#   59b. UNTRUSTED CONTEXT FLAG
 #   60. SECRET OUTPUT GUARD
 #   61. CREDENTIAL FAILURE PATTERNS
 #   62. CREDENTIAL FAILURE HINT
@@ -1764,6 +1765,92 @@ def injection_flags(text):
     text, screen text, file contents, command output), in pattern order."""
     text = str(text or "")
     return [kind for kind, rx in _INJECTION_PATTERNS if rx.search(text)]
+
+
+# ============================================================
+# UNTRUSTED CONTEXT FLAG
+# ============================================================
+# One flag per task: set the moment text from outside the
+# user enters the task (a web page, search or research results, another
+# app's on-screen text or chat messages, vision/OCR of the screen, the
+# clipboard, email, file contents, command output), cleared when the task
+# ends (PlanRunner). It lives on Api._untrusted (private: the page's JS
+# bridge never reaches it). While it is set, run_command, file writes, remember and
+# routine saves ask first (tools.ToolRegistry.is_destructive, AgentLoop).
+# The flag holds fixed source labels and counts only, never the text.
+UNTRUSTED_SOURCE_LABELS = ("page", "research", "screen", "vision", "clipboard", "email",
+                           "file", "command")
+
+
+class UntrustedContext:
+    """The per-task "outside text entered this task" flag. Thread-safe; logs
+    one fixed-label line the first time a task is flagged and one when a
+    flagged task's flag is cleared."""
+
+    # Title: an empty flag
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sources = {}
+
+    # Title: note that outside text of one kind entered the task
+    def mark(self, source):
+        label = source if source in UNTRUSTED_SOURCE_LABELS else "other"
+        with self._lock:
+            first = not self._sources
+            self._sources[label] = self._sources.get(label, 0) + 1
+        if first:
+            print(f"[Untrusted] task flagged ({label})")
+
+    # Title: whether outside text entered this task
+    def is_set(self):
+        with self._lock:
+            return bool(self._sources)
+
+    # Title: the source labels seen in this task, with counts
+    def sources(self):
+        with self._lock:
+            return dict(self._sources)
+
+    # Title: forget the flag (a task ended or a new one starts)
+    def clear(self):
+        with self._lock:
+            had = dict(self._sources)
+            self._sources = {}
+        if had:
+            print(f"[Untrusted] cleared ({len(had)} source kind(s), "
+                  f"{sum(had.values())} entr{'y' if sum(had.values()) == 1 else 'ies'})")
+
+
+# Title: whether an Api-like object's current task is flagged
+def task_untrusted(api):
+    """True when ``api``'s current task has taken in outside text; False when
+    it has no flag (stand-ins in tests) or the flag cannot be read."""
+    ctx = getattr(api, "_untrusted", None)
+    try:
+        return bool(ctx is not None and ctx.is_set())
+    except Exception:
+        return False
+
+
+# Title: mark an Api-like object's current task as flagged
+def mark_untrusted(api, source):
+    """Set ``api``'s per-task flag for one fixed source label. Never raises."""
+    ctx = getattr(api, "_untrusted", None)
+    try:
+        if ctx is not None:
+            ctx.mark(source)
+    except Exception:
+        pass
+
+
+# Title: clear an Api-like object's per-task flag (a task starts or ends)
+def clear_untrusted(api):
+    ctx = getattr(api, "_untrusted", None)
+    try:
+        if ctx is not None:
+            ctx.clear()
+    except Exception:
+        pass
 
 
 def scrub_outbound_enabled():

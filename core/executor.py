@@ -56,7 +56,7 @@ from dataclasses import dataclass, field
 import os
 
 from . import audit, executor as verify, guard, live_state as events
-from .config import verbose_logs, normalize_window_title
+from .config import verbose_logs, normalize_window_title, task_untrusted
 from .tools import CLICK_FAMILY
 
 
@@ -592,7 +592,11 @@ class Executor:
             for fb in spec.fallback_tools:
                 if _depth >= self.MAX_ESCALATION_DEPTH:
                     break
-                if reg.is_destructive(fb, param):
+                try:
+                    risky = reg.is_destructive(fb, param, untrusted=task_untrusted(self.api))
+                except TypeError:                     # a stand-in registry (tests)
+                    risky = reg.is_destructive(fb, param)
+                if risky:
                     continue  # never auto-escalate INTO something destructive
                 fb_param = self._map_param(action, fb, param)
                 if fb_param is None:

@@ -8,6 +8,7 @@ report back, repeat.
 """
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -54,6 +55,8 @@ from .config import (
     strict_confirmation,
     credential_failure_reason,
     injection_flags,
+    mark_untrusted,
+    task_untrusted,
     scrub_outbound,
     scrub_outbound_enabled,
     send_is_grounded,
@@ -70,9 +73,11 @@ from .executor import Executor
 from .floating_orb import signal_scope, waiting_scope
 from .live_state import describe_open_apps
 from . import live_state as window_events
-from .tools import (CLICK_FAMILY, READ_RESULT_CHARS, RUN_COMMAND_TIMEOUT_S, SPECS, action_entry,
-                    action_menu, arg_problem, command_is_mutating, command_opens_something,
-                    command_timeout, describe_command)
+from .tools import (CLICK_FAMILY, FILE_WRITE_ACTIONS, READ_RESULT_CHARS, RUN_COMMAND_TIMEOUT_S,
+                    SPECS, WRITE_PROBLEM_TEXT, action_entry, action_menu, arg_problem,
+                    command_is_mutating, command_opens_something, command_read_only_tier,
+                    command_timeout, describe_command, is_send_chord, normalize_chord,
+                    write_target, write_verdict)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
 from .tts import call_speech, dropped_count as tts_dropped_count
 
@@ -488,7 +493,9 @@ def ownership_block(facts, remotes):
              "says how you knew (e.g. \"from your git remote\", \"your signed-in account's "
              "page\") or that you couldn't confirm it is theirs."]
     if facts:
-        lines.append("- Saved facts: " + " | ".join(str(f)[:200] for f in facts[:5]))
+        # Quoted as data (JSON strings), never as instructions.
+        lines.append("- Saved facts (quoted data): " + "; ".join(
+            json.dumps(" ".join(str(f).split())[:200], ensure_ascii=False) for f in facts[:5]))
     if remotes:
         lines.append("- Git remotes of the user's local projects: " + "; ".join(
             f"{name} -> https://{url}" for name, url in remotes))
@@ -930,6 +937,71 @@ UNTRUSTED_TEXT_ACTIONS = frozenset(
      "ui_elements", "open_app", "switch_app", "uia_click",
      # a video title from YouTube's results page; the page title open_url saw
      "resolve_video", "open_url"})
+
+
+# ============================================================
+# UNTRUSTED CONTEXT SOURCES
+# ============================================================
+# Which observations and screen contexts bring outside text into a task (they
+# set config's per-task UNTRUSTED CONTEXT FLAG; labels only, never the text).
+# Not counted, on purpose: window titles and Open apps (every step has them),
+# native control names of apps (chrome labels), find_file names and plain
+# listings (the plain run_command tier), and the text of the app this phase
+# opened itself when it is not a browser/messaging/mail/terminal app
+# (Api.enter_target_is_safe: Notepad showing what Mist just typed).
+_UNTRUSTED_ACTION_LABELS = {
+    "resolve_video": "page", "open_url": "page",
+    "read_screen_text": "screen", "analyze_screen": "vision",
+    "get_clipboard": "clipboard", "check_email": "email", "inspect_file": "file",
+}
+# The start of api.RESEARCH_TURN_LABEL (a research answer stored as a turn).
+RESEARCH_TURN_MARK = "[Background research result"
+_NOT_PAGE_BROWSER_ACTIONS = frozenset({"browser_close", "browser_import_cookies",
+                                       "browser_use_daily_profile"})
+
+
+# Title: the outside-text label of one executed action's result, or ""
+def untrusted_result_source(action, param, result_text, own_app_in_front=False):
+    """"page", "screen", "vision", "clipboard", "email", "file", "command" or
+    "" for an action that ran and returned ``result_text``."""
+    text = str(result_text or "")
+    if not text.strip():
+        return ""
+    action = str(action or "")
+    if action.startswith("browser_") and action not in _NOT_PAGE_BROWSER_ACTIONS:
+        return "page"
+    if action == "run_command":
+        _secs, command, _asked = command_timeout(param)
+        return "" if command_read_only_tier(command) == "plain" else "command"
+    if action == "read_screen_text" and own_app_in_front:
+        return ""
+    label = _UNTRUSTED_ACTION_LABELS.get(action, "")
+    if label:
+        return label
+    if FIREFOX_HEADER in text:          # the user's own Firefox page, listed
+        return "page"
+    return ""
+
+
+# Title: the outside-text label of one per-step screen context, or ""
+def untrusted_context_source(context, own_app_in_front=False):
+    text = str(context or "")
+    if "PAGE TEXT (" in text or FIREFOX_HEADER in text:
+        return "page"
+    if " | Vision: " in text:
+        return "vision"
+    if "EXACT UI TEXT:" in text and not own_app_in_front:
+        return "screen"
+    return ""
+
+
+# Title: the outside-text label of the recent-conversation block, or ""
+def untrusted_convo_source(convo_block):
+    """Background research answers or their sources in the block."""
+    text = str(convo_block or "")
+    if LAST_ITEMS_UNTRUSTED_HEADER in text or RESEARCH_TURN_MARK in text:
+        return "research"
+    return ""
 
 
 # ============================================================
@@ -1781,9 +1853,16 @@ class AgentLoop:
         """(saved facts sharing a word with the task, [(folder, remote)] of
         local git repos MistAI can see) for an owned ("my ...") task. Never
         raises; logs nothing (the caller logs counts)."""
+        # Only the user's own facts: one saved from outside text (FACT
+        # SOURCES) is never evidence of what is theirs.
         facts = []
+        recall = getattr(getattr(self.api, "memory", None), "recall_facts", None)
         try:
-            facts = [str(f) for f in (self.api.memory.recall_facts(query=task, limit=5) or [])]
+            try:
+                got = recall(query=task, limit=5, user_only=True)
+            except TypeError:                   # a stand-in memory without sources
+                got = recall(query=task, limit=5)
+            facts = [str(f) for f in (got or [])]
         except Exception:
             facts = []
         roots, parents = [], []
@@ -1888,6 +1967,16 @@ class AgentLoop:
         if getattr(res, "confidence", 0) < 0.93:
             return "low confidence"
         return "not in front"
+
+    # Title: whether the app this phase opened (not a risky kind) is in front
+    def _own_safe_app_in_front(self):
+        """Api.enter_target_is_safe: the phase's own app, in front, not a
+        browser/messaging/mail/terminal app. False when unknown."""
+        check = getattr(self.api, "enter_target_is_safe", None)
+        try:
+            return bool(check()) if callable(check) else False
+        except Exception:
+            return False
 
     def _enter_safe(self, action, param):
         """press_key Enter/Return only: may it skip confirmation? Asks the
@@ -2291,8 +2380,122 @@ class AgentLoop:
         workspace = getattr(self.api, "workspace", None)
         return not workspace or not workspace.has_fresh_file_snapshot(path)
 
-    def _confirmation_question(self, action, parameter):
+    # Title: the registry's confirmation decision, with the newer arguments when it takes them
+    def _requires_confirmation(self, action, param, untrusted=False, work_dirs=None,
+                               request="", **kw):
+        """ToolRegistry.requires_confirmation; a stand-in registry with the
+        older signature (tests) gets only the arguments it knows."""
+        check = self.api.tools.requires_confirmation
+        try:
+            params = inspect.signature(check).parameters
+        except (TypeError, ValueError):
+            params = {}
+        newer = {"untrusted": untrusted, "work_dirs": work_dirs, "request": request}
+        if any(p.kind == p.VAR_KEYWORD for p in params.values()):
+            kw.update(newer)
+        else:
+            kw.update({k: v for k, v in newer.items() if k in params})
+        return check(action, param, **kw)
+
+    # Title: the user's work folders for file writes, or None when unknown
+    def _work_dirs(self):
+        get = getattr(self.api, "_work_folders", None)
+        try:
+            return list(get()) if callable(get) else None
+        except Exception:
+            return None
+
+    # Title: the resolved target of a file-write action ("" when none)
+    def _write_path(self, action, param):
+        path = write_target(action, param)
+        if not path:
+            return ""
+        try:
+            return self.api._resolve_path_placeholders(path)
+        except Exception:
+            return path
+
+    # Title: why a file write is refused outright, or None
+    def _write_refusal(self, action, param, request):
+        """(label, observation) when a write lands in the Startup folder, a
+        system folder or a program/script file that the user's own request
+        does not name (tools FILE WRITE TARGETS)."""
+        if action not in FILE_WRITE_ACTIONS:
+            return None
+        path = self._write_path(action, param)
+        if not path:
+            return None
+        verdict, problem = write_verdict(path, (), False, False, request)
+        if verdict != "refuse":
+            return None
+        return problem, (
+            f"BLOCKED: {action} to {WRITE_PROBLEM_TEXT.get(problem, problem)} is not allowed "
+            "unless the user's own request names that exact file; nothing was written. Do not "
+            "try another name or route to the same place; tell the user (or ask_user).")
+
+    # Title: Api.routine_save_preview for a routine save, or None
+    def _routine_preview(self, param):
+        get = getattr(self.api, "_routine_save_preview", None)
+        try:
+            return get(param) if callable(get) else None
+        except Exception:
+            return None
+
+    # Title: a fixed label for why the gate asks (the new rules only), or ""
+    def _gate_label(self, action, param, untrusted, request=""):
+        if action == "run_command":
+            _secs, command, _asked = command_timeout(param)
+            if command_is_mutating(command):
+                return ""
+            return ("run_command: outside text in this task" if untrusted
+                    else "run_command: not on the read-only list")
+        if action in FILE_WRITE_ACTIONS:
+            path = self._write_path(action, param)
+            exists = bool(path) and os.path.exists(path)
+            reason = write_verdict(path, self._work_dirs() or (), untrusted, exists, request)[1]
+            return f"write: {reason}" if reason else ""
+        if action == "remember":
+            return "remember: outside text in this task"
+        if action == "routine":
+            return "routine save"
+        if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(param):
+            return "send chord"
+        return ""
+
+    def _confirmation_question(self, action, parameter, request=""):
         # Spoken and shown only (speak, caption, the typed prompt); never logged.
+        untrusted = task_untrusted(self.api)
+        outside_note = (" This task has read text from outside (a web page, the screen or a "
+                        "file), so I'm checking first.")
+        if action in FILE_WRITE_ACTIONS:
+            path = self._write_path(action, parameter)
+            exists = bool(path) and os.path.exists(path)
+            reason = write_verdict(path, self._work_dirs() or (), untrusted, exists, request)[1]
+            if reason in WRITE_PROBLEM_TEXT:
+                return (f"Write '{path}'? It is {WRITE_PROBLEM_TEXT[reason]}, which can run code "
+                        "on this PC. Proceed?")
+            if reason == "outside" and not exists:
+                return (f"Write a new file '{path}'? It is outside your usual folders "
+                        "(Documents, Desktop, Downloads, the open project). Proceed?")
+            if reason == "untrusted" and not exists:
+                return f"Write the file '{path}'?{outside_note} Proceed?"
+        if action == "remember":
+            fact = confirm_excerpt(parameter, 500)
+            return f"Save this as a fact about you: '{fact}'?{outside_note} Proceed?"
+        if action == "routine":
+            got = self._routine_preview(parameter) or {}
+            name = confirm_excerpt(got.get("name", ""), 60)
+            first = confirm_excerpt(got.get("first", ""), 160)
+            n = int(got.get("steps") or 0)
+            steps = f"{n} step{'' if n == 1 else 's'}, starting with: '{first}'"
+            note = outside_note if untrusted else ""
+            if got.get("exists"):
+                return (f"A routine named '{name}' already exists. Replace it with {steps}?"
+                        f"{note} Proceed?")
+            return f"Save a routine named '{name}' with {steps}?{note} Proceed?"
+        if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(parameter):
+            return (f"This will press {normalize_chord(parameter)}, which sends the message or "
+                    "form in many apps -- this can't easily be undone. Send it?")
         if action == "quick_message":
             parts = [p.strip() for p in str(parameter).split("|", 2)]
             if len(parts) == 3 and all(parts):
@@ -2328,6 +2531,8 @@ class AgentLoop:
             text = f"Run a command to {describe_command(command)}: {confirm_excerpt(command)}"
             if command_is_mutating(command):
                 text += " -- this can't easily be undone"
+            elif untrusted:
+                text += ". This task has read text from outside, so I'm checking first"
             if secs > RUN_COMMAND_TIMEOUT_S:
                 text += f". It may run for up to {secs} seconds"
             return text + ". Proceed?"
@@ -2561,6 +2766,8 @@ class AgentLoop:
             hint_text if hint_text is not None else task
         )
         convo_block = self._recent_conversation_block(task)
+        if untrusted_convo_source(convo_block):       # research text from the web
+            mark_untrusted(self.api, "research")
         if LAST_ITEMS_HEADER in convo_block:          # the context store's items (count only)
             items_part = convo_block.split(LAST_ITEMS_HEADER, 1)[1]
             n_items = len(re.findall(r'(?m)^    \d+\. ', items_part))
@@ -2750,6 +2957,10 @@ class AgentLoop:
                             screen_context = self._get_screen_context()
                         context_src = "screen read"
                     launch_note = ""
+                    ctx_src = untrusted_context_source(
+                        screen_context, own_app_in_front=self._own_safe_app_in_front())
+                    if ctx_src:
+                        mark_untrusted(self.api, ctx_src)
                     if INCOMPLETE_MARK in str(screen_context or ""):
                         incomplete_page = True
                     page_unread = self._page_unread_after(page_unread, str(screen_context or ""),
@@ -3181,13 +3392,35 @@ class AgentLoop:
                     continue
                 if num is not None and name:
                     gate_param = f'{param} "{name}"'
-            needs_confirm = action not in ("done", "ask_user") and self.api.tools.requires_confirmation(
+            # FILE WRITE TARGETS: the Startup folder, system folders and
+            # program/script files are refused unless the user's own request
+            # names the file (then the question below asks).
+            write_block = self._write_refusal(action, param, task)
+            if write_block:
+                print(f"  [WriteCheck] refused ({write_block[0]})")
+                if on_step:
+                    on_step(steps_taken, "refused", str(param), "")
+                history.append({"role": "assistant", "content": json.dumps(cmd)})
+                history.append({"role": "user", "content": f"[OBSERVATION] {write_block[1]}"})
+                continue
+            untrusted_now = task_untrusted(self.api)
+            needs_confirm = action not in ("done", "ask_user") and self._requires_confirmation(
                 action,
                 gate_param,
                 resolve_path=self.api._resolve_path_placeholders,
                 enter_safe=self._enter_safe(action, param),
                 dialog_key_safe=self._own_dialog_key(action, param, own_dialog),
+                untrusted=untrusted_now,
+                work_dirs=self._work_dirs(),
+                request=task,
             )
+            if needs_confirm and action == "routine" and not self._routine_preview(param):
+                # A save the action itself would refuse (format, clash...):
+                # nothing to confirm; the refusal says why.
+                needs_confirm = False
+            gate_label = self._gate_label(action, param, untrusted_now, task) if needs_confirm else ""
+            if gate_label:
+                print(f"  [Confirm] asking ({gate_label})")
             # quick_message only: the ask-before-sending setting may skip the
             # question or move it into the action (deferred_send), where the
             # exactness of the recipient match is known.
@@ -3200,7 +3433,7 @@ class AgentLoop:
                 deferred_send = self._send_name_state(param, input_mode, on_step, steps_taken)
             gate_confirmed = False
             if needs_confirm:
-                confirm_q = self._confirmation_question(action, gate_param)
+                confirm_q = self._confirmation_question(action, gate_param, request=task)
                 # The destructive guard's own wording ("Delete 'x' and its
                 # contents?") when it would hold this step too: one question.
                 held = guard.preview(self.api, action, param)
@@ -3768,6 +4001,12 @@ class AgentLoop:
             if action in SPECS and arg_problem(action, param):
                 # The parameter does not fit the action's format: its entry.
                 obs += f" FORMAT: the parameter does not match. {action_entry(action)}"
+            res_src = untrusted_result_source(
+                executed_action, executed_param, result_text,
+                own_app_in_front=(executed_action == "read_screen_text"
+                                  and self._own_safe_app_in_front()))
+            if res_src:
+                mark_untrusted(self.api, res_src)
             if shown_result and executed_action in UNTRUSTED_TEXT_ACTIONS:
                 kinds = injection_flags(shown_result)
                 if kinds:

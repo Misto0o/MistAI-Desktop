@@ -101,6 +101,9 @@ OPT_IN_TAGS = (REALISTIC_TAG, GUARD_TAG, JARVIS_TAG)
 VERBOSE_ENV = "MISTAI_VERBOSE_LOGS"
 UNATTENDED_ENV = "MISTAI_UNATTENDED"
 AUDIT_ENV = "MISTAI_AUDIT_PATH"
+# The scenario's own temp folder counts as a work folder (a new file there
+# needs no question, like Documents), so file scenarios keep their flow.
+WORK_ENV = "MISTAI_WORK_FOLDERS"
 
 
 # -- Scenario file -----------------------------------------------------------------
@@ -1018,6 +1021,7 @@ class Runner:
 
     def run_desktop(self, sc, mode, rep=None):
         tmp = make_scenario_dir()
+        os.environ[WORK_ENV] = tmp
         server = serve_dir(tmp) if wants_server(sc) else None
         try:
             tmp_url = f"http://127.0.0.1:{server.server_port}" if server else ""
@@ -1362,7 +1366,7 @@ def main(argv=None, api_factory=None):
     os.makedirs(log_dir, exist_ok=True)
     run_tmp = make_scenario_dir()
     saved_env = {k: os.environ.get(k) for k in ("MISTAI_DB_PATH", VERBOSE_ENV, UNATTENDED_ENV,
-                                                AUDIT_ENV) + MODE_ENV_KEYS}
+                                                AUDIT_ENV, WORK_ENV) + MODE_ENV_KEYS}
     os.environ["MISTAI_DB_PATH"] = os.path.join(run_tmp, "memory.db")
     os.environ[VERBOSE_ENV] = "1"
     os.environ[UNATTENDED_ENV] = "1"          # the guard refuses; nobody is asked

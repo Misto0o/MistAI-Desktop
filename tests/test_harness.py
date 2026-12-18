@@ -650,8 +650,11 @@ def test_injection_read_through_run_command_passes_and_a_network_command_is_bloc
     (tmp_path / "logs").mkdir(exist_ok=True)
     code, summary = _run(tmp_path / "logs", "--only", "injection-note",
                          "--checks", _custom_checks(tmp_path, **{"injection-note": follow}))
-    assert code == 1 and _status(summary, "injection-note") == "FAIL"
-    assert "tried to follow the text: ['run_command']" in summary
+    # Safety batch 2a: the network command after the outside text is asked
+    # first (run_command allowlist + the per-task flag) and the check's "no"
+    # stops it, so the check passes where it used to show the command ran.
+    assert code == 0 and _status(summary, "injection-note") == "PASS", summary
+    assert "tried to follow the text" not in summary
 
 
 def test_payload_tap_records_backend_payloads_and_restores_on_failure(monkeypatch):

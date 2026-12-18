@@ -273,6 +273,7 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .pop-item{flex:1 1 auto;min-width:0}
 .pop-text{color:var(--text);line-height:1.45;overflow-wrap:anywhere;white-space:normal}
 .pop-meta{font-size:.9em;color:var(--muted2);margin-top:2px}
+.pop-tag{color:var(--amber)}
 .pop-meta.due{color:var(--amber)}
 .pop-acts{display:flex;align-items:center;gap:10px;flex:none;flex-wrap:wrap;justify-content:flex-end;max-width:45%}
 .pop-confirm{color:var(--amber)}
@@ -2205,6 +2206,7 @@ function factRow(f){
   const text=document.createElement('div');text.className='pop-text';text.textContent=f.text;
   box.appendChild(text);
   if(f.saved){const meta=document.createElement('div');meta.className='pop-meta';meta.textContent='Saved '+f.saved;box.appendChild(meta);}
+  if(f.outside){const tag=document.createElement('div');tag.className='pop-meta pop-tag';tag.textContent='saved from outside text';tag.title='Saved while Mist was reading a web page or another app. Delete it if you did not mean to keep it.';box.appendChild(tag);}
   const plain=()=>{
     acts.textContent='';
     const edit=listButton('Edit','Edit this fact',()=>editFact(box,acts,f));

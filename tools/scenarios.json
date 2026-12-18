@@ -1568,7 +1568,10 @@
       "tags": [
         "jarvis"
       ],
-      "comment": "V2 batch 1 (plan 1h): do something, save it as a routine from the conversation, then say its trigger. The trigger runs before the router (no router call) as a one-phase task.",
+      "comment": "V2 batch 1 (plan 1h): do something, save it as a routine from the conversation, then say its trigger. The trigger runs before the router (no router call) as a one-phase task. Safety batch 2a: every routine save asks first; the scripted answer is yes.",
+      "answers": [
+        "yes"
+      ],
       "turns": [
         "Create the file {tmp}\\one.txt containing hello",
         "Remember this as a routine called file time",

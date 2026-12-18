@@ -85,6 +85,13 @@ def _normalize_fact(text):
 # (longer lines are left out), FACTS_PER_SAVE_MAX facts per save. Pure: no
 # logging, no database (Api.add_my_facts stores them with import_facts).
 
+# FACT SOURCES (facts.source): "user" = typed in the popup, imported, or
+# remembered from a request with no outside text in it; "outside" = saved
+# while the task had read outside text (a web page, another app...), after
+# the user confirmed it. Outside facts never count as a source for the
+# agent's Ownership block or its URL check; the Facts popup tags them.
+FACT_SOURCES = ("user", "outside")
+
 FACTS_TEXT_MAX_CHARS = 20_000
 FACT_MAX_CHARS = 500
 FACTS_PER_SAVE_MAX = 200
@@ -583,6 +590,10 @@ class Memory:
             # an undated note / a row from before (left untouched).
             "ALTER TABLE reminders ADD COLUMN due_at INTEGER",
             "ALTER TABLE reminders ADD COLUMN fired_at INTEGER",
+            # FACT SOURCES: where a fact came from. Every row from before
+            # counts as the user's own ("user"); "outside" = saved while the
+            # task had read outside text, after the user confirmed it.
+            "ALTER TABLE facts ADD COLUMN source TEXT DEFAULT 'user'",
         ]:
             try:
                 self.conn.execute(sql)
@@ -691,23 +702,30 @@ class Memory:
             self.conn.commit()
         return cur.rowcount
 
-    def remember_fact(self, content, category="general", importance=1):
+    def remember_fact(self, content, category="general", importance=1, source="user"):
+        """Store one fact. source: "user" (the user's own words) or "outside"
+        (saved while the task had read outside text; FACT SOURCES)."""
         kw = _keywords(content)
+        source = source if source in FACT_SOURCES else "user"
         with self._lock:
             self.conn.execute(
-                "INSERT INTO facts (category,content,importance,keywords,timestamp) VALUES (?,?,?,?,?)",
-                (category, content, importance, kw, datetime.now().isoformat()),
+                "INSERT INTO facts (category,content,importance,keywords,timestamp,source) "
+                "VALUES (?,?,?,?,?,?)",
+                (category, content, importance, kw, datetime.now().isoformat(), source),
             )
             self.conn.commit()
 
-    def recall_facts(self, category=None, limit=5, query=None):
+    def recall_facts(self, category=None, limit=5, query=None, user_only=False):
         """The user's own facts only (USER_FACT_CATEGORIES): rows an older
-        version seeded are kept but never returned."""
+        version seeded are kept but never returned. user_only: leave out the
+        facts saved from outside text (FACT SOURCES), as the Ownership block
+        and the URL check need."""
+        only = " AND COALESCE(source,'user')='user'" if user_only else ""
         with self._lock:
             if query:
                 rows = self.conn.execute(
                     "SELECT content,keywords,importance FROM facts "
-                    f"WHERE category IN ({_USER_CATS}) "
+                    f"WHERE category IN ({_USER_CATS}){only} "
                     "ORDER BY importance DESC,id DESC LIMIT 50",
                     USER_FACT_CATEGORIES,
                 ).fetchall()
@@ -730,12 +748,13 @@ class Memory:
                 if category not in USER_FACT_CATEGORIES:
                     return []
                 rows = self.conn.execute(
-                    "SELECT content FROM facts WHERE category=? ORDER BY importance DESC,id DESC LIMIT ?",
+                    f"SELECT content FROM facts WHERE category=?{only} "
+                    "ORDER BY importance DESC,id DESC LIMIT ?",
                     (category, limit),
                 ).fetchall()
             else:
                 rows = self.conn.execute(
-                    f"SELECT content FROM facts WHERE category IN ({_USER_CATS}) "
+                    f"SELECT content FROM facts WHERE category IN ({_USER_CATS}){only} "
                     "ORDER BY importance DESC,id DESC LIMIT ?",
                     (*USER_FACT_CATEGORIES, limit),
                 ).fetchall()
@@ -754,6 +773,15 @@ class Memory:
                 f"WHERE category IN ({_USER_CATS}) ORDER BY id DESC",
                 USER_FACT_CATEGORIES,
             ).fetchall()
+
+    # Title: the ids of the user's facts that were saved from outside text
+    def outside_fact_ids(self):
+        """{id} of the user's facts whose source is "outside" (FACT SOURCES)."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id FROM facts WHERE source='outside' "
+                f"AND category IN ({_USER_CATS})", USER_FACT_CATEGORIES).fetchall()
+        return {int(r[0]) for r in rows}
 
     # ------------------------------------------------------------
     # Edit one of the user's facts (the save path's rules: one line)
@@ -790,8 +818,9 @@ class Memory:
                 (int(fact_id), *USER_FACT_CATEGORIES)).fetchall()
             if any(_normalize_fact(c) == key for (c,) in others):
                 return False, "duplicate"
+            # Edited in the popup = the user's own words now (FACT SOURCES).
             self.conn.execute(
-                "UPDATE facts SET content=?, keywords=? WHERE id=? AND category IN "
+                "UPDATE facts SET content=?, keywords=?, source='user' WHERE id=? AND category IN "
                 f"({_USER_CATS})", (line, _keywords(line), int(fact_id), *USER_FACT_CATEGORIES))
         return True, "edited"
 

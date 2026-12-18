@@ -3085,8 +3085,8 @@ def test_the_confirmation_gate_judges_a_list_number_by_its_controls_name(monkeyp
     import core.agent as agent_mod
     src = inspect.getsource(agent_mod.AgentLoop)
     assert "gate_param = f'{param} \"{row[\"name\"]}\"'" in src
-    assert "requires_confirmation(\n                action,\n                gate_param," in src
-    assert "self._confirmation_question(action, gate_param)" in src
+    assert "_requires_confirmation(\n                action,\n                gate_param," in src
+    assert "self._confirmation_question(action, gate_param, request=task)" in src
 
 
 def test_no_typing_into_a_password_field_in_the_users_browser():

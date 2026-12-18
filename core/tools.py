@@ -301,6 +301,16 @@ def command_wants_long_timeout(param):
 
 # First matching verb wins; general Windows/PowerShell verbs only.
 _PURPOSE_RULES = (
+    # Hidden or sending forms first, so an upload is never called "open".
+    (r"-e(?:nc|ncodedcommand|c)?\b|frombase64string", "run a hidden (encoded) command"),
+    (r"(?:invoke-restmethod|invoke-webrequest|\birm\b|\biwr\b|\bcurl\b|\bwget\b|\bbitsadmin\b"
+     r"|\bcertutil\b).*(?:-infile|-body|-method\s+(?:post|put|patch)|--data|--upload|-urlcache"
+     r"|/transfer|\s-d\s|\s-f\s|\s-t\s)", "send or fetch data over the web"),
+    (r"register-scheduledtask|\bschtasks\b|new-scheduledtask", "schedule something to run later"),
+    (r"\b(?:pip3?|npm|yarn|pnpm|winget|choco|scoop|gem|cargo)\b.*\b(?:un)?install\b|\bmsiexec\b",
+     "install or remove packages"),
+    (r"\b(?:python3?|py|node|deno|ruby|perl)\b.*\s-(?:c|e)\b|\bmshta\b|\brundll32\b"
+     r"|invoke-command|\[scriptblock\]", "run code"),
     (r"remove-item|\bdel\b|\berase\b|\brd\b|\brmdir\b|\brm\b", "delete files or folders"),
     (r"move-item|\bmove\b|\bmv\b|robocopy.*\/mov", "move files"),
     (r"rename-item|\bren\b|\brename\b", "rename something"),
@@ -355,6 +365,364 @@ def command_opens_something(command):
     """Whether a shell command (outside quotes) opens an app, file, folder or
     web page with an open verb, or is itself a URL / shell: folder."""
     return bool(_OPENS_RX.search(_outside_quotes(str(command or ""))))
+
+
+# ============================================================
+# RUN_COMMAND READ-ONLY ALLOWLIST
+# ============================================================
+# run_command runs with no question only when the whole command is on this
+# small allowlist (and the old mutating checks above find nothing): listing,
+# reading, git status/log/diff and version checks. Two tiers:
+#   plain = listing and metadata (Get-ChildItem, Test-Path, Get-Location...),
+#           version checks; the only commands a task that has taken in outside
+#           text (config UNTRUSTED CONTEXT FLAG) still runs without a question.
+#   read  = plain + reading contents (Get-Content, Select-String), git
+#           status/log/diff/show, processes and services.
+# Anything else asks first (the confirm card shows it, cut to 300 chars).
+# Fails closed: one statement, filters after "|" only, no sub-expressions,
+# script blocks, redirection, call operators, variables other than $env:X /
+# $HOME / $PWD, URLs, UNC paths or non-file drives (env:, HKLM:, cert:...).
+_RO_PLAIN_SOURCES = frozenset({
+    "get-childitem", "gci", "dir", "ls", "get-location", "gl", "pwd", "test-path",
+    "get-date", "resolve-path", "split-path", "get-item", "gi",
+})
+_RO_READ_SOURCES = _RO_PLAIN_SOURCES | frozenset({
+    "get-content", "gc", "cat", "type", "select-string", "sls", "findstr",
+    "get-process", "gps", "ps", "get-service", "gsv", "get-filehash",
+    "get-itemproperty", "gp", "get-computerinfo", "get-volume",
+    "get-psdrive", "gdr", "get-command", "gcm", "get-netipaddress",
+    "echo", "write-output",
+    # (ipconfig, tasklist, hostname, whoami: _ro_native_tier, with their argument limits)
+})
+_RO_PLAIN_FILTERS = frozenset({
+    "select-object", "select", "sort-object", "sort", "measure-object", "measure",
+    "format-table", "ft", "format-list", "fl", "format-wide", "fw", "out-string",
+    "where-object", "where", "group-object", "group", "convertto-json", "convertto-csv",
+    "get-unique",
+})
+_RO_READ_FILTERS = _RO_PLAIN_FILTERS | frozenset({"select-string", "sls", "findstr"})
+# Version checks: a known tool name and one version flag, nothing else.
+_RO_VERSION_TOOLS = frozenset({
+    "python", "python3", "py", "pip", "pip3", "node", "npm", "npx", "yarn", "pnpm", "git",
+    "java", "javac", "dotnet", "go", "rustc", "cargo", "code", "winget", "deno", "bun",
+    "ruby", "gem", "perl", "php", "gcc", "cmake", "docker", "choco", "scoop", "tsc",
+})
+_RO_VERSION_FLAGS = frozenset({"--version", "-v", "-V", "version", "-version"})
+# git subcommands that only read (the repository's own config still applies:
+# a known limit). Per-subcommand allowed arguments where a bare word would
+# change something (git branch NAME creates a branch).
+_RO_GIT_READ = frozenset({"status", "log", "diff", "show", "branch", "remote", "rev-parse",
+                          "describe", "shortlog", "ls-files", "blame"})
+_RO_GIT_ONLY_ARGS = {
+    "branch": frozenset({"-a", "-r", "-v", "-vv", "--list", "--show-current", "--all",
+                         "--remotes", "--merged", "--no-merged", "--verbose"}),
+    "remote": frozenset({"-v", "--verbose"}),
+}
+_RO_GIT_BAD_ARG_RX = re.compile(r"^--(?:output|ext-diff|textconv|exec|upload-pack|open-files)",
+                                re.I)
+# Anywhere in the raw text: newlines, escapes, sub-expressions, URLs.
+_RO_RAW_BAD_RX = re.compile(r"[\r\n`]|\$\(|@\(|\$\{|://")
+# Outside quotes: statement separators, redirection, grouping, script blocks.
+_RO_OUTSIDE_BAD_RX = re.compile(r"[;&<>(){}\[\]]")
+# A $ that is not $env:NAME, $HOME or $PWD.
+_RO_BAD_VAR_RX = re.compile(r"\$(?!(?:env:[A-Za-z_]\w*|home|pwd)(?![\w:]))", re.I)
+# A drive that is not one letter (env:, variable:, HKLM:, cert:, function:...)
+# or a UNC / network path (\\server\share sends the Windows sign-in).
+_RO_BAD_PATH_RX = re.compile(r"^(?:[a-z][a-z0-9_]+:|\\\\|//)", re.I)
+_RO_BAD_PARAM_RX = re.compile(r"^-(?:computername|cn|credential|session)$", re.I)
+
+
+# Title: split a command into tokens, honouring quotes
+def _ro_tokens(segment):
+    """Whitespace-separated tokens of one pipeline segment, with quoted parts
+    kept together and their quotes removed; None when a quote is left open."""
+    tokens, cur, quote, quoted = [], [], None, False
+    for ch in segment:
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in ("'", '"'):
+            quote, quoted = ch, True
+        elif ch.isspace():
+            if cur or quoted:
+                tokens.append("".join(cur))
+            cur, quoted = [], False
+        else:
+            cur.append(ch)
+    if quote:
+        return None
+    if cur or quoted:
+        tokens.append("".join(cur))
+    return tokens
+
+
+# Title: split a command into pipeline segments, honouring quotes
+def _ro_segments(command):
+    """The command's "|"-separated segments (pipes inside quotes kept)."""
+    masked = _outside_quotes(command)
+    parts, start = [], 0
+    for i, ch in enumerate(masked):
+        if ch == "|":
+            parts.append(command[start:i])
+            start = i + 1
+    parts.append(command[start:])
+    return parts
+
+
+# Title: whether one command's arguments are all plain local values
+def _ro_args_ok(args):
+    """No argument names a non-file drive, a network path or a remote
+    computer; no argument starts another command."""
+    for a in args:
+        if _RO_BAD_PATH_RX.match(a) or _RO_BAD_PARAM_RX.match(a):
+            return False
+    return True
+
+
+# Title: the tier of a native (non-cmdlet) read-only command, or ""
+def _ro_native_tier(name, args):
+    """git read subcommands = read; a known tool's version flag = plain;
+    ipconfig (no args or /all), tasklist (local), hostname/whoami = read."""
+    if name in ("git", "git.exe"):
+        if len(args) == 1 and args[0] in _RO_VERSION_FLAGS:
+            return "plain"
+        if not args or args[0].lower() not in _RO_GIT_READ:
+            return ""
+        sub, rest = args[0].lower(), args[1:]
+        if any(_RO_GIT_BAD_ARG_RX.match(a) for a in rest):
+            return ""
+        only = _RO_GIT_ONLY_ARGS.get(sub)
+        if only is not None and any(a not in only for a in rest):
+            return ""
+        return "read"
+    base = name[:-4] if name.endswith(".exe") else name
+    if base in _RO_VERSION_TOOLS and len(args) == 1 and args[0] in _RO_VERSION_FLAGS:
+        return "plain"
+    if base == "ipconfig":
+        return "read" if not args or [a.lower() for a in args] == ["/all"] else ""
+    if base == "tasklist":
+        return "" if any(a.lower() in ("/s", "/u", "/p") for a in args) else "read"
+    if base == "hostname":
+        return "" if args else "read"
+    if base == "whoami":
+        return "read"
+    return ""
+
+
+# Pure arithmetic: numbers, operators, parentheses and [math]:: functions.
+_RO_MATH_RX = re.compile(r"^(?:\[math\]::[a-z]+|[0-9\s.+\-*/%(),])+$", re.I)
+# (an allowlisted command).Property -- e.g. (Get-ChildItem x -File).Count
+_RO_PROPERTY_RX = re.compile(r"^\((?P<inner>[^()]+)\)(?:\.[a-z_]\w*)+$", re.I)
+
+
+# Title: the read-only tier of a run_command command, or ""
+def command_read_only_tier(command):
+    """"plain" (listing/metadata/version checks, arithmetic), "read" (also
+    reads file contents, git status/log/diff, processes) or "" (not on the
+    allowlist: the user is asked). The [timeout=N] prefix must already be
+    removed."""
+    raw = str(command or "").strip()
+    if not raw or len(raw) > 1000:
+        return ""
+    if _RO_MATH_RX.match(raw) and re.search(r"\d", raw):
+        return "plain"
+    prop = _RO_PROPERTY_RX.match(raw)
+    if prop:
+        return command_read_only_tier(prop.group("inner"))
+    if _RO_RAW_BAD_RX.search(raw) or _RO_BAD_VAR_RX.search(raw):
+        return ""
+    if _RO_OUTSIDE_BAD_RX.search(_outside_quotes(raw)):
+        return ""
+    tier = "plain"
+    for i, segment in enumerate(_ro_segments(raw)):
+        tokens = _ro_tokens(segment)
+        if not tokens:
+            return ""
+        name, args = tokens[0].lower(), tokens[1:]
+        if not re.match(r"^[a-z][a-z0-9.-]*$", name) or segment.lstrip()[:1] in ("'", '"'):
+            return ""
+        if not _ro_args_ok(args):
+            return ""
+        if i == 0:
+            if name in _RO_PLAIN_SOURCES:
+                continue
+            if name in _RO_READ_SOURCES:
+                tier = "read"
+                continue
+            native = _ro_native_tier(name, args)
+            if not native:
+                return ""
+            if native == "read":
+                tier = "read"
+            continue
+        if name in _RO_PLAIN_FILTERS:
+            continue
+        if name in _RO_READ_FILTERS:
+            tier = "read"
+            continue
+        return ""
+    return tier
+
+
+# Title: whether run_command must ask before running a command
+def command_needs_question(param, untrusted=False):
+    """True unless the command is on the read-only allowlist and nothing
+    mutating was found: any tier when the task is clean, only the plain tier
+    when the task has taken in outside text. A longer timeout always asks."""
+    _secs, command, _asked = command_timeout(param)
+    if command_is_mutating(command) or command_wants_long_timeout(param):
+        return True
+    tier = command_read_only_tier(command)
+    if untrusted:
+        return tier != "plain"
+    return not tier
+
+
+# ============================================================
+# FILE WRITE TARGETS
+# ============================================================
+# write_file / patch_file / patch_json / save_file_as: where a write lands.
+# Refused outright (BLOCKED, nothing written) unless the user's own request
+# names the file and then confirms: the Startup folders, system folders
+# (Windows, Program Files) and program/script files. Asked: overwriting an
+# existing file, any path outside the user's work folders (Documents,
+# Desktop, Downloads, the open project), and every write while the task has
+# taken in outside text. A new file inside a work folder runs with no question.
+FILE_WRITE_ACTIONS = ("write_file", "patch_json", "patch_file", "save_file_as")
+WRITE_EXEC_EXTS = frozenset({
+    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".lnk", ".dll",
+    # the same kind of file under another name
+    ".com", ".scr", ".pif", ".cpl", ".msi", ".hta", ".vbe", ".jse", ".wsf", ".wsh",
+    ".psm1", ".psd1", ".reg", ".url",
+})
+_STARTUP_RX = re.compile(r"[\\/]start menu[\\/]programs[\\/]startup(?:[\\/]|$)", re.I)
+WRITE_PROBLEM_TEXT = {
+    "startup": "the Startup folder (files there run when Windows starts)",
+    "system": "a Windows system folder",
+    "executable": "a program or script file",
+}
+
+
+# Title: the normalised absolute form of a path for comparisons
+def _norm_path(path):
+    p = os.path.expandvars(os.path.expanduser(str(path or "").strip().strip('"')))
+    try:
+        p = os.path.realpath(os.path.abspath(p))
+    except (OSError, ValueError):
+        p = os.path.abspath(p)
+    return os.path.normcase(p)
+
+
+# Title: whether a path is a folder or inside it
+def path_within(path, folder):
+    """True when ``path`` is ``folder`` or anything inside it."""
+    if not folder:
+        return False
+    p, f = _norm_path(path), _norm_path(folder)
+    try:
+        return os.path.commonpath([p, f]) == f
+    except ValueError:            # another drive
+        return False
+
+
+# Title: the system folders no write may go into
+def system_folders():
+    """%WINDIR% and the Program Files folders (from the environment)."""
+    out = []
+    for var in ("WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        v = os.environ.get(var)
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+# Title: why a write target is never written without the user naming it
+def write_target_problem(path):
+    """"startup", "system", "executable" or "" for a file path."""
+    p = _norm_path(path)
+    if _STARTUP_RX.search(p):
+        return "startup"
+    if any(path_within(p, f) for f in system_folders()):
+        return "system"
+    if os.path.splitext(p)[1].lower() in WRITE_EXEC_EXTS:
+        return "executable"
+    return ""
+
+
+# Title: whether the user's own request names the file being written
+def user_named_file(path, request):
+    """True when the user's request contains the target's file name (with
+    its extension), compared without case."""
+    name = os.path.basename(str(path or "").strip().strip('"').rstrip("\\/"))
+    return bool(name) and "." in name and name.lower() in str(request or "").lower()
+
+
+# Title: the path a file-write action's parameter names
+def write_target(action, parameter):
+    """The path part of a write action's parameter ("" when none)."""
+    path = str(parameter or "").split("|||", 1)[0].strip()
+    if action == "save_file_as":
+        path = path.strip('"').strip()
+    return path
+
+
+# Title: what a file write needs: run, ask (with why) or refuse (with why)
+def write_verdict(path, work_dirs=(), untrusted=False, exists=False, request=""):
+    """("refuse", problem) | ("ask", reason) | ("ok", ""). reason in
+    "startup"/"system"/"executable" (named by the user), "overwrite",
+    "untrusted", "outside"."""
+    problem = write_target_problem(path)
+    if problem:
+        return ("ask", problem) if user_named_file(path, request) else ("refuse", problem)
+    if exists:
+        return "ask", "overwrite"
+    if untrusted:
+        return "ask", "untrusted"
+    if not any(path_within(path, d) for d in (work_dirs or ()) if d):
+        return "ask", "outside"
+    return "ok", ""
+
+
+# ============================================================
+# SEND CHORDS
+# ============================================================
+# Key chords that send a message or form in common mail/chat apps and web
+# forms. Pressed with hotkey, press_key or browser_press_key, they count as a
+# send: the same confirmation as clicking Send.
+SEND_CHORDS = frozenset({
+    "ctrl+enter", "ctrl+shift+enter", "ctrl+alt+enter", "meta+enter", "alt+s",
+})
+_KEY_ALIASES = {"control": "ctrl", "ctl": "ctrl", "return": "enter", "cmd": "meta",
+                "command": "meta", "win": "meta", "super": "meta", "option": "alt"}
+
+
+# Title: a key chord in one canonical spelling
+def normalize_chord(keys):
+    """"Control+Return" -> "ctrl+enter": lower case, known aliases mapped,
+    modifiers first in a fixed order, then the other keys."""
+    parts = [_KEY_ALIASES.get(p.strip().lower(), p.strip().lower())
+             for p in re.split(r"\s*\+\s*", str(keys or "")) if p.strip()]
+    order = {"ctrl": 0, "shift": 1, "alt": 2, "meta": 3}
+    mods = sorted((p for p in parts if p in order), key=order.get)
+    rest = [p for p in parts if p not in order]
+    return "+".join(mods + rest)
+
+
+# Title: whether a key chord sends a message or form
+def is_send_chord(keys):
+    return normalize_chord(keys) in SEND_CHORDS
+
+
+# Title: the verb of a routine action's parameter (save / list / run / None)
+def routine_verb(parameter):
+    from .memory import parse_routine_command
+
+    try:
+        return parse_routine_command(parameter)[0]
+    except Exception:
+        return None
 
 
 CLICK_FAMILY = ("uia_click", "click_on_text", "click_nth", "click_coords")
@@ -1153,31 +1521,43 @@ class ToolRegistry:
         return self.get(name).fallback_tools
 
     def is_destructive(self, action, parameter="", resolve_path=None, enter_safe=False,
-                       dialog_key_safe=False):
+                       dialog_key_safe=False, untrusted=False, work_dirs=None, request=""):
         """Single source of truth for the confirmation gate. Mirrors (and
         can replace) AgentLoop._is_destructive. enter_safe: press_key Enter
         goes to an app this phase opened, in front, outside the
         browser/messaging/mail/terminal categories (Api.enter_target_is_safe).
         dialog_key_safe: press_key Enter/Delete inside the file dialog this
-        phase's own dialog key opened (AgentLoop._own_dialog_key)."""
+        phase's own dialog key opened (AgentLoop._own_dialog_key).
+        untrusted: the task has taken in outside text (config UNTRUSTED
+        CONTEXT FLAG). work_dirs: the user's work folders for file writes
+        (None = only overwriting asks, the older rule, for callers that do
+        not know them). request: the user's own request (a risky write target
+        it names asks instead of being refused)."""
         if action == "run_command":
-            # A longer timeout than the default is asked about too.
-            _secs, command, _asked = command_timeout(parameter)
-            return command_is_mutating(command) or command_wants_long_timeout(parameter)
-        if action in ("write_file", "patch_json", "patch_file", "save_file_as"):
-            # Writing a NEW file is harmless; silently replacing an existing
-            # one is not, and nothing else in the system checks this.
+            # Read-only allowlist; anything else asks (RUN_COMMAND READ-ONLY ALLOWLIST).
+            return command_needs_question(parameter, untrusted=untrusted)
+        if action in FILE_WRITE_ACTIONS:
             try:
-                path = str(parameter or "").split("|||", 1)[0].strip()
-                if action == "save_file_as":
-                    path = path.strip('"').strip()
+                path = write_target(action, parameter)
                 if not path:
                     return False
                 if callable(resolve_path):
                     path = resolve_path(path)
-                return os.path.exists(os.path.expandvars(os.path.expanduser(path)))
+                exists = os.path.exists(os.path.expandvars(os.path.expanduser(path)))
+                if work_dirs is None:
+                    # Older rule: a new file is harmless, replacing one asks.
+                    return exists or bool(untrusted) or bool(write_target_problem(path))
+                return write_verdict(path, work_dirs, untrusted, exists, request)[0] != "ok"
             except Exception:
-                return False
+                return True
+        if action in ("remember", "routine"):
+            # remember: asks only while the task has taken in outside text;
+            # routine: every save asks (Api._routine_save_preview words it).
+            if action == "remember":
+                return bool(untrusted)
+            return routine_verb(parameter) == "save"
+        if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(parameter):
+            return True
         normalized_key = "+".join(
             p.strip().lower() for p in str(parameter or "").split("+") if p.strip()
         )
@@ -1203,7 +1583,8 @@ class ToolRegistry:
         return self.get(action).destructive
 
     def requires_confirmation(self, action, parameter="", resolve_path=None, enter_safe=False,
-                              dialog_key_safe=False):
+                              dialog_key_safe=False, untrusted=False, work_dirs=None,
+                              request=""):
         """Whether AgentLoop must ask before running this action.
 
         Most confirmation-worthy operations are destructive dynamically (for
@@ -1214,7 +1595,8 @@ class ToolRegistry:
         spec = self.get(action)
         return spec.requires_confirmation or self.is_destructive(
             action, parameter, resolve_path=resolve_path, enter_safe=enter_safe,
-            dialog_key_safe=dialog_key_safe,
+            dialog_key_safe=dialog_key_safe, untrusted=untrusted, work_dirs=work_dirs,
+            request=request,
         )
 
     # -- Learned reliability (design doc #7: statistics, not ML) -------------

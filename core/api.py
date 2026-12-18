@@ -641,6 +641,30 @@ class BrowserActionsMixin:
         """The user's Downloads folder (registry shell folder, OneDrive-aware)."""
         return self._resolve_path_placeholders("{downloads}")
 
+    # Title: the user's work folders, where a new file needs no question
+    def _work_folders(self):
+        """Documents, Desktop and Downloads (registry shell folders,
+        OneDrive-aware), the open project folder and MISTAI_WORK_FOLDERS
+        extras (tools FILE WRITE TARGETS)."""
+        out = []
+        for ph in ("{documents}", "{desktop}", "{downloads}"):
+            try:
+                p = self._resolve_path_placeholders(ph)
+            except Exception:
+                p = ""
+            if p and p != ph:
+                out.append(p)
+        root = getattr(getattr(self, "workspace", None), "project_root", None)
+        if isinstance(root, str) and root:
+            out.append(root)
+        # Extra work folders: MISTAI_WORK_FOLDERS, ";"-separated absolute
+        # paths, read at call time (the scenario harness adds its temp folder).
+        for extra in os.environ.get("MISTAI_WORK_FOLDERS", "").split(";"):
+            extra = extra.strip().strip('"')
+            if extra and os.path.isabs(extra):
+                out.append(extra)
+        return out
+
     def _save_download_text(self, named=True):
         """Save the download the last browser_click/browser_navigate started
         into Downloads (numbered, never overwriting) and say where. Only
@@ -1126,6 +1150,31 @@ class SystemActionsMixin:
     def remember_fact(self, fact, category="general", importance=1):
         self.memory.remember_fact(fact, category=category, importance=importance)
         return {"success": True, "stored": fact}
+
+    # Title: the remember action: one line of at most FACT_MAX_CHARS, with where it came from
+    def _act_remember(self, param):
+        """Store one fact (spaces collapsed to one line). Over FACT_MAX_CHARS
+        or empty = nothing saved. Saved while the task has taken in outside
+        text (the agent asked first) = source "outside", else "user". Logs
+        the id-free source label and the length only."""
+        fact = " ".join(str(param or "").split())
+        if not fact:
+            self.last_result_text = "NOT SAVED: the fact is empty."
+            return False
+        if len(fact) > FACT_MAX_CHARS:
+            print(f"[Memory] fact not saved (too long, {len(fact)} chars)")
+            self.last_result_text = (f"NOT SAVED: a fact is one line of at most {FACT_MAX_CHARS} "
+                                     "characters. Save a shorter fact.")
+            return False
+        source = "outside" if config.task_untrusted(self) else "user"
+        try:
+            self.memory.remember_fact(fact, source=source)
+        except TypeError:                     # a stand-in memory without sources
+            self.memory.remember_fact(fact)
+        print(f"[Memory] fact remembered (source {source}, {len(fact)} chars)")
+        self.last_result_text = f"Remembered: {fact}"
+        self.speak_narration(self.last_result_text)
+        return True
 
     def recall_facts(self, query=None, category=None):
         """The user's saved facts; when none match a query, MistAI's facts
@@ -2818,6 +2867,31 @@ class InitiativeActionsMixin:
                     return True
         return False
 
+    # Title: what a routine save would store, for its confirmation question
+    def _routine_save_preview(self, param):
+        """{name, steps, first, exists} for a routine save the action would
+        accept, else None (not a save, or a save it refuses: no question is
+        asked and the refusal says why). Reads only; logs nothing."""
+        from .config import injection_flags
+        from .memory import clean_routine, parse_routine_command, split_routine_save
+
+        verb, rest = parse_routine_command(param)
+        parsed = split_routine_save(rest) if verb == "save" else None
+        if not parsed:
+            return None
+        name, triggers, steps, form = parsed
+        if form == "short" and self._routine_short_form_doubtful(name, steps):
+            return None
+        if injection_flags(f"{name}\n{triggers}\n{steps}") or "contains instruction-like" in steps:
+            return None
+        rec, error = clean_routine(name, triggers, steps)
+        if error or self._routine_clash(rec):
+            return None
+        exists = any(str(r.get("name", "")).lower() == rec["name"].lower()
+                     for r in self._routines())
+        return {"name": rec["name"], "steps": len(rec["lines"]),
+                "first": rec["lines"][0] if rec["lines"] else "", "exists": exists}
+
     def _routine_refused(self, label):
         print(f"[Routine] refused ({label})")
         self.last_result_text = f"Routine not saved: {ROUTINE_REFUSALS.get(label, label)}."
@@ -4116,6 +4190,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         # The shared context store: the last answer and its items (agent.py
         # CONTEXT STORE), read by the router and the agent alike.
         self.last_result = LastResult()
+        # The per-task "outside text entered" flag (config UNTRUSTED CONTEXT
+        # FLAG): set by AgentLoop, cleared by PlanRunner when a task ends.
+        # Private, so the page's JS bridge never reaches it.
+        self._untrusted = config.UntrustedContext()
 
         # -- Event-driven core: bus, workspace, tasks, tools, executor --------
         self.bus = EventBus()
@@ -7139,10 +7217,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 self.speak_narration(self.last_result_text)
                 return True
             elif action == "remember":
-                self.remember_fact(param)
-                self.last_result_text = f"Remembered: {param}"
-                self.speak_narration(self.last_result_text)
-                return True
+                return self._act_remember(param)
             elif action == "recall":
                 facts = self.recall_facts(query=param)
                 self.last_result_text = (
@@ -10452,11 +10527,19 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         "not-found": "That fact is no longer saved.",
     }
 
-    # The user's facts for the popup: [{id, text, saved}] newest first
+    # The user's facts for the popup: [{id, text, saved, outside}] newest first
     def _fact_items(self):
+        """outside: the fact was saved from outside text (memory FACT
+        SOURCES); the popup tags it so the user can find and delete it."""
+        get_outside = getattr(self.memory, "outside_fact_ids", None)
+        try:
+            outside = get_outside() if callable(get_outside) else set()
+        except Exception:
+            outside = set()
         out = []
         for rid, content, _cat, stamp in self.memory.list_user_facts():
-            out.append({"id": int(rid), "text": str(content or ""), "saved": str(stamp or "")[:10]})
+            out.append({"id": int(rid), "text": str(content or ""), "saved": str(stamp or "")[:10],
+                        "outside": int(rid) in outside})
         return out
 
     # Settings/sidebar: every saved fact and the count the tile shows

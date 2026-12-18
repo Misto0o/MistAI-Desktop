@@ -74,6 +74,7 @@ from . import planner, live_state as events
 from .floating_orb import signal_scope, orb_signal, task_finished
 from .tts import call_speech
 from .config import (
+    clear_untrusted,
     describe_api_error,
     PROVIDERS,
     SERVER_RETRY_BACKOFF_S,
@@ -767,6 +768,7 @@ class PlanRunner:
         # The orb's started / finished signals, for every task: one-node
         # plans skip _drive and its task events (no TaskRecord), not these.
         orb_signal(self.api, "started")
+        clear_untrusted(self.api)       # a new task starts clean (UNTRUSTED CONTEXT FLAG)
         result = None
         try:
             result = self._run_goal(goal, model, gender, input_mode, on_step)
@@ -774,6 +776,7 @@ class PlanRunner:
             return result
         finally:
             task_finished(self.api, result)
+            clear_untrusted(self.api)
 
     def _run_goal(self, goal, model, gender, input_mode, on_step):
         plan, name = make_plan(self.api, goal, model)
@@ -787,6 +790,7 @@ class PlanRunner:
 
     def resume(self, record, model, gender, input_mode, on_step):
         orb_signal(self.api, "started")
+        clear_untrusted(self.api)
         result = None
         try:
             result = self._resume(record, model, gender, input_mode, on_step)
@@ -794,6 +798,7 @@ class PlanRunner:
             return result
         finally:
             task_finished(self.api, result)
+            clear_untrusted(self.api)
 
     def _resume(self, record, model, gender, input_mode, on_step):
         plan = Plan.from_dict(record.plan)
