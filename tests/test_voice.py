@@ -92,6 +92,7 @@
 #   85. SPEECH SANITIZER TESTS
 #   86. SPEECH VERBOSITY TESTS
 #   87. VOICE PICKER
+#   88. NARRATION STREAM LIFECYCLE TESTS
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -2546,20 +2547,101 @@ def _level_tts():
 
 
 class _FakeSd:
-    """sounddevice stand-in: records play() and lets wait() look at the level."""
+    """sounddevice stand-in: records each owned stream's samples and, while
+    the line plays (once _play is set), looks at the level, then ends it."""
 
     def __init__(self, engine, at):
         self.engine, self.at, self.played, self.seen = engine, at, [], []
+        self.sd = _strict_sd(on_start=self._started)
+        self.OutputStream, self.CallbackAbort = self.sd.OutputStream, self.sd.CallbackAbort
 
-    def play(self, data, rate):
-        self.played.append((data, rate))
+    def _started(self, stream):
+        self.played.append((stream.data, stream.samplerate))
 
-    def wait(self):
-        started = self.engine._play[1]
-        self.seen = [self.engine.level(now=started + t) for t in self.at]
+        def _pa_thread():
+            deadline = time.monotonic() + 5
+            while self.engine._play is None and time.monotonic() < deadline:
+                time.sleep(0.001)
+            started = self.engine._play[1]
+            self.seen = [self.engine.level(now=started + t) for t in self.at]
+            stream.finish()
 
-    def stop(self, ignore_errors=True):
+        _REAL_THREAD(target=_pa_thread, daemon=True).start()
+
+
+_REAL_THREAD = threading.Thread
+
+
+# A strict sounddevice OutputStream stand-in: records calls, flags misuse
+class _StrictStream:
+    """Raises (and records in ``violations``) on a second close, on abort or
+    close from a thread other than the one that opened it, and on any call
+    after close. ``finish()`` plays PortAudio's thread ending the audio."""
+
+    def __init__(self, owner_sd, samplerate=None, channels=None, dtype=None, callback=None,
+                 finished_callback=None, **kw):
+        self.sd, self.samplerate, self.channels, self.dtype = owner_sd, samplerate, channels, dtype
+        self.callback, self.finished_callback, self.kw = callback, finished_callback, kw
+        self.data = getattr(getattr(callback, "__self__", None), "data", None)
+        self.owner = threading.get_ident()
+        self.calls, self.closed, self._finished = [], False, False
+        self._lock = threading.Lock()
+
+    def _check(self, name):
+        bad = None
+        if self.closed:
+            bad = f"{name} after close"
+        elif name in ("abort", "close") and threading.get_ident() != self.owner:
+            bad = f"{name} from a thread that is not the owner"
+        with self._lock:
+            self.calls.append(name)
+            self.sd.timeline.append((name, id(self)))
+        if bad:
+            self.sd.violations.append(bad)
+            raise AssertionError(bad)
+
+    def _fire_finished(self):
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+        if self.finished_callback:
+            self.finished_callback()
+
+    def start(self):
+        self._check("start")
+        if self.sd.on_start:
+            self.sd.on_start(self)
+
+    def finish(self):
+        self._fire_finished()
+
+    def abort(self, ignore_errors=True):
+        self._check("abort")
+        self._fire_finished()
+
+    def close(self, ignore_errors=True):
+        self._check("close")
+        self.closed = True
+        self._fire_finished()
+
+
+# A sounddevice module stand-in with only OutputStream (no play/wait/stop)
+def _strict_sd(on_start=None):
+    class CallbackAbort(Exception):
         pass
+
+    sd = SimpleNamespace(streams=[], violations=[], timeline=[], on_start=on_start,
+                         CallbackAbort=CallbackAbort)
+
+    def _open(**kw):
+        s = _StrictStream(sd, **kw)
+        sd.streams.append(s)
+        sd.timeline.append(("open", id(s)))
+        return s
+
+    sd.OutputStream = _open
+    return sd
 
 
 # ============================================================
@@ -2699,6 +2781,7 @@ def test_neural_playback_is_unchanged_and_exposes_its_level(monkeypatch):
     assert sd.seen == [0.0, 1.0]                               # quiet, then the loud half
     assert t._play is None and t.level() == 0.0                # over: nothing plays
     assert not t._sounddevice_playing.is_set()
+    assert sd.sd.streams[0].calls == ["start", "close"] and not sd.sd.violations
 
 
 def test_the_fallback_voice_has_no_level_while_it_speaks():
@@ -3974,9 +4057,11 @@ def test_cut_narration_stops_the_narration_now_playing_only(monkeypatch):
     t.say("Earlier answer")
     t._current_narration = True                            # narration is being spoken
     t._sounddevice_playing.set()
+    pb = t._playback = tts_mod._Playback([0.0, 0.0], 1000)  # its owned stream
     assert t.cut_narration() == 1
     assert t._generation == 1 and list(t._q.queue) == [(1, "Earlier answer")]  # re-stamped
-    assert stops == [1]
+    # Only a signal: the TTS thread aborts and closes; never sounddevice's stop().
+    assert pb.cut and pb.wake.is_set() and stops == []
 
 
 def test_the_worker_skips_narration_cut_while_it_was_being_dequeued(monkeypatch):
@@ -4470,7 +4555,10 @@ def test_api_speak_says_nothing_when_nothing_is_speakable(monkeypatch):
 _SAN_ROOT = _SanPath(__file__).resolve().parent.parent
 # (file, function) pairs allowed to hand text to a voice engine directly.
 _SAN_ENGINE_CALLERS = {("core/tts.py", "_synth"), ("core/tts.py", "_fallback"),
-                       ("core/api.py", "speak"), ("core/api.py", "speak_narration")}
+                       ("core/api.py", "speak"), ("core/api.py", "speak_narration"),
+                       # the crash soak calls NeuralTTS.say/say_narration, which clean
+                       ("tools/soak_tts_streams.py", "speaker"),
+                       ("tools/soak_tts_streams.py", "confirmer")}
 _SAN_ENGINE_ATTRS = {"say", "say_narration", "runAndWait", "Communicate", "speak_text"}
 
 
@@ -4913,7 +5001,7 @@ def _picker_tts(monkeypatch, refuse=()):
     monkeypatch.setattr(tts_mod, "edge_tts", SimpleNamespace(Communicate=_Comm), raising=False)
     monkeypatch.setattr(tts_mod, "sf", SimpleNamespace(read=lambda *_a, **_k: ([0.0], 1000)),
                         raising=False)
-    monkeypatch.setattr(tts_mod, "sd", SimpleNamespace(play=lambda *_a: None, wait=lambda: None))
+    monkeypatch.setattr(tts_mod, "sd", _strict_sd(on_start=lambda s: s.finish()))
     monkeypatch.setattr(tts_mod, "rms_envelope", lambda *_a: ())
     t = NeuralTTS.__new__(NeuralTTS)
     t._cv, t._generation, t._gender = threading.Condition(), 0, "none"
@@ -5276,3 +5364,281 @@ const type = (t) => { box.value = t; box.fire('input'); };
     assert sets == [["set", "en-GB-OliverNeural", None, None], ["set", "", None, None]]
     # A reply with the English-only list (all_languages false) keeps every language.
     assert "if(s.all_languages||!voiceAll.length)voiceAll=s.voices;" in _voice_picker_js()
+
+
+# ============================================================
+# NARRATION STREAM LIFECYCLE TESTS
+# ============================================================
+# core/tts.py PLAYBACK STREAM LIFECYCLE: each line plays on its own
+# OutputStream, opened, aborted and closed by the TTS worker thread only,
+# exactly once, under one lock; cut_narration/interrupt from any thread only
+# mark the line cut and wake it. _strict_sd's stream raises (and records) on
+# a second close, a close/abort from another thread, or a call after close.
+# (Crash 2026-12-18: a confirmation's cut_narration called sd.stop() while
+# the TTS thread's sd.wait() closed the same stream: 0xC0000374.)
+# The real-PortAudio soak (tools/soak_tts_streams.py) runs here only with
+# MISTAI_SOAK=1 (30 s); its verdict rules are tested always.
+
+
+# Wait until cond() is true (real time, short polls); False on timeout
+def _until(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.001)
+    return bool(cond())
+
+
+# A NeuralTTS shell whose worker plays silence through a strict fake stream
+def _stream_engine(monkeypatch, on_start=None):
+    import numpy as np
+    from queue import Queue
+
+    monkeypatch.delenv("MISTAI_BISECT_NO_CUT_STOP", raising=False)
+    sd = _strict_sd(on_start=on_start)
+    monkeypatch.setattr(tts_mod, "sd", sd)
+    monkeypatch.setattr(tts_mod, "rms_envelope", lambda *_a: ())
+    t = tts_mod.NeuralTTS.__new__(tts_mod.NeuralTTS)
+    t._q, t._cv, t._outstanding, t.finished_at = Queue(), threading.Condition(), 0, None
+    t._generation, t._seq, t._narration_cut_seq, t._current_narration = 0, 0, 0, False
+    t._sounddevice_playing, t._engine, t._fallback_speaking = threading.Event(), None, False
+    t._play = None
+    silence = np.zeros(400, dtype="float32")
+    t._speak_one = lambda gen, text: t._play_audio(silence, 1000, gen)
+    worker = _REAL_THREAD(target=t._worker, daemon=True)
+    worker.start()
+    return t, sd, worker
+
+
+def _playing(t, sd, n=1):
+    return _until(lambda: len(sd.streams) >= n and t._playback is not None
+                  and t._playback.stream is sd.streams[n - 1])
+
+
+def _stream_is_clean(t, sd, worker):
+    assert not sd.violations
+    for s in sd.streams:
+        assert s.calls.count("close") == 1 and s.calls.count("abort") <= 1
+        assert s.owner == worker.ident                 # opened on the TTS thread
+    assert t._playback is None and t._stream_idle.is_set()
+
+
+def test_a_cut_while_playing_aborts_and_closes_once_on_the_tts_thread(monkeypatch):
+    t, sd, worker = _stream_engine(monkeypatch)        # plays until cut
+    t.say_narration("On it.")
+    assert _playing(t, sd)
+    assert t.cut_narration() == 1
+    assert t.wait_until_done(5)
+    assert sd.streams[0].calls == ["start", "abort", "close"]
+    _stream_is_clean(t, sd, worker)
+
+
+def test_a_cut_twice_in_a_row_aborts_once(monkeypatch):
+    t, sd, worker = _stream_engine(monkeypatch)
+    t.say_narration("On it.")
+    assert _playing(t, sd)
+    t.cut_narration()
+    t.cut_narration()
+    t.interrupt()
+    assert t.wait_until_done(5)
+    assert sd.streams[0].calls == ["start", "abort", "close"]
+    _stream_is_clean(t, sd, worker)
+
+
+def test_a_cut_after_the_line_finished_is_a_no_op(monkeypatch):
+    t, sd, worker = _stream_engine(monkeypatch, on_start=lambda s: s.finish())
+    t.say_narration("On it.")
+    assert t.wait_until_done(5)
+    assert t.cut_narration() == 0
+    t.interrupt()
+    assert sd.streams[0].calls == ["start", "close"]   # ended by itself: no abort
+    _stream_is_clean(t, sd, worker)
+
+
+def test_a_cut_from_two_threads_at_once_aborts_and_closes_once(monkeypatch):
+    t, sd, worker = _stream_engine(monkeypatch)
+    t.say_narration("On it.")
+    assert _playing(t, sd)
+    gate = threading.Barrier(2)
+
+    def _cut(fn):
+        gate.wait()
+        fn()
+
+    threads = [_REAL_THREAD(target=_cut, args=(t.cut_narration,)),
+               _REAL_THREAD(target=_cut, args=(t.interrupt,))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(5)
+    assert t.wait_until_done(5)
+    assert sd.streams[0].calls == ["start", "abort", "close"]
+    _stream_is_clean(t, sd, worker)
+
+
+def test_a_confirmation_right_after_a_cut_opens_only_after_the_close(monkeypatch):
+    def _start(stream):
+        if len(stream.sd.streams) > 1:                 # the confirmation plays out
+            _REAL_THREAD(target=lambda: (time.sleep(0.01), stream.finish()),
+                         daemon=True).start()
+
+    t, sd, worker = _stream_engine(monkeypatch, on_start=_start)
+    t.say_narration("On it.")
+    assert _playing(t, sd)
+    t.cut_narration()                                  # what Api.speak() does ...
+    t.say("Run this command?")                         # ... then the confirmation
+    assert t.wait_until_done(5)
+    assert len(sd.streams) == 2
+    first, second = sd.streams
+    assert first.calls == ["start", "abort", "close"] and second.calls == ["start", "close"]
+    order = sd.timeline
+    assert order.index(("close", id(first))) < order.index(("open", id(second)))
+    _stream_is_clean(t, sd, worker)
+
+
+def test_two_hundred_rapid_start_and_cut_cycles_stay_clean(monkeypatch):
+    import random
+
+    rng = random.Random(7)
+    final = []
+
+    def _start(stream):
+        if final:
+            stream.finish()                            # the last line plays out
+        elif rng.random() < 0.5:                         # half end by themselves, racing the cut
+            delay = rng.random() * 0.002
+            _REAL_THREAD(target=lambda: (time.sleep(delay), stream.finish()),
+                         daemon=True).start()
+
+    t, sd, worker = _stream_engine(monkeypatch, on_start=_start)
+    for i in range(200):
+        t.say_narration("Still working.")
+        _until(lambda: getattr(t, "_playback", None) is not None or not t.speaking,
+               timeout=0.2)
+        if i % 3 == 0:
+            t.interrupt()
+        else:
+            t.cut_narration()
+    final.append(1)
+    t.say("Done.")
+    assert t.wait_until_done(10)
+    assert sd.streams and not t.speaking
+    _stream_is_clean(t, sd, worker)
+
+
+def test_the_bisect_switch_drops_queued_narration_but_lets_the_playing_line_finish(
+        monkeypatch):
+    t, sd, worker = _stream_engine(monkeypatch)
+    t.say_narration("On it.")
+    assert _playing(t, sd)
+    t.say_narration("Navigating to the page")
+    monkeypatch.setenv("MISTAI_BISECT_NO_CUT_STOP", "1")
+    assert t.cut_narration() == 1                      # only the queued line
+    assert sd.streams[0].calls == ["start"]            # still playing
+    sd.streams[0].finish()
+    assert t.wait_until_done(5)
+    assert len(sd.streams) == 1 and sd.streams[0].calls == ["start", "close"]
+    _stream_is_clean(t, sd, worker)
+
+
+def test_bisect_switch_reads_the_environment_at_call_time(monkeypatch):
+    monkeypatch.delenv("MISTAI_BISECT_NO_CUT_STOP", raising=False)
+    assert tts_mod.bisect_no_cut_stop() is False
+    for value, want in (("1", True), ("on", True), ("0", False), ("", False)):
+        monkeypatch.setenv("MISTAI_BISECT_NO_CUT_STOP", value)
+        assert tts_mod.bisect_no_cut_stop() is want
+
+
+def test_a_new_stream_waits_briefly_for_the_previous_close(monkeypatch, capsys):
+    t = tts_mod.NeuralTTS.__new__(tts_mod.NeuralTTS)
+    _lock, idle = t._stream_state()
+    idle.clear()                                       # a close still running
+    assert t._wait_stream_idle(timeout=0.05) is False
+    assert "[TTS] previous playback still closing after 0.1s" in capsys.readouterr().out
+    _REAL_THREAD(target=lambda: (time.sleep(0.02), idle.set()), daemon=True).start()
+    assert t._wait_stream_idle(timeout=2) is True
+
+
+def test_a_stream_that_fails_to_start_is_closed_once_and_the_error_raised(monkeypatch):
+    def _boom(stream):
+        raise OSError("device gone")
+
+    sd = _strict_sd(on_start=_boom)
+    monkeypatch.setattr(tts_mod, "sd", sd)
+    t = tts_mod.NeuralTTS.__new__(tts_mod.NeuralTTS)
+    t._cv, t._generation, t._play = threading.Condition(), 0, None
+    t._sounddevice_playing = threading.Event()
+    with pytest.raises(OSError):
+        t._play_audio([0.0, 0.0], 1000, 0)
+    assert sd.streams[0].calls == ["start", "close"] and not sd.violations
+    assert t._playback is None and t._stream_idle.is_set()
+
+
+def test_the_playback_callback_copies_blocks_then_ends_like_sd_play(monkeypatch):
+    import numpy as np
+
+    sd = _strict_sd()
+    monkeypatch.setattr(tts_mod, "sd", sd)
+    pb = tts_mod._Playback(np.arange(1, 6, dtype="float32"), 1000)
+    out = np.full((3, 1), 9.0, dtype="float32")
+    pb.callback(out, 3, None, None)
+    assert out[:, 0].tolist() == [1.0, 2.0, 3.0]
+    pb.callback(out, 3, None, None)
+    assert out[:, 0].tolist() == [4.0, 5.0, 0.0]        # the rest padded with silence
+    with pytest.raises(sd.CallbackAbort):
+        pb.callback(out, 3, None, None)
+    assert out[:, 0].tolist() == [0.0, 0.0, 0.0]
+    stereo = tts_mod._Playback(np.zeros((4, 2), dtype="float64"), 1000)
+    assert stereo._frames.shape == (4, 2) and stereo._frames.dtype == np.float32
+
+
+def test_tts_never_uses_sounddevices_global_play_wait_or_stop():
+    import inspect
+
+    src = inspect.getsource(tts_mod)
+    for call in ("sd.play(", "sd.wait(", "sd.stop("):
+        assert call not in src
+
+
+# tools/soak_tts_streams.py loaded by path (tools/ is not a package)
+def _soak_module():
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "soak_tts_streams.py")
+    spec = importlib.util.spec_from_file_location("_mist_soak_tts_streams", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_soak_verdict_names_the_crash_a_hang_and_a_grown_crash_log():
+    soak = _soak_module()
+    good = {"dropped": 0, "errors": 0, "drained": True, "stream_left_open": False,
+            "threads_stuck": 0}
+    assert soak.verdict(0, False, good, False) == (True, "ok")
+    # Windows reports the DWORD 0xC0000374; a signed -1073740940 is the same crash.
+    for code in (0xC0000374, -1073740940):
+        assert soak.verdict(code, False, None, False) == (
+            False, "crash: heap corruption (0xC0000374)")
+    assert soak.verdict(None, True, None, False)[1].startswith("hang")
+    assert soak.verdict(1, False, good, False) == (False, "exit code 0x00000001")
+    assert soak.verdict(0, False, good, True) == (False, "the real crash.log grew")
+    assert soak.verdict(0, False, None, False) == (False, "no stats line from the child")
+    assert soak.verdict(0, False, dict(good, dropped=2, drained=False), False) == (
+        False, "dropped lines, not drained")
+    assert soak.tts_label_counts("[TTS] Utterance dropped (X)\n[TTS] Utterance dropped (Y)\n"
+                                 "other\n") == {"Utterance dropped": 2}
+
+
+@pytest.mark.skipif(os.environ.get("MISTAI_SOAK", "").strip() != "1",
+                    reason="real PortAudio crash soak (30 s); set MISTAI_SOAK=1")
+def test_real_speech_streams_survive_a_30s_cut_and_interrupt_soak():
+    # A child process plays silence on real PortAudio while threads cut,
+    # interrupt and start confirmation lines (tools/soak_tts_streams.py).
+    soak = _soak_module()
+    r = soak.run_soak(30)
+    assert r["ok"], soak.summary_line(r)
+    assert r["stats"]["spoken"] > 0 and r["stats"]["cuts"] > 0
+    assert r["stats"]["interrupts"] > 0 and r["stats"]["sd_stop_calls"] == 0

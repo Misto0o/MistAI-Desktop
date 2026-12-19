@@ -89,6 +89,7 @@
 #   82. WELCOME HOME NOTE PANEL
 #   83. WELCOME HOME NOTE PANEL TESTS
 #   84. SUBTITLES PANEL
+#   85. WIN32 TYPED CALLS
 # ============================================================
 
 """The floating orb: window, states, layout geometry, motion and panels."""
@@ -5139,3 +5140,41 @@ def test_chat_step_labels_are_the_orbs_and_never_a_parameter():
     assert op.chat_step_label(api, "refused") == "Skipped a step"
     assert op.chat_step_label(api, "something_new") == "Working"
     assert op.chat_step_label(SimpleNamespace(), "type_text") == "Working"   # never raises
+
+
+# ============================================================
+# WIN32 TYPED CALLS
+# ============================================================
+# GetDpiForMonitor and SHQueryUserNotificationState go through typed
+# functions on a private WinDLL: the HMONITOR is pointer-sized (never cut to
+# a 32-bit int) and the shared ctypes.windll keeps its own prototypes. The
+# calls below only query (an invalid monitor handle, the notification state).
+
+_WIN = pytest.mark.skipif(sys.platform != "win32", reason="Win32 only")
+
+
+@_WIN
+def test_get_dpi_for_monitor_takes_a_pointer_sized_handle():
+    import ctypes
+    from ctypes import wintypes
+
+    w = fo.Win32()
+    assert w.monitor_scale(0x7FFF12345678) == 1.0        # invalid handle: fallback, no raise
+    fn = w._typed_fns["GetDpiForMonitor"]
+    assert fn.argtypes[0] is wintypes.HMONITOR and fn.restype is ctypes.c_long
+    x, y = ctypes.c_uint(), ctypes.c_uint()
+    # A 64-bit value reaches Windows whole (an untyped int raised ArgumentError).
+    assert fn(0x7FFF12345678, 0, ctypes.byref(x), ctypes.byref(y)) != 0
+    assert w._typed("shcore", "GetDpiForMonitor", [], None) is fn   # typed once, cached
+
+
+@_WIN
+def test_notification_state_is_typed_and_returns_a_state_or_none():
+    import ctypes
+
+    w = fo.Win32()
+    state = w.notification_state()
+    assert state is None or isinstance(state, int)
+    fn = w._typed_fns["SHQueryUserNotificationState"]
+    assert fn.restype is ctypes.c_long and len(fn.argtypes) == 1
+    assert getattr(ctypes.windll.shell32.SHQueryUserNotificationState, "argtypes", None) is None

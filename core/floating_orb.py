@@ -1479,11 +1479,23 @@ class Win32:
         except Exception:
             return None
 
+    # A typed function from a private WinDLL (the shared ctypes.windll untouched)
+    def _typed(self, dll, name, argtypes, restype):
+        cache = self.__dict__.setdefault("_typed_fns", {})
+        fn = cache.get(name)
+        if fn is None:
+            fn = getattr(ctypes.WinDLL(dll), name)
+            fn.argtypes, fn.restype = argtypes, restype
+            cache[name] = fn
+        return fn
+
     def notification_state(self):
         """SHQueryUserNotificationState (QUNS_*), or None when unknown."""
         try:
             v = ctypes.c_int(0)
-            if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(v)) == 0:
+            fn = self._typed("shell32", "SHQueryUserNotificationState",
+                             [ctypes.POINTER(ctypes.c_int)], ctypes.c_long)
+            if fn(ctypes.byref(v)) == 0:
                 return v.value
         except Exception:
             pass
@@ -1502,9 +1514,13 @@ class Win32:
         """Effective DPI / 96 of ``monitor`` (GetDpiForMonitor), else of the
         window (GetDpiForWindow), else 1.0. A DPI-unaware process gets 96."""
         try:
+            from ctypes import wintypes
+
             x, y = ctypes.c_uint(), ctypes.c_uint()
-            if ctypes.windll.shcore.GetDpiForMonitor(int(monitor), 0, ctypes.byref(x),
-                                                     ctypes.byref(y)) == 0 and x.value:
+            fn = self._typed("shcore", "GetDpiForMonitor",
+                             [wintypes.HMONITOR, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+                              ctypes.POINTER(ctypes.c_uint)], ctypes.c_long)
+            if fn(int(monitor), 0, ctypes.byref(x), ctypes.byref(y)) == 0 and x.value:
                 return x.value / 96.0
         except Exception:
             pass

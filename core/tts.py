@@ -129,6 +129,75 @@ def rms_envelope(data, samplerate, hz=ENVELOPE_HZ):
 # ============================================================
 # NEURAL SPEECH
 # ============================================================
+#
+# PLAYBACK STREAM LIFECYCLE. Each edge-tts line plays through its OWN
+# sounddevice OutputStream (_Playback), never sounddevice's process-global
+# play()/wait()/stop(): those closed one PortAudio stream from two threads
+# at once (a cut's stop() + the TTS thread's wait(); Pa_CloseStream drops
+# the GIL), a heap corruption (0xC0000374) during a spoken confirmation.
+# Rules: only the TTS worker thread opens, aborts and closes a stream, under
+# NeuralTTS._stream_lock, exactly once; another thread (cut_narration,
+# interrupt) only marks the playback cut and sets its wake event; a cut with
+# nothing playing does nothing; a new stream waits up to STREAM_IDLE_WAIT_S
+# for the previous one to be closed. MISTAI_BISECT_NO_CUT_STOP=1 (diagnostic,
+# read at call time): cut_narration still drops queued narration but lets a
+# playing line finish.
+
+STREAM_IDLE_WAIT_S = 1.0
+
+
+# MISTAI_BISECT_NO_CUT_STOP: narration is never stopped mid-play (bisect only)
+def bisect_no_cut_stop():
+    import os
+
+    return os.environ.get("MISTAI_BISECT_NO_CUT_STOP", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+# One line's owned output stream: opened, aborted and closed by one thread
+class _Playback:
+    """The decoded samples of one line on their own OutputStream (the same
+    stream sounddevice's play() would open: samplerate, channels from the data, its
+    dtype, no priming). ``wake`` is set when the audio has finished or the
+    playback was cut; the owner then calls close() once."""
+
+    def __init__(self, data, samplerate):
+        import numpy as np
+
+        self.data, self.samplerate = data, samplerate
+        a = np.asarray(data)
+        if a.dtype == np.float64:
+            a = a.astype("float32")          # what sounddevice's play() does too
+        self._frames = a if a.ndim >= 2 else a.reshape(-1, 1)   # mono = one column
+        self.pos = 0
+        self.wake = threading.Event()
+        self.cut = False
+        self.closed = False
+        self.stream = None
+
+    # The PortAudio callback: copy the next block, then end (sd.play's own rule)
+    def callback(self, outdata, frames, time_info, status):
+        n = max(0, min(len(self._frames) - self.pos, len(outdata)))
+        if n:
+            outdata[:n] = self._frames[self.pos:self.pos + n]
+        outdata[n:] = 0
+        if not n:
+            raise sd.CallbackAbort
+        self.pos += n
+
+    # Runs on PortAudio's thread when the stream ends: only wakes the owner
+    def finished(self):
+        self.wake.set()
+
+    # Open and start the stream (owner thread)
+    def open(self):
+        self.stream = sd.OutputStream(
+            samplerate=self.samplerate, channels=self._frames.shape[1],
+            dtype=self._frames.dtype, callback=self.callback,
+            finished_callback=self.finished,
+            prime_output_buffers_using_stream_callback=False)
+        self.stream.start()
+
 
 def network_blocked_kind(exc):
     """"certificate" or "connection" when an edge-tts failure means the
@@ -217,6 +286,12 @@ class NeuralTTS:
         # narrower than `speaking`: it is set only while *our* sounddevice
         # playback is active, never while text is queued or being synthesized.
         self._sounddevice_playing = threading.Event()
+        # The playing line's owned stream (_Playback) and its lock; see
+        # PLAYBACK STREAM LIFECYCLE. _stream_idle is set while no stream is open.
+        self._stream_lock = threading.Lock()
+        self._playback = None
+        self._stream_idle = threading.Event()
+        self._stream_idle.set()
         # The speech level (level()): (envelope, monotonic start of sd.play)
         # while edge-tts audio plays, else None; one tuple, swapped whole.
         self._play = None
@@ -358,15 +433,14 @@ class NeuralTTS:
                     keep = [(self._generation,) + tuple(it[1:]) for it in keep]
                 self._q.queue.clear()
                 self._q.queue.extend(keep)
+            if current and bisect_no_cut_stop():
+                current = False               # bisect: the playing line plays out
             self._outstanding = max(0, self._outstanding - dropped)
-            playing = current and self._sounddevice_playing.is_set()
+            if current:
+                # Only a signal: the TTS thread aborts and closes the stream.
+                self._signal_cut()
             self._cv.notify_all()
         if current:
-            try:
-                if sd is not None and playing:
-                    sd.stop(ignore_errors=True)
-            except Exception:
-                pass
             try:
                 if self._engine is not None and getattr(self, "_fallback_speaking", False):
                     self._engine.stop()
@@ -384,21 +458,88 @@ class NeuralTTS:
                 dropped = len(self._q.queue)
                 self._q.queue.clear()
             self._outstanding = max(0, self._outstanding - dropped)
-            sounddevice_playing = self._sounddevice_playing.is_set()
+            # Cut our own playing line only (never sounddevice's global
+            # stop()): a signal; the TTS thread aborts and closes the stream.
+            self._signal_cut()
             self._cv.notify_all()
-        # Abort in-flight audio. On some PortAudio builds, stopping while a
-        # separate microphone stream is active can abort the host stream, so
-        # only stop audio when this TTS instance is actually playing.
-        try:
-            if sd is not None and sounddevice_playing:
-                sd.stop(ignore_errors=True)
-        except Exception:
-            pass
         try:
             if self._engine is not None:
                 self._engine.stop()
         except Exception:
             pass
+
+    # -- Playback stream (see PLAYBACK STREAM LIFECYCLE) ------------------------
+
+    # The stream lock and idle event (made on first use for test shells)
+    def _stream_state(self):
+        d = self.__dict__
+        lock = d.setdefault("_stream_lock", threading.Lock())
+        idle = d.get("_stream_idle")
+        if idle is None:
+            fresh = threading.Event()
+            fresh.set()
+            idle = d.setdefault("_stream_idle", fresh)
+        return lock, idle
+
+    # Mark the playing line cut and wake its owner; never a PortAudio call
+    def _signal_cut(self):
+        """Any thread. True when a playing line was told to stop; a line
+        already cut, closed or nothing playing = False (a no-op)."""
+        lock, _idle = self._stream_state()
+        with lock:
+            pb = getattr(self, "_playback", None)
+            if pb is None or pb.closed or pb.cut:
+                return False
+            pb.cut = True
+            pb.wake.set()
+            return True
+
+    # Wait (short timeout) until the previous line's stream has been closed
+    def _wait_stream_idle(self, timeout=None):
+        _lock, idle = self._stream_state()
+        wait_s = STREAM_IDLE_WAIT_S if timeout is None else timeout
+        if idle.wait(wait_s):
+            return True
+        print(f"[TTS] previous playback still closing after {wait_s:.1f}s")
+        return False
+
+    # Open and start a stream for one line (TTS thread; call _wait_stream_idle first)
+    def _open_playback(self, data, samplerate):
+        lock, idle = self._stream_state()
+        pb = _Playback(data, samplerate)
+        with lock:
+            idle.clear()
+            self._playback = pb
+            try:
+                pb.open()
+            except BaseException:
+                self._close_locked(pb, idle)
+                raise
+        return pb
+
+    # Close one line's stream exactly once (TTS thread)
+    def _finish_playback(self, pb):
+        lock, idle = self._stream_state()
+        with lock:
+            self._close_locked(pb, idle)
+
+    # Abort (when cut) and close under the stream lock; the reference cleared
+    def _close_locked(self, pb, idle):
+        if pb.closed:
+            return
+        pb.closed = True
+        stream, pb.stream = pb.stream, None
+        if getattr(self, "_playback", None) is pb:
+            self._playback = None
+        try:
+            if stream is not None:
+                if pb.cut:
+                    stream.abort(ignore_errors=True)
+                stream.close(ignore_errors=True)
+        except Exception as e:
+            print(f"[TTS] stream close failed ({type(e).__name__})")
+        finally:
+            idle.set()
 
     # -- Worker ---------------------------------------------------------------
 
@@ -511,25 +652,31 @@ class NeuralTTS:
         if not audio:
             raise RuntimeError("edge-tts returned no audio")
         data, sr_ = sf.read(io.BytesIO(audio), dtype="float32")
+        self._play_audio(data, sr_, gen)
+
+    # Play decoded samples on this (TTS) thread until they end or are cut
+    def _play_audio(self, data, sr_, gen):
         # Synthesis is a network round-trip; an interrupt may have landed
         # while we were waiting for it. Don't play stale audio.
-        # Keep the generation check and start of sd.play under one lock. An
+        self._wait_stream_idle()          # a cut line's close has finished
+        # Keep the generation check and the stream's start under one lock. An
         # interrupt can then either reject this stale utterance before play,
-        # or see _sounddevice_playing and stop the playback it just started.
+        # or find the playback it just started and mark it cut.
         with self._cv:
             if gen != self._generation:
                 return
-            sd.play(data, sr_)
+            pb = self._open_playback(data, sr_)
             started = time.monotonic()
             self._sounddevice_playing.set()
         try:
-            # The level envelope is computed after play started (sd.play does
-            # not block), so it never delays the voice.
+            # The level envelope is computed after play started (the stream
+            # plays on PortAudio's thread), so it never delays the voice.
             self._play = (rms_envelope(data, sr_), started)
-            sd.wait()  # returns early if interrupt() called sd.stop()
+            pb.wake.wait()  # the audio ended, or a cut woke it
         finally:
             self._play = None
             self._sounddevice_playing.clear()
+            self._finish_playback(pb)   # the single abort/close, on this thread
 
     def _ensure_engine(self):
         """Lazy pyttsx3 init, on the worker thread (pyttsx3 engines are not
