@@ -1517,6 +1517,56 @@ _FOCUSED_FIELD_JS = """() => {
   return info(e);
 }"""
 
+# What Enter would submit in one frame: the focused element's field
+# attributes plus its tag, role, editability, search landmark, its form's
+# method, role, words (id/class/name/aria-label/action), password field,
+# field count and submit button names, and the id/class words of a few
+# ancestors. Read-only; the result is judged by tools.browser_submit_kind and
+# never logged. {"frame": 1} when focus is inside a child frame, else null.
+_SUBMIT_TARGET_JS = """() => {
+  const info = """ + _FIELD_INFO_JS + """;
+  let e = document.activeElement;
+  while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
+  if (!e || e === document.body || e === document.documentElement) return null;
+  if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') return {frame: 1};
+  const out = info(e) || {};
+  const at = (x, n) => String((x && x.getAttribute && x.getAttribute(n)) || '');
+  const words = (x) => [x.id, at(x, 'class'), at(x, 'aria-label'), at(x, 'name'),
+                        at(x, 'action')].join(' ').slice(0, 300);
+  const label = (b) => String(at(b, 'aria-label') || b.value || b.textContent || at(b, 'title'))
+    .replace(/\\s+/g, ' ').trim().slice(0, 60);
+  out.tag = String(e.tagName || '').toLowerCase();
+  out.role = at(e, 'role').toLowerCase();
+  out.editable = !!e.isContentEditable;
+  out.multiline = at(e, 'aria-multiline') === 'true';
+  out.search_landmark = !!(e.closest && e.closest('[role="search"], search'));
+  if (out.tag === 'button' || out.tag === 'a' || out.role === 'button' || out.role === 'link'
+      || (out.tag === 'input' && /^(submit|button|image)$/.test(out.type))) {
+    out.control_name = label(e);
+  }
+  const f = e.form || (e.closest && e.closest('form'));
+  let area = '';
+  if (f) {
+    out.form = 1;
+    out.method = (at(f, 'method') || 'get').toLowerCase();
+    out.form_role = at(f, 'role').toLowerCase();
+    out.form_words = words(f);
+    out.form_password = !!f.querySelector('input[type="password"]');
+    const names = [];
+    for (const b of f.querySelectorAll('button, input[type="submit"], input[type="image"]')) {
+      const t = b.tagName === 'BUTTON' ? (at(b, 'type') || 'submit').toLowerCase() : 'submit';
+      if (t !== 'submit') continue;
+      names.push(label(b));
+      if (names.length >= 4) break;
+    }
+    out.submit_names = names;
+    let n = f.parentElement, k = 0;
+    while (n && k < 6) { area += ' ' + words(n); n = n.parentElement; k++; }
+  }
+  out.area_words = area.slice(0, 1500);
+  return out;
+}"""
+
 
 # ============================================================
 # BROWSER SESSION: START, WORKER, RECOVERY
@@ -3049,6 +3099,50 @@ class BrowserSession:
         except Exception:
             info = {}
         return _info_kind(info, (entry or {}).get("n", ""))
+
+    # Title: the focused element and its form, for judging what Enter would submit
+    def _submit_target_info(self):
+        """Worker thread: _SUBMIT_TARGET_JS of the focused element (looking
+        into the child frame that holds the focus); {} when nothing is
+        focused; {"frame": 1} when that frame could not be read."""
+        page = self._page
+        try:
+            got = page.main_frame.evaluate(_SUBMIT_TARGET_JS)
+        except Exception:
+            return {}
+        if isinstance(got, dict) and got.get("frame"):
+            for fr in page.frames[1:12]:
+                try:
+                    sub = fr.evaluate(_SUBMIT_TARGET_JS)
+                except Exception:
+                    continue
+                if isinstance(sub, dict) and sub and not sub.get("frame"):
+                    return sub
+            return {"frame": 1}
+        return got if isinstance(got, dict) else {}
+
+    # Title: what Enter in MistAI's browser would submit (search, private or unknown)
+    def submit_target(self, timeout=1.5):
+        """tools.browser_submit_kind of the focused field: (kind, label).
+        Never starts the browser; a never-read site is not read
+        ("unknown", "never_read"). Logs the kind and label only."""
+        if not self.running:
+            return "unknown", "no_browser"
+
+        def _do():
+            if self._nr():
+                return None
+            return self._submit_target_info()
+
+        try:
+            info = self._call(_do, timeout=timeout)
+        except Exception:
+            info = {}
+        from .tools import browser_submit_kind
+
+        kind, label = ("unknown", "never_read") if info is None else browser_submit_kind(info)
+        print(f"[Browser] submit target: {kind} ({label})")
+        return kind, label
 
     # Title: the focused field's attributes, through child frames
     def _focused_field_info(self):

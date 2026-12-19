@@ -43,7 +43,8 @@
 #   36. NEVER-READ WEBSITES (LIVE FIXTURE)
 #   37. HEADLESS BACKGROUND BROWSER
 #   38. SENSITIVE FIELDS (LIVE FIXTURE)
-#   39. BACKGROUND RESEARCH FETCHING
+#   39. BROWSER SUBMIT TARGETS (LIVE FIXTURE)
+#   40. BACKGROUND RESEARCH FETCHING
 # ============================================================
 
 """browser_search engines and fallback, search/process matching and timing."""
@@ -2016,6 +2017,21 @@ FIXTURE_PAGES = {
                      "<label for='cn'>Number</label><input id='cn' name='cardnumber'>"
                      "<input id='pin' placeholder='Enter your PIN'>"
                      "<input id='zip' placeholder='Postal code'></main>",
+    "/submits.html": "<title>Submits</title><main>"
+                     "<form role='search' action='/a.html'><input id='s1' name='q'>"
+                     "<button>Go</button></form>"
+                     "<form method='get' action='/a.html'><input id='s2' type='search'></form>"
+                     "<div><input id='look' placeholder='Look up a word'></div>"
+                     "<div><input id='plain'></div>"
+                     "<form><textarea id='msg'></textarea><button>Send</button></form>"
+                     "<div id='ce' contenteditable='true'>hi</div>"
+                     "<form><input id='pw2' type='password'><button>Go</button></form>"
+                     "<form method='post' action='/a.html'><input id='to'>"
+                     "<button type='submit'>Send</button></form>"
+                     "<div class='checkout-panel'><form><input id='nm'>"
+                     "<button>Continue</button></form></div>"
+                     "<form><input id='amt'><input type='submit' value='Pay now'></form>"
+                     "<a id='lnk' href='/a.html'>A link</a></main>",
 }
 
 
@@ -3728,6 +3744,34 @@ def test_live_press_key_refuses_text_keys_into_a_sensitive_field(live):
     live._call(lambda: live._page.focus("#u"))
     assert Api._act_browser_press_key(api, "k") is True
     assert live._call(lambda: live._page.input_value("#u")) == "k"
+
+
+# ============================================================
+# BROWSER SUBMIT TARGETS (LIVE FIXTURE)
+# ============================================================
+# BrowserSession.submit_target reads the focused field and its form and
+# tools.browser_submit_kind judges what Enter would submit: search and lookup
+# boxes never ask; compose, private fields, POST forms, checkout areas and
+# Send/Pay buttons ask. Real headless Firefox on a local page; the log line
+# carries the kind and a label only.
+
+# Title: real Firefox: each field on the fixture page gets the intended kind and label
+def test_live_submit_target_tells_search_boxes_from_compose_and_private_forms(live, capsys):
+    Api._act_browser_navigate(_live_api(live), live.base + "/submits.html")
+    expected = {"#s1": ("search", "search_landmark"), "#s2": ("search", "search_field"),
+                "#look": ("search", "find_box"), "#plain": ("search", "single_line"),
+                "#msg": ("private", "text"), "#ce": ("private", "text"),
+                "#pw2": ("private", "sensitive_field"), "#to": ("private", "risky_button"),
+                "#nm": ("private", "private_area"), "#amt": ("private", "risky_button"),
+                "#lnk": ("search", "link")}
+    for sel, want in expected.items():
+        live._call(lambda: live._page.focus(sel))
+        assert live.submit_target() == want, sel
+    live._call(lambda: live._page.evaluate("() => document.activeElement.blur()"))
+    assert live.submit_target() == ("unknown", "nothing_focused")
+    out = capsys.readouterr().out
+    assert "[Browser] submit target: search (search_field)" in out
+    assert "submits.html" not in out and "Look up" not in out          # never the page
 
 
 # ============================================================

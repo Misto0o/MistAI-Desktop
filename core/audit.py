@@ -51,12 +51,14 @@ _lock = threading.Lock()
 # question has result "declined", empty args and only content-free fields:
 # cmd_len / param_len and, for run_command, folder (a kind such as home,
 # project, repo, mistai, temp, user-folder, other; never a path). run_command
-# entries from the executor carry cmd_len and folder too.
+# entries from the executor carry cmd_len and folder too. confirm_reason is
+# the fixed reason id of a question asked about the step (the agent gate's,
+# e.g. command_not_allowlisted, or the guard's, guard_<hold label>).
 
 MAX_FIELD_CHARS = 500
 MAX_ARGS_CHARS = 4000
 # Extra fields make_entry keeps (numbers and fixed labels only).
-EXTRA_FIELDS = ("cmd_len", "param_len", "folder")
+EXTRA_FIELDS = ("cmd_len", "param_len", "folder", "confirm_reason")
 
 
 def _cut(value, limit):

@@ -77,7 +77,7 @@ from .tools import (CLICK_FAMILY, FILE_WRITE_ACTIONS, READ_RESULT_CHARS, RUN_COM
                     SPECS, WRITE_PROBLEM_TEXT, action_entry, action_menu, arg_problem,
                     command_is_mutating, command_opens_something, command_read_only_tier,
                     command_start_folder, command_timeout, describe_command, is_send_chord,
-                    normalize_chord,
+                    normalize_chord, reason_id,
                     write_target, write_verdict)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
 from .tts import call_speech, dropped_count as tts_dropped_count
@@ -1557,11 +1557,17 @@ class AgentLoop:
             )
         return a, p, note, False
 
+    # Title: the one log line naming why a question is asked (a fixed id only)
+    @staticmethod
+    def _log_ask(reason, prefix=""):
+        print(f"  [Confirm] asked: reason={reason_id(reason, prefix)}")
+
     def _ask_confirmation(self, question, input_mode, retry=False, offer_remember=False):
         """Ask a confirmation question and classify the answer: "yes", "no",
         "unclear", or None when the user stopped the task. Logs the verdict
         only, never the words. offer_remember: the page also offers "Always
-        for this person"; its click is a yes and sets _remember_requested."""
+        for this person"; its click is a yes and sets _remember_requested.
+        Callers log "[Confirm] asked: reason=<id>" first (_log_ask)."""
         # Yes/No buttons on the page in both modes; voice also listens, and a
         # click wins over speech (Api.ask_confirmation).
         self._remember_requested = False
@@ -1624,7 +1630,8 @@ class AgentLoop:
     # Yes/No buttons, voice in voice mode, one retry on an unclear answer.
     # "yes" | "no" | "unclear" | None (stopped); anything but yes is a no.
 
-    def _guard_answer(self, question, input_mode):
+    def _guard_answer(self, question, input_mode, reason="guard"):
+        self._log_ask(reason, "guard_")
         verdict = self._ask_confirmation(question, input_mode)
         if verdict == "unclear":
             verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode, retry=True)
@@ -1713,6 +1720,7 @@ class AgentLoop:
                 return True, False
             state["asked"] = True
             question = self._send_question(parameter)
+            self._log_ask("send_not_exact")
             verdict = self._ask_confirmation(question, input_mode, offer_remember=True)
             if verdict == "unclear":
                 verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode, retry=True,
@@ -1756,6 +1764,7 @@ class AgentLoop:
             print("  [Confirm] open chat name differs from the request")
             state["asked"] = True
             question = self._send_question(parameter)
+            self._log_ask("send_name_differs")
             verdict = self._ask_confirmation(question, input_mode)
             if verdict == "unclear":
                 verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode, retry=True)
@@ -2392,11 +2401,46 @@ class AgentLoop:
         except (TypeError, ValueError):
             params = {}
         newer = {"untrusted": untrusted, "work_dirs": work_dirs, "request": request}
+        if kw.get("browser_submit") is None:
+            kw.pop("browser_submit", None)
+        elif "browser_submit" not in params and not any(
+                p.kind == p.VAR_KEYWORD for p in params.values()):
+            # An older registry cannot judge the target: the older rule (asks).
+            kw.pop("browser_submit", None)
         if any(p.kind == p.VAR_KEYWORD for p in params.values()):
             kw.update(newer)
         else:
             kw.update({k: v for k, v in newer.items() if k in params})
         return check(action, param, **kw)
+
+    # Title: what browser_press_key Enter would submit: (kind, label), or (None, "")
+    def _browser_submit(self, action, param):
+        """tools.browser_submit_kind of MistAI's browser's focused field
+        (Api.browser_submit_target) for browser_press_key Enter only; (None,
+        "") otherwise or for a stand-in without it (the older rule asks)."""
+        if action != "browser_press_key" or normalize_chord(param) != "enter":
+            return None, ""
+        read = getattr(self.api, "browser_submit_target", None)
+        if not callable(read):
+            return None, ""
+        try:
+            kind, label = read()
+        except Exception:
+            return "unknown", "unread"
+        kind = kind if kind in ("search", "private", "unknown") else "unknown"
+        return kind, str(label or "")
+
+    # Title: the fixed reason id for a question the gate asks
+    def _confirm_reason(self, action, param, submit_label, gate_kw):
+        """ToolRegistry.confirmation_reason with the gate's own arguments;
+        "confirm" for a stand-in registry without it or a failed lookup."""
+        get = getattr(self.api.tools, "confirmation_reason", None)
+        if not callable(get):
+            return "confirm"
+        try:
+            return reason_id(get(action, param, submit_label=submit_label, **gate_kw))
+        except Exception:
+            return "confirm"
 
     # Title: the user's work folders for file writes, or None when unknown
     def _work_dirs(self):
@@ -2464,16 +2508,20 @@ class AgentLoop:
         return ""
 
     # Title: one content-free audit line for a step the user said no to
-    def _audit_declined(self, action, param, decision):
+    def _audit_declined(self, action, param, decision, reason=""):
         """audit.jsonl gets the action name, the decision (declined |
-        unclear), the parameter's length and, for run_command, a folder kind
-        (guard.folder_kind): never the command, a path or any other text."""
+        unclear), the parameter's length, the confirmation's reason id and,
+        for run_command, a folder kind (guard.folder_kind): never the
+        command, a path or any other text."""
         try:
             from . import audit
 
+            fields = dict(guard.audit_fields(action, param, self.api) or {})
+            if reason:
+                fields["confirm_reason"] = reason_id(reason)
             audit.record(action, "", "declined",
                          guard={"decision": decision, "reason": "agent confirmation"},
-                         fields=guard.audit_fields(action, param, self.api))
+                         fields=fields)
         except Exception:
             pass
 
@@ -3425,15 +3473,20 @@ class AgentLoop:
                 history.append({"role": "user", "content": f"[OBSERVATION] {write_block[1]}"})
                 continue
             untrusted_now = task_untrusted(self.api)
-            needs_confirm = action not in ("done", "ask_user") and self._requires_confirmation(
-                action,
-                gate_param,
+            submit_kind, submit_label = self._browser_submit(action, param)
+            gate_kw = {} if action in ("done", "ask_user") else dict(
                 resolve_path=self.api._resolve_path_placeholders,
                 enter_safe=self._enter_safe(action, param),
                 dialog_key_safe=self._own_dialog_key(action, param, own_dialog),
                 untrusted=untrusted_now,
                 work_dirs=self._work_dirs(),
                 request=task,
+                browser_submit=submit_kind,
+            )
+            needs_confirm = action not in ("done", "ask_user") and self._requires_confirmation(
+                action,
+                gate_param,
+                **gate_kw,
             )
             if needs_confirm and action == "routine" and not self._routine_preview(param):
                 # A save the action itself would refuse (format, clash...):
@@ -3445,6 +3498,8 @@ class AgentLoop:
                 # says so, so there is nothing to ask about.
                 needs_confirm = False
             gate_label = self._gate_label(action, param, untrusted_now, task) if needs_confirm else ""
+            confirm_reason = (self._confirm_reason(action, gate_param, submit_label, gate_kw)
+                              if needs_confirm else "")
             if gate_label:
                 print(f"  [Confirm] asking ({gate_label})")
             # quick_message only: the ask-before-sending setting may skip the
@@ -3471,10 +3526,11 @@ class AgentLoop:
                         confirm_q = f"{warning}\n{confirm_q}"
                     else:
                         confirm_q = held.question
+                self._log_ask(confirm_reason)
                 verdict = self._ask_confirmation(confirm_q, input_mode,
                                                  offer_remember=offer_remember)
                 if verdict == "other":
-                    self._audit_declined(action, param, "new-request")
+                    self._audit_declined(action, param, "new-request", confirm_reason)
                     return self._new_request_end(steps_taken, step_times)
                 if verdict == "unclear":
                     verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode,
@@ -3484,7 +3540,7 @@ class AgentLoop:
                 if verdict is None:
                     return {"success": False, "error": "Stopped by user"}
                 if verdict == "other":
-                    self._audit_declined(action, param, "new-request")
+                    self._audit_declined(action, param, "new-request", confirm_reason)
                     return self._new_request_end(steps_taken, step_times)
 
                 if on_step:
@@ -3492,7 +3548,8 @@ class AgentLoop:
 
                 if verdict != "yes":
                     self._audit_declined(action, param,
-                                         "unclear" if verdict == "unclear" else "declined")
+                                         "unclear" if verdict == "unclear" else "declined",
+                                         confirm_reason)
 
                 if verdict == "unclear":
                     # Fail closed: the phase ends here. Not a refusal (no
@@ -3839,13 +3896,16 @@ class AgentLoop:
             # The destructive guard (core/guard.py, in Executor.run) asks
             # through this phase's confirmation flow; a step this gate already
             # confirmed is not asked about twice.
-            self.api._guard_ask = lambda q: self._guard_answer(q, input_mode)
+            self.api._guard_ask = lambda q, reason="guard": self._guard_answer(
+                q, input_mode, reason)
             self.api._guard_preapproved = (action, str(param)) if gate_confirmed else None
+            self.api._confirm_reason = confirm_reason if gate_confirmed else None
             try:
                 res = self.api.executor.run(action, param)
             finally:
                 self.api._guard_ask = None
                 self.api._guard_preapproved = None
+                self.api._confirm_reason = None
                 if deferred_send is not None:
                     self.api._send_confirm = None
                     self.api._send_name_confirm = None

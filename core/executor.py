@@ -444,6 +444,24 @@ def settle_after(api, action, param, spec, cap):
 # ACTION EXECUTOR
 # ============================================================
 
+# Title: the audit entry's extra content-free fields for one step
+def audit_extra_fields(api, res, decision, outcome):
+    """run_command: cmd_len and folder kind. confirm_reason: the agent
+    gate's reason id when it asked and got a yes for this very step, else
+    the guard's own id when the guard asked (approved, denied, stopped)."""
+    from .tools import reason_id
+
+    fields = (dict(guard.audit_fields(res.action, res.parameter, api) or {})
+              if res.action == "run_command" else {})
+    if getattr(api, "_guard_preapproved", None) == (res.action, str(res.parameter or "")):
+        reason = getattr(api, "_confirm_reason", None)
+        if reason:
+            fields["confirm_reason"] = reason_id(reason)
+    elif outcome in ("approved", "denied", "stopped") and getattr(decision, "reason", ""):
+        fields["confirm_reason"] = reason_id(decision.reason, "guard_")
+    return fields or None
+
+
 class Executor:
     CONFIDENCE_THRESHOLD = 0.6
     MAX_ESCALATION_DEPTH = 2
@@ -712,9 +730,9 @@ class Executor:
                 # very step (AgentLoop sets _guard_preapproved around the run).
                 asked="yes" if getattr(self.api, "_guard_preapproved", None) == (
                     res.action, str(res.parameter or "")) else None,
-                # run_command: the command's length and a folder kind (no text).
-                fields=(guard.audit_fields(res.action, res.parameter, self.api)
-                        if res.action == "run_command" else None),
+                # run_command: the command's length and a folder kind (no text);
+                # the reason id of a question asked about this step.
+                fields=audit_extra_fields(self.api, res, decision, outcome),
             )
         except Exception:
             pass

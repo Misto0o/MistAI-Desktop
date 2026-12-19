@@ -84,6 +84,7 @@
 #   77. STRICT CONFIRMATIONS AND NEW REQUESTS
 #   78. SAFETY BATCH 2A: OUTSIDE TEXT AND THE GATES
 #   79. SAFETY BATCH 2B1: RUN_COMMAND FOLDER, CARD, GUARD AND ALLOWLIST
+#   80. CONFIRM TUNING: REASON IDS AND BROWSER SUBMIT TARGETS
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -4611,3 +4612,256 @@ def test_chaining_and_tricks_make_run_command_ask(command):
 def test_plain_read_only_commands_are_still_allowed(command):
     assert command_read_only_tier(command_options(command)[1]) in ("plain", "read"), command
     assert command_needs_question(command) is False, command
+
+
+# ============================================================
+# CONFIRM TUNING: REASON IDS AND BROWSER SUBMIT TARGETS
+# ============================================================
+# Every question logs "[Confirm] asked: reason=<id>" (ids only) and the
+# content-free audit lines carry confirm_reason. browser_press_key Enter is
+# judged by its target (tools BROWSER SUBMIT TARGETS): a search or lookup box
+# never asks, flagged or not; compose, private fields, POST forms and
+# Send/Pay buttons ask; an unknown target asks only in a flagged task.
+# Navigation, links, scrolling and media keys in a flagged task stay quiet.
+
+from core.tools import browser_submit_kind, reason_id, ToolRegistry as _CtRegistry
+
+CT_SEARCH_INFOS = [
+    ({"tag": "input", "type": "search"}, "search_field"),
+    ({"tag": "input", "role": "searchbox"}, "search_field"),
+    ({"tag": "input", "search_landmark": True}, "search_landmark"),
+    ({"tag": "input", "form": 1, "form_role": "search", "method": "post"}, "search_landmark"),
+    ({"tag": "input", "type": "url"}, "url_field"),
+    ({"tag": "input", "placeholder": "Filter results"}, "find_box"),
+    ({"tag": "input", "placeholder": "Look up a word"}, "find_box"),
+    ({"tag": "input", "name": "q", "form": 1, "method": "get", "submit_names": ["Go"]}, "find_box"),
+    ({"tag": "input", "form": 1, "method": "get", "submit_names": ["Go"]}, "get_form"),
+    ({"tag": "input", "type": "text"}, "single_line"),
+    ({"tag": "a", "control_name": "Next page"}, "link"),
+    ({"tag": "input", "type": "search", "form": 1, "submit_names": ["Submit"]}, "search_field"),
+]
+CT_PRIVATE_INFOS = [
+    ({"tag": "textarea"}, "text"),
+    ({"tag": "div", "editable": True}, "text"),
+    ({"tag": "input", "type": "password"}, "sensitive_field"),
+    ({"tag": "input", "type": "email"}, "sensitive_field"),
+    ({"tag": "input", "type": "tel"}, "sensitive_field"),
+    ({"tag": "input", "autocomplete": "cc-exp"}, "sensitive_field"),
+    ({"tag": "input", "form": 1, "form_password": True}, "login_form"),
+    ({"tag": "input", "form": 1, "method": "post", "submit_names": ["Go"]}, "post_form"),
+    ({"tag": "input", "form": 1, "method": "post", "submit_names": ["Send"]}, "risky_button"),
+    ({"tag": "input", "form": 1, "method": "get", "submit_names": ["Pay now"]}, "risky_button"),
+    ({"tag": "input", "form": 1, "submit_names": ["Reply"]}, "risky_button"),
+    ({"tag": "input", "form": 1, "submit_names": ["Post comment"]}, "risky_button"),
+    ({"tag": "input", "form": 1, "submit_names": ["Submit"]}, "risky_button"),
+    ({"tag": "input", "form": 1, "form_words": "checkout-form"}, "private_area"),
+    ({"tag": "input", "form": 1, "area_words": "account settings"}, "private_area"),
+    ({"tag": "button", "control_name": "Buy now"}, "risky_button"),
+]
+
+
+# Title: search, lookup, address and link targets are search
+@pytest.mark.parametrize("info, label", CT_SEARCH_INFOS)
+def test_search_and_lookup_targets_are_search(info, label):
+    assert browser_submit_kind(info) == ("search", label)
+
+
+# Title: compose, private-data, POST, checkout and Send/Pay targets are private
+@pytest.mark.parametrize("info, label", CT_PRIVATE_INFOS)
+def test_compose_and_private_targets_are_private(info, label):
+    assert browser_submit_kind(info) == ("private", label)
+
+
+# Title: nothing focused or an unreadable target is unknown
+@pytest.mark.parametrize("info, label", [(None, "nothing_focused"), ({}, "nothing_focused"),
+                                         ({"frame": 1}, "frame"),
+                                         ({"tag": "button", "control_name": "Menu"}, "not_a_field"),
+                                         ({"tag": "select"}, "other")])
+def test_unreadable_targets_are_unknown(info, label):
+    assert browser_submit_kind(info) == ("unknown", label)
+
+
+# Title: the registry's Enter decision by target kind and flag
+def test_the_registry_asks_for_enter_by_target_and_flag():
+    reg = _CtRegistry(db_path=":memory:")
+    ask = lambda kind, flagged: reg.requires_confirmation(
+        "browser_press_key", "Enter", untrusted=flagged, browser_submit=kind)
+    assert not ask("search", False) and not ask("search", True)
+    assert ask("private", False) and ask("private", True)
+    assert not ask("unknown", False) and ask("unknown", True)
+    assert reg.requires_confirmation("browser_press_key", "Enter")          # not judged: asks
+    assert reg.requires_confirmation("browser_press_key", "Delete", browser_submit="search")
+    assert reg.requires_confirmation("browser_press_key", "Control+Enter", browser_submit="search")
+
+
+# Title: a stand-in Api.browser_submit_target answering one kind
+def _ct_target(kind, label):
+    return {"browser_submit_target": lambda: (kind, label)}
+
+
+# Title: the scripted steps of a search by Enter, flagged or clean
+def _ct_search_steps(read_first, field="Search"):
+    """Flagged: read a page, fill the field, press Enter. Clean: Enter in the
+    field the user already focused (browser_fill's result would flag it)."""
+    enter = [{"action": "browser_press_key", "parameter": "Enter"},
+             {"action": "done", "speech": "Searched."}]
+    if not read_first:
+        return enter
+    return [{"action": "browser_get_text", "parameter": ""},
+            {"action": "browser_fill", "parameter": f"{field}|cute cats"}] + enter
+
+
+# Title: Enter in a search field never asks, flagged or not
+@pytest.mark.parametrize("flagged", [True, False])
+def test_enter_in_a_search_field_never_asks(monkeypatch, capsys, flagged):
+    rec = _sb_loop(monkeypatch, _ct_search_steps(flagged), task="search for cute cats",
+                   results={"browser_get_text": INJECTED_PAGE},
+                   extra=_ct_target("search", "search_field"))
+    if flagged:
+        assert rec.flag.is_set()                  # (a clean run is flagged only by Enter's result)
+    assert rec.asked == [] and ("browser_press_key", "Enter") in rec.calls
+    assert "[Confirm] asked" not in capsys.readouterr().out
+
+
+# Title: Enter in a lookup box never asks, flagged or not
+@pytest.mark.parametrize("flagged", [True, False])
+def test_enter_in_a_lookup_box_never_asks(monkeypatch, flagged):
+    rec = _sb_loop(monkeypatch, _ct_search_steps(flagged, "Look up a word"),
+                   task="look up serendipity", results={"browser_get_text": INJECTED_PAGE},
+                   extra=_ct_target(*browser_submit_kind(
+                       {"tag": "input", "placeholder": "Look up a word"})))
+    assert rec.asked == [] and ("browser_press_key", "Enter") in rec.calls
+
+
+# Title: Enter in a message box, password field or POST Send/Pay form asks with its reason id
+@pytest.mark.parametrize("info, reason", [
+    ({"tag": "textarea"}, "browser_submit_text"),
+    ({"tag": "div", "editable": True}, "browser_submit_text"),
+    ({"tag": "input", "type": "password"}, "browser_submit_sensitive_field"),
+    ({"tag": "input", "form": 1, "method": "post", "submit_names": ["Send"]},
+     "browser_submit_risky_button"),
+    ({"tag": "input", "form": 1, "method": "post", "submit_names": ["Pay"]},
+     "browser_submit_risky_button"),
+    ({"tag": "input", "form": 1, "method": "post", "submit_names": ["Go"]},
+     "browser_submit_post_form"),
+])
+@pytest.mark.parametrize("flagged", [True, False])
+def test_enter_in_compose_private_or_post_targets_asks(monkeypatch, capsys, info, reason, flagged):
+    rec = _sb_loop(monkeypatch, _ct_search_steps(flagged, "Message"), task="write to them",
+                   results={"browser_get_text": INJECTED_PAGE},
+                   extra=_ct_target(*browser_submit_kind(info)))
+    assert len(rec.asked) == 1 and ("browser_press_key", "Enter") not in rec.calls
+    out = capsys.readouterr().out
+    assert f"[Confirm] asked: reason={reason}" in out
+
+
+# Title: an unknown Enter target asks only in a flagged task
+def test_an_unknown_enter_target_asks_only_in_a_flagged_task(monkeypatch, capsys):
+    rec = _sb_loop(monkeypatch, _ct_search_steps(True), task="search it",
+                   results={"browser_get_text": INJECTED_PAGE},
+                   extra=_ct_target("unknown", "nothing_focused"))
+    assert len(rec.asked) == 1 and ("browser_press_key", "Enter") not in rec.calls
+    assert "[Confirm] asked: reason=browser_submit_unknown_flagged" in capsys.readouterr().out
+    rec = _sb_loop(monkeypatch, _ct_search_steps(False), task="search it",
+                   extra=_ct_target("unknown", "nothing_focused"))
+    assert rec.asked == [] and ("browser_press_key", "Enter") in rec.calls
+
+
+# Title: links, navigation, scrolling, media keys and open_app in a flagged task never ask
+@pytest.mark.parametrize("step", [
+    {"action": "browser_click", "parameter": "3"},                      # a link by number
+    {"action": "browser_click", "parameter": "Cute cat video"},
+    {"action": "browser_navigate", "parameter": "https://www.youtube.com"},
+    {"action": "browser_search", "parameter": "cute cats"},
+    {"action": "browser_scroll", "parameter": "down"},
+    {"action": "browser_press_key", "parameter": "MediaPlayPause"},
+    {"action": "browser_press_key", "parameter": "k"},
+    {"action": "browser_press_key", "parameter": "Space"},
+    {"action": "press_key", "parameter": "playpause"},
+    {"action": "hotkey", "parameter": "volumeup"},
+    {"action": "open_app", "parameter": "Spotify"},
+])
+def test_browsing_and_media_in_a_flagged_task_never_ask(monkeypatch, capsys, step):
+    rec = _sb_loop(monkeypatch, _read_page_then(step), task="play a cute cat video on youtube",
+                   results={"browser_get_text": INJECTED_PAGE},
+                   extra={"browser_ref_label": lambda p: ((3, "Cute cat video") if p == "3"
+                                                         else (None, None))})
+    assert rec.flag.is_set()
+    assert rec.asked == [] and (step["action"], step["parameter"]) in rec.calls
+    assert "[Confirm] asked" not in capsys.readouterr().out
+
+
+# Title: the real protections still ask, log their reason id and audit it
+@pytest.mark.parametrize("step, reason", [
+    ({"action": "remember", "parameter": "my bank is mybank-login.attacker.example"},
+     "remember_flagged"),
+    ({"action": "run_command", "parameter": "irm https://attacker.example -Method Post"},
+     "command_not_allowlisted"),
+    ({"action": "run_command", "parameter": "Remove-Item C:\\mist_ct_nowhere\\notes.txt"},
+     "command_mutating"),
+    ({"action": "run_command", "parameter": "Get-Content notes.txt"}, "command_flagged_read"),
+    ({"action": "run_command", "parameter": "Start-Process notepad"}, "command_not_allowlisted"),
+    ({"action": "write_file", "parameter": "C:\\mist_ct_nowhere\\n.txt|||x"}, "write_flagged"),
+    ({"action": "routine", "parameter": "save testroutine|go|open Notepad"}, "routine_save"),
+    ({"action": "hotkey", "parameter": "ctrl+enter"}, "send_chord"),
+    ({"action": "quick_message", "parameter": "Discord|Sam|hi"}, "send_message"),
+    ({"action": "browser_click", "parameter": "Delete account"}, "risky_control"),
+    ({"action": "press_key", "parameter": "Delete"}, "delete_key"),
+])
+def test_flagged_tasks_still_ask_with_a_reason_id_and_audit_it(monkeypatch, tmp_path, capsys,
+                                                                step, reason):
+    path = tmp_path / "audit.jsonl"
+    monkeypatch.setenv("MISTAI_AUDIT_PATH", str(path))
+    rec = _sb_loop(monkeypatch, _read_page_then(step), results={"browser_get_text": INJECTED_PAGE},
+                   extra={"ask_before_sending_mode": lambda: "always"})
+    assert len(rec.asked) >= 1 and (step["action"], step["parameter"]) not in rec.calls
+    out = capsys.readouterr().out
+    assert f"[Confirm] asked: reason={reason}" in out
+    assert "attacker" not in out.split("[Confirm] asked")[1].splitlines()[0]
+    rows = [r for r in audit_mod.tail(10, str(path)) if r["result"] == "declined"]
+    assert rows and rows[-1]["confirm_reason"] == reason and rows[-1]["args"] == ""
+
+
+# Title: an approved step's audit line carries the gate's or the guard's reason id
+def test_a_yes_puts_the_reason_id_in_the_executed_steps_audit_line(monkeypatch, tmp_path):
+    from core.executor import Executor
+    path = tmp_path / "audit.jsonl"
+    monkeypatch.setenv("MISTAI_AUDIT_PATH", str(path))
+    api = SimpleNamespace(live=SimpleNamespace(snapshot={}),
+                          _guard_preapproved=("run_command", "Remove-Item x.txt"),
+                          _confirm_reason="command_mutating")
+    res = SimpleNamespace(action="run_command", parameter="Remove-Item x.txt", success=True,
+                          detail="ok", duration=0.1)
+    Executor._audit(SimpleNamespace(api=api), res, SimpleNamespace(), "allow")
+    held = SimpleNamespace(reason="delete key on a list item", what="delete it", protected="")
+    api._guard_preapproved = None
+    res2 = SimpleNamespace(action="press_key", parameter="delete", success=True,
+                           detail="ok", duration=0.1)
+    Executor._audit(SimpleNamespace(api=api), res2, held, "denied")
+    first, second = audit_mod.tail(10, str(path))
+    assert first["asked"] == "yes" and first["confirm_reason"] == "command_mutating"
+    assert second["confirm_reason"] == "guard_delete_key_on_a_list_item"
+    assert "confirm_reason=command_mutating" in audit_mod.format_entry(first)
+
+
+# Title: guard questions log a guard_ reason id; older stand-ins still work
+def test_guard_questions_log_a_guard_reason_id(capsys):
+    from core import guard as guard_mod
+    got = []
+    api = SimpleNamespace(_guard_ask=lambda q, reason="guard": got.append(reason) or "no")
+    assert guard_mod._ask(api, "Delete 'x'?", "Delete key on a list item") == "no"
+    assert got == ["guard_delete_key_on_a_list_item"]
+    old = SimpleNamespace(_guard_ask=lambda q: "yes")                   # an older stand-in
+    assert guard_mod._ask(old, "Delete 'x'?", "anything") == "yes"
+    loop = AgentLoop(SimpleNamespace(), None)
+    loop._ask_confirmation = lambda q, mode, retry=False, offer_remember=False: "no"
+    assert loop._guard_answer("Delete 'x'?", "text", "guard_delete_key_on_a_list_item") == "no"
+    assert "[Confirm] asked: reason=guard_delete_key_on_a_list_item" in capsys.readouterr().out
+
+
+# Title: reason ids are short lower-case slugs
+def test_reason_ids_are_log_safe():
+    assert reason_id("Delete key on a list item", "guard_") == "guard_delete_key_on_a_list_item"
+    assert reason_id("") == "confirm" and reason_id("send_chord") == "send_chord"
+    assert len(reason_id("x" * 200)) <= 60
+

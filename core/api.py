@@ -498,6 +498,20 @@ class BrowserActionsMixin:
             entry = None
         return num, (None if entry is None else str(entry.get("name") or ""))
 
+    # Title: what browser_press_key Enter would submit, for the confirmation gate
+    def browser_submit_target(self):
+        """(kind, label) from BrowserSession.submit_target: "search" |
+        "private" | "unknown" (tools BROWSER SUBMIT TARGETS). No browser or
+        a failed read = ("unknown", ...); never starts the browser."""
+        read = getattr(getattr(self, "browser", None), "submit_target", None)
+        if not callable(read):
+            return "unknown", "no_browser"
+        try:
+            kind, label = read()
+        except Exception:
+            return "unknown", "unread"
+        return str(kind or "unknown"), str(label or "")
+
     @staticmethod
     def _browser_error(e):
         """One line for a failed browser call, never Playwright's call log."""

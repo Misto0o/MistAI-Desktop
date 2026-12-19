@@ -782,6 +782,135 @@ def is_send_chord(keys):
     return normalize_chord(keys) in SEND_CHORDS
 
 
+# ============================================================
+# BROWSER SUBMIT TARGETS
+# ============================================================
+# browser_press_key Enter submits whatever has the focus. The focused field
+# and its form (BrowserSession.submit_target, attributes only) are judged
+# with general signals: a search or lookup ("search": no question), compose
+# or private data ("private": asks), else "unknown" (asks only while the task
+# has taken in outside text). Returns (kind, label); labels are fixed ids.
+
+# Submit names that only weakly mean "send" (ignored on a clear search box).
+_WEAK_SUBMIT_RX = re.compile(r"\b(?:submit|confirm)\b", re.I)
+# Names that mean replying or commenting (not in the shared risky list).
+_REPLY_SUBMIT_RX = re.compile(r"\b(?:reply|comment|respond)\b", re.I)
+# Form and area words that mark checkout, payment, sign-in or account forms.
+_PRIVATE_AREA_RX = re.compile(
+    r"(?<![a-z])(?:check[-_ ]?out|payment|billing|pay[-_ ]?now|log[-_ ]?in|sign[-_ ]?in"
+    r"|sign[-_ ]?up|register|registration|account|password|credit[-_ ]?card)(?![a-z])", re.I)
+# Field words that mark a search, filter, find or address box.
+_LOOKUP_WORDS_RX = re.compile(
+    r"(?<![a-z])(?:search|find|filter|look[-_ ]?up|query|address|url|go[-_ ]?to)(?![a-z])", re.I)
+# Common search-field names.
+_LOOKUP_NAMES = frozenset({"q", "s", "query", "search", "k", "keyword", "keywords", "term"})
+_PRIVATE_TYPES = frozenset({"password", "email", "tel"})
+_CONTROL_TAGS = frozenset({"button", "a"})
+
+
+# Title: whether a submit control's name means a send, buy, delete or reply
+def _submit_name_risky(name, strong_search=False):
+    """is_risky_control or reply/comment; on a clear search box the weak
+    words submit/confirm alone do not count."""
+    text = str(name or "")
+    if strong_search:
+        text = _WEAK_SUBMIT_RX.sub(" ", text)
+    return bool(text.strip()) and (is_risky_control(text) or bool(_REPLY_SUBMIT_RX.search(text)))
+
+
+# Title: what pressing Enter in the browser would submit: search, private or unknown
+def browser_submit_kind(info):
+    """(kind, label) for BrowserSession.submit_target's dict (None or {} =
+    nothing readable). kind: "search" | "private" | "unknown"."""
+    if not isinstance(info, dict) or not info:
+        return "unknown", "nothing_focused"
+    if info.get("frame"):
+        return "unknown", "frame"
+    tag = str(info.get("tag") or "").lower()
+    role = str(info.get("role") or "").lower()
+    itype = str(info.get("type") or "").lower()
+    auto = str(info.get("autocomplete") or "").lower()
+    names = [str(n or "") for n in (info.get("submit_names") or [])][:6]
+    if tag in _CONTROL_TAGS or role in ("button", "link") or (
+            tag == "input" and itype in ("submit", "button", "image")):
+        if _submit_name_risky(info.get("control_name")):
+            return "private", "risky_button"
+        if tag == "a" or role == "link":
+            return "search", "link"
+        if tag == "input" and itype in ("submit", "image") and any(
+                _submit_name_risky(n) for n in names):
+            return "private", "risky_button"
+        return "unknown", "not_a_field"
+    if info.get("editable") or info.get("multiline") or tag == "textarea":
+        return "private", "text"
+    from .config import sensitive_field_kind
+
+    field_words = " ".join(str(info.get(k) or "") for k in
+                           ("label", "placeholder", "name", "id", "aria"))
+    if itype in _PRIVATE_TYPES or auto.startswith("cc-") or sensitive_field_kind(
+            info.get("label") or "", info.get("placeholder") or "", info.get("name") or "",
+            info.get("id") or "", info.get("aria") or "", input_type=itype, autocomplete=auto):
+        return "private", "sensitive_field"
+    if info.get("form_password"):
+        return "private", "login_form"
+    strong = (itype in ("search", "url") or role == "searchbox"
+              or bool(info.get("search_landmark")) or str(info.get("form_role") or "") == "search")
+    if any(_submit_name_risky(n, strong) for n in names):
+        return "private", "risky_button"
+    if info.get("form") and not strong:
+        if str(info.get("method") or "get").lower() == "post":
+            return "private", "post_form"
+        area = f"{info.get('form_words') or ''} {info.get('area_words') or ''}"
+        if _PRIVATE_AREA_RX.search(area):
+            return "private", "private_area"
+    if strong:
+        return "search", ("url_field" if itype == "url" else
+                          "search_field" if itype == "search" or role == "searchbox"
+                          else "search_landmark")
+    if _LOOKUP_WORDS_RX.search(field_words) or str(info.get("name") or "").lower() in _LOOKUP_NAMES:
+        return "search", "find_box"
+    if info.get("form") and str(info.get("method") or "get").lower() == "get":
+        return "search", "get_form"
+    if tag == "input" and itype in ("", "text"):
+        return "search", "single_line"
+    return "unknown", "other"
+
+
+# ============================================================
+# CONFIRMATION REASON IDS
+# ============================================================
+# One fixed id per reason the agent's gate asks ("[Confirm] asked:
+# reason=<id>" and the audit's confirm_reason). Ids only: never the command,
+# a path, a name or page text.
+SPEC_CONFIRM_REASONS = {
+    "quick_message": "send_message", "window_close": "close_window",
+    "move_files": "change_files", "copy_files": "change_files",
+    "organize_desktop": "change_files", "lock_screen": "lock_screen",
+}
+
+
+# Title: a reason as a log-safe id (lower case, digits and underscores)
+def reason_id(reason, prefix=""):
+    """"Delete key on a list item" -> "delete_key_on_a_list_item" (with an
+    optional prefix); empty = "confirm". At most 60 characters."""
+    slug = re.sub(r"[^a-z0-9]+", "_", str(reason or "").lower()).strip("_")[:60]
+    if not slug:
+        return "confirm"
+    return f"{prefix}{slug}"[:60] if prefix and not slug.startswith(prefix) else slug
+
+
+# Title: the fixed reason id for a run_command question
+def command_confirm_reason(param, untrusted=False):
+    _secs, command, _asked = command_timeout(param)
+    if command_is_mutating(command):
+        return "command_mutating"
+    if command_wants_long_timeout(param):
+        return "command_long_timeout"
+    if untrusted and command_read_only_tier(command) == "read":
+        return "command_flagged_read"
+    return "command_not_allowlisted"
+
+
 # Title: the verb of a routine action's parameter (save / list / run / None)
 def routine_verb(parameter):
     from .memory import parse_routine_command
@@ -1591,7 +1720,8 @@ class ToolRegistry:
         return self.get(name).fallback_tools
 
     def is_destructive(self, action, parameter="", resolve_path=None, enter_safe=False,
-                       dialog_key_safe=False, untrusted=False, work_dirs=None, request=""):
+                       dialog_key_safe=False, untrusted=False, work_dirs=None, request="",
+                       browser_submit=None):
         """Single source of truth for the confirmation gate. Mirrors (and
         can replace) AgentLoop._is_destructive. enter_safe: press_key Enter
         goes to an app this phase opened, in front, outside the
@@ -1602,7 +1732,10 @@ class ToolRegistry:
         CONTEXT FLAG). work_dirs: the user's work folders for file writes
         (None = only overwriting asks, the older rule, for callers that do
         not know them). request: the user's own request (a risky write target
-        it names asks instead of being refused)."""
+        it names asks instead of being refused). browser_submit: the kind of
+        browser_submit_kind for browser_press_key Enter ("search" never asks,
+        "private" asks, "unknown" asks only when untrusted; None = not judged,
+        the older rule: Enter always asks)."""
         if action == "run_command":
             # Read-only allowlist; anything else asks (RUN_COMMAND READ-ONLY ALLOWLIST).
             return command_needs_question(parameter, untrusted=untrusted)
@@ -1634,6 +1767,11 @@ class ToolRegistry:
         if action == "hotkey":
             return normalized_key in _DANGEROUS_HOTKEYS
         if action in ("press_key", "browser_press_key"):
+            if (action == "browser_press_key" and browser_submit is not None
+                    and normalized_key in {"enter", "return"}):
+                if browser_submit == "search":
+                    return False
+                return browser_submit == "private" or bool(untrusted)
             if action == "press_key" and enter_safe and normalized_key in {"enter", "return"}:
                 return False
             if action == "press_key" and dialog_key_safe and normalized_key in {
@@ -1654,7 +1792,7 @@ class ToolRegistry:
 
     def requires_confirmation(self, action, parameter="", resolve_path=None, enter_safe=False,
                               dialog_key_safe=False, untrusted=False, work_dirs=None,
-                              request=""):
+                              request="", browser_submit=None):
         """Whether AgentLoop must ask before running this action.
 
         Most confirmation-worthy operations are destructive dynamically (for
@@ -1666,8 +1804,60 @@ class ToolRegistry:
         return spec.requires_confirmation or self.is_destructive(
             action, parameter, resolve_path=resolve_path, enter_safe=enter_safe,
             dialog_key_safe=dialog_key_safe, untrusted=untrusted, work_dirs=work_dirs,
-            request=request,
+            request=request, browser_submit=browser_submit,
         )
+
+    # Title: the fixed reason id for a confirmation the gate asks, or ""
+    def confirmation_reason(self, action, parameter="", resolve_path=None, enter_safe=False,
+                            dialog_key_safe=False, untrusted=False, work_dirs=None,
+                            request="", browser_submit=None, submit_label=""):
+        """"" when requires_confirmation is False, else one id from the
+        branch that asks (CONFIRMATION REASON IDS)."""
+        if not self.requires_confirmation(
+                action, parameter, resolve_path=resolve_path, enter_safe=enter_safe,
+                dialog_key_safe=dialog_key_safe, untrusted=untrusted, work_dirs=work_dirs,
+                request=request, browser_submit=browser_submit):
+            return ""
+        if action in SPEC_CONFIRM_REASONS and self.get(action).requires_confirmation:
+            return SPEC_CONFIRM_REASONS[action]
+        if action == "run_command":
+            return command_confirm_reason(parameter, untrusted)
+        if action in FILE_WRITE_ACTIONS:
+            try:
+                path = write_target(action, parameter)
+                if callable(resolve_path):
+                    path = resolve_path(path)
+                exists = os.path.exists(os.path.expandvars(os.path.expanduser(path)))
+                if work_dirs is None:
+                    reason = ("overwrite" if exists else write_target_problem(path)
+                              or ("untrusted" if untrusted else ""))
+                else:
+                    reason = write_verdict(path, work_dirs, untrusted, exists, request)[1]
+            except Exception:
+                reason = ""
+            return "write_" + {"untrusted": "flagged"}.get(reason, reason or "unknown")
+        if action == "remember":
+            return "remember_flagged"
+        if action == "routine":
+            return "routine_save"
+        if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(parameter):
+            return "send_chord"
+        key = "+".join(p.strip().lower() for p in str(parameter or "").split("+") if p.strip())
+        if action == "hotkey":
+            return "close_hotkey"
+        if action in ("press_key", "browser_press_key"):
+            if key == "delete":
+                return "delete_key"
+            if action == "browser_press_key" and browser_submit == "private":
+                return "browser_submit_" + (submit_label or "private")
+            if action == "browser_press_key" and browser_submit is not None:
+                return "browser_submit_unknown_flagged"
+            return "browser_enter" if action == "browser_press_key" else "enter_key"
+        if action == "click_coords":
+            return "click_coords"
+        if action in CLICK_FAMILY + ("browser_click",):
+            return "risky_control"
+        return "destructive_tool"
 
     # -- Learned reliability (design doc #7: statistics, not ML) -------------
 

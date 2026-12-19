@@ -32,6 +32,7 @@ Pure classification (classify) is separate from the OS probe
 """
 
 import fnmatch
+import inspect
 import os
 import re
 import string
@@ -44,6 +45,7 @@ from .config import (
     extra_protected_paths, is_risky_control, is_safe_control, memory_db_path,
     risky_control_effect, sensitive_field_kind, sensitive_field_refusal, unattended_mode,
 )
+from .tools import reason_id
 from .tools import (GIT_DESTRUCTIVE_RX, _outside_quotes, command_is_mutating,
                     command_read_only_tier, command_start_folder, command_timeout)
 
@@ -1096,11 +1098,18 @@ def redact_never_read(d):
     return d
 
 
-def _ask(api, question):
+def _ask(api, question, reason=""):
     ask = getattr(api, "_guard_ask", None)
     if not callable(ask):
         return "no-prompt"
     try:
+        params = inspect.signature(ask).parameters
+    except (TypeError, ValueError):
+        params = {}
+    try:
+        if "reason" in params:
+            # A fixed id from the hold's label ("[Confirm] asked: reason=guard_...").
+            return ask(question, reason=reason_id(reason, "guard_"))
         return ask(question)
     except Exception:
         return "no"
@@ -1119,7 +1128,7 @@ def gate(api, action, param):
         return d, "unattended", blocked_text(d, "nobody can approve it in an unattended run")
     pre = getattr(api, "_guard_preapproved", None) == (action, str(param))
     if not pre:
-        verdict = _ask(api, d.question)
+        verdict = _ask(api, d.question, d.reason)
         if verdict != "yes":
             outcome = {"no-prompt": "no-prompt", None: "stopped"}.get(verdict, "denied")
             print(f"[Guard] blocked ({outcome})")
@@ -1128,7 +1137,7 @@ def gate(api, action, param):
             return d, outcome, blocked_text(d, why)
     if d.protected:
         verdict = _ask(api, f"{d.protected} is a protected location. Really {d.what}? "
-                            "Say yes again only if you are sure.")
+                            "Say yes again only if you are sure.", "protected location")
         if verdict != "yes":
             outcome = {"no-prompt": "no-prompt", None: "stopped"}.get(verdict, "denied")
             print(f"[Guard] blocked ({outcome}, protected location)")
