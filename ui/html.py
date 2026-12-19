@@ -156,6 +156,7 @@ button.mini:hover{background:var(--surface)}
 .btn-save{flex:1;background:var(--accent);color:#04141c;border:none;padding:8px;border-radius:6px;cursor:pointer;font-size:.8em;font-weight:600}
 .btn-save:hover{background:var(--accent2)}
 .msg.confirm .confirm-buttons{display:flex;gap:8px;margin-top:8px}
+.msg.confirm .confirm-q{white-space:pre-line}
 .btn-cancel{flex:1;background:var(--surface2);color:var(--text);border:1px solid var(--border);padding:8px;border-radius:6px;cursor:pointer;font-size:.8em}
 .btn-cancel:hover{border-color:var(--accent)}
 .card-note{font-size:.66em;color:var(--muted2);font-family:'DM Mono',monospace;margin-top:6px}
@@ -1080,6 +1081,7 @@ function showConfirmPrompt(question){
   closeConfirmPrompt();
   const box=addMsg('', 'assistant confirm');
   const q=document.createElement('div');
+  q.className='confirm-q';   // a guard warning sits on its own line above the card
   q.textContent=String(question||'');
   box.appendChild(q);
   const row=document.createElement('div');

@@ -76,7 +76,8 @@ from . import live_state as window_events
 from .tools import (CLICK_FAMILY, FILE_WRITE_ACTIONS, READ_RESULT_CHARS, RUN_COMMAND_TIMEOUT_S,
                     SPECS, WRITE_PROBLEM_TEXT, action_entry, action_menu, arg_problem,
                     command_is_mutating, command_opens_something, command_read_only_tier,
-                    command_timeout, describe_command, is_send_chord, normalize_chord,
+                    command_start_folder, command_timeout, describe_command, is_send_chord,
+                    normalize_chord,
                     write_target, write_verdict)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
 from .tts import call_speech, dropped_count as tts_dropped_count
@@ -2462,6 +2463,20 @@ class AgentLoop:
             return "send chord"
         return ""
 
+    # Title: one content-free audit line for a step the user said no to
+    def _audit_declined(self, action, param, decision):
+        """audit.jsonl gets the action name, the decision (declined |
+        unclear), the parameter's length and, for run_command, a folder kind
+        (guard.folder_kind): never the command, a path or any other text."""
+        try:
+            from . import audit
+
+            audit.record(action, "", "declined",
+                         guard={"decision": decision, "reason": "agent confirmation"},
+                         fields=guard.audit_fields(action, param, self.api))
+        except Exception:
+            pass
+
     def _confirmation_question(self, action, parameter, request=""):
         # Spoken and shown only (speak, caption, the typed prompt); never logged.
         untrusted = task_untrusted(self.api)
@@ -2525,10 +2540,16 @@ class AgentLoop:
             path = self.api._resolve_path_placeholders(str(parameter).strip().strip('"').strip())
             return f"'{path}' already exists. Save over it and replace it?"
         if action == "run_command":
-            # The purpose in plain words (a fixed phrase per verb), the
-            # command cut to one line, and a longer timeout stated.
+            # The purpose in plain words (a fixed phrase per verb), the folder
+            # it works in (after any cd in it), the command (300 chars), and a
+            # longer timeout stated.
             secs, command, _asked = command_timeout(parameter)
-            text = f"Run a command to {describe_command(command)}: {confirm_excerpt(command)}"
+            start, where, _problem = guard.command_run_folder(
+                parameter, getattr(self.api, "_resolve_path_placeholders", None))
+            place = (f"in {where}" if where
+                     else f"in a folder it switches to (it starts in {start})")
+            text = (f"Run a command to {describe_command(command)} {place}: "
+                    f"{confirm_excerpt(command)}")
             if command_is_mutating(command):
                 text += " -- this can't easily be undone"
             elif untrusted:
@@ -3418,6 +3439,11 @@ class AgentLoop:
                 # A save the action itself would refuse (format, clash...):
                 # nothing to confirm; the refusal says why.
                 needs_confirm = False
+            if needs_confirm and action == "run_command" and command_start_folder(
+                    param, self.api._resolve_path_placeholders)[1]:
+                # The [in=] folder does not exist: the action runs nothing and
+                # says so, so there is nothing to ask about.
+                needs_confirm = False
             gate_label = self._gate_label(action, param, untrusted_now, task) if needs_confirm else ""
             if gate_label:
                 print(f"  [Confirm] asking ({gate_label})")
@@ -3436,12 +3462,19 @@ class AgentLoop:
                 confirm_q = self._confirmation_question(action, gate_param, request=task)
                 # The destructive guard's own wording ("Delete 'x' and its
                 # contents?") when it would hold this step too: one question.
+                # For run_command its warning goes above the card, which keeps
+                # the command and the folder.
                 held = guard.preview(self.api, action, param)
                 if held.verdict == "confirm" and held.question:
-                    confirm_q = held.question
+                    if action == "run_command":
+                        warning = held.warning or f"Warning: this would {held.what}."
+                        confirm_q = f"{warning}\n{confirm_q}"
+                    else:
+                        confirm_q = held.question
                 verdict = self._ask_confirmation(confirm_q, input_mode,
                                                  offer_remember=offer_remember)
                 if verdict == "other":
+                    self._audit_declined(action, param, "new-request")
                     return self._new_request_end(steps_taken, step_times)
                 if verdict == "unclear":
                     verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode,
@@ -3451,10 +3484,15 @@ class AgentLoop:
                 if verdict is None:
                     return {"success": False, "error": "Stopped by user"}
                 if verdict == "other":
+                    self._audit_declined(action, param, "new-request")
                     return self._new_request_end(steps_taken, step_times)
 
                 if on_step:
                     on_step(steps_taken, "confirm", param, confirm_q)
+
+                if verdict != "yes":
+                    self._audit_declined(action, param,
+                                         "unclear" if verdict == "unclear" else "declined")
 
                 if verdict == "unclear":
                     # Fail closed: the phase ends here. Not a refusal (no

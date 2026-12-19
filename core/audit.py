@@ -41,15 +41,22 @@ _lock = threading.Lock()
 # ============================================================
 # {"ts", "tool", "args", "window", "control", "result", "detail", "guard",
 # "ms"}: ts is local ISO time; result is ok | unverified (ran, effect not
-# confirmed: open_url) | failed | blocked | refused;
+# confirmed: open_url) | failed | blocked | refused | declined;
 # guard is {"decision", "reason", "what", "protected"} (decision: allow,
 # approved, denied, refused, unattended, no-prompt, stopped). "asked": "yes"
 # is added when the agent's own confirmation gate asked the user and they
 # said yes before this action ran (absent otherwise). Text fields are
 # cut (MAX_FIELD_CHARS) so one line stays small; args keep MAX_ARGS_CHARS.
+# A step the user declined (or answered unclearly) at the agent's own
+# question has result "declined", empty args and only content-free fields:
+# cmd_len / param_len and, for run_command, folder (a kind such as home,
+# project, repo, mistai, temp, user-folder, other; never a path). run_command
+# entries from the executor carry cmd_len and folder too.
 
 MAX_FIELD_CHARS = 500
 MAX_ARGS_CHARS = 4000
+# Extra fields make_entry keeps (numbers and fixed labels only).
+EXTRA_FIELDS = ("cmd_len", "param_len", "folder")
 
 
 def _cut(value, limit):
@@ -58,7 +65,7 @@ def _cut(value, limit):
 
 
 def make_entry(tool, args, result, window="", control="", detail="", guard=None, ms=None,
-               asked=None):
+               asked=None, fields=None):
     entry = {
         "ts": datetime.now().isoformat(timespec="milliseconds"),
         "tool": str(tool or ""),
@@ -71,6 +78,12 @@ def make_entry(tool, args, result, window="", control="", detail="", guard=None,
     }
     if asked:
         entry["asked"] = str(asked)
+    for key in EXTRA_FIELDS:
+        value = (fields or {}).get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            entry[key] = value
+        elif value:
+            entry[key] = _cut(value, 40)
     if ms is not None:
         entry["ms"] = int(ms)
     return entry
@@ -182,6 +195,9 @@ def format_entry(e):
         head += f" ({g['reason']})"
     if e.get("asked"):
         head += f" asked={e['asked']}"
+    for key in EXTRA_FIELDS:
+        if key in e:
+            head += f" {key}={e[key]}"
     lines = [head]
     if e.get("window") or e.get("control"):
         lines.append(f"    window: {e.get('window', '')!r}  control: {e.get('control', '')!r}")

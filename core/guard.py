@@ -16,11 +16,12 @@
 #   3. DECISION
 #   4. PROTECTED LOCATIONS
 #   5. PATHS IN A COMMAND OR PARAMETER
-#   6. CLASSIFY: UI INPUT
-#   7. CLASSIFY: FILES AND COMMANDS
-#   8. CLASSIFY
-#   9. READING THE UI (REAL DESKTOP)
-#   10. GATE
+#   6. STATEMENTS AND THE FOLDER EACH RUNS IN
+#   7. CLASSIFY: UI INPUT
+#   8. CLASSIFY: FILES AND COMMANDS
+#   9. CLASSIFY
+#   10. READING THE UI (REAL DESKTOP)
+#   11. GATE
 # ============================================================
 
 """
@@ -43,7 +44,8 @@ from .config import (
     extra_protected_paths, is_risky_control, is_safe_control, memory_db_path,
     risky_control_effect, sensitive_field_kind, sensitive_field_refusal, unattended_mode,
 )
-from .tools import GIT_DESTRUCTIVE_RX, command_is_mutating
+from .tools import (GIT_DESTRUCTIVE_RX, _outside_quotes, command_is_mutating,
+                    command_read_only_tier, command_start_folder, command_timeout)
 
 
 # ============================================================
@@ -189,6 +191,7 @@ class Decision:
     window: str = ""                 # for the audit
     control: str = ""
     password: bool = False           # typing goes into a password field (audit: length only)
+    warning: str = ""                # a sentence shown above run_command's card
 
     @property
     def held(self):
@@ -242,6 +245,30 @@ def repo_root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+# Title: MistAI's own folders (the source folder, and the program folder when built)
+def own_folders():
+    """The folders MistAI itself lives in: its source folder and, in a built
+    app, the folder of MistAI.exe."""
+    import sys
+
+    out = [repo_root()]
+    if getattr(sys, "frozen", False):
+        out.append(os.path.dirname(os.path.abspath(sys.executable)))
+    return out
+
+
+# Title: the own folder a path is in (as the user would write it), or ""
+def own_folder_hit(path):
+    n = _norm(path)
+    if not n:
+        return ""
+    for own in own_folders():
+        o = _norm(own)
+        if o and (n == o or n.startswith(o.rstrip("\\") + "\\")):
+            return os.path.abspath(own)
+    return ""
+
+
 def _drive_roots():
     try:
         import ctypes
@@ -285,7 +312,7 @@ def _mistai_siblings(root):
 
 
 def static_protected_entries():
-    trees = [repo_root(), *_mistai_siblings(repo_root()),
+    trees = [*own_folders(), *_mistai_siblings(repo_root()),
              os.path.dirname(os.path.join(os.path.expanduser("~"), "MistAI", "x")),
              *extra_protected_paths()]
     db_dir = os.path.dirname(memory_db_path())
@@ -420,9 +447,13 @@ def _expand(token):
     return os.path.expandvars(os.path.expanduser(t))
 
 
-def command_paths(command, cwd=None):
-    cwd = cwd or os.getcwd()
-    out = []
+_ABS_PATH_RX = re.compile(r"[A-Za-z]:|\\\\")
+
+
+# Title: the path-like tokens of a command, expanded, with whether each looks like a path
+def _path_tokens(command):
+    """(expanded token, looks like a path) for each argument that could be a
+    path; flags, /switches and URLs are skipped."""
     for a, b, c in _TOKEN_RX.findall(str(command or "")):
         tok = a or b or c
         if (not tok or tok.startswith("-") or re.fullmatch(r"/[A-Za-z?]{1,10}(?::\S*)?", tok)
@@ -431,13 +462,192 @@ def command_paths(command, cwd=None):
         t = _expand(tok)
         pathish = bool(re.match(r"[A-Za-z]:|\\\\|~|\.{1,2}[\\/]|\.{1,2}$", t)) or "\\" in t or "/" in t \
             or any(ch in t for ch in "*?")
+        yield t, pathish
+
+
+def command_paths(command, cwd=None):
+    """The command's path arguments, relative ones joined to ``cwd`` (the
+    folder it runs in; this process's folder when not given)."""
+    cwd = cwd or os.getcwd()
+    out = []
+    for t, pathish in _path_tokens(command):
         if not pathish:
             if not os.path.exists(os.path.join(cwd, t)):
                 continue
-        if not re.match(r"[A-Za-z]:|\\\\", t):
+        if not _ABS_PATH_RX.match(t):
             t = os.path.join(cwd, t)
         out.append(t)
     return out
+
+
+# ============================================================
+# STATEMENTS AND THE FOLDER EACH RUNS IN
+# ============================================================
+# A command is split into statements at ; && || and line breaks outside
+# quotes. The start folder carries from statement to statement; cd, chdir,
+# sl, Set-Location, pushd and Push-Location with a literal path change it
+# (Pop-Location / popd go back). A folder change that cannot be worked out
+# (a variable, a sub-expression, "cd -", a non-file drive, a change inside a
+# pipeline or script block) makes the folder unknown (None) from there on.
+
+_CD_VERBS = frozenset({"cd", "chdir", "sl", "set-location", "pushd", "push-location"})
+_PUSH_VERBS = frozenset({"pushd", "push-location"})
+_POP_VERBS = frozenset({"popd", "pop-location"})
+_CD_VALUE_PARAMS = frozenset({"-stackname"})
+
+
+# Title: split a command into statements at ; && || and line breaks outside quotes
+def command_statements(command):
+    text = str(command or "")
+    masked = _outside_quotes(text)
+    out, start, i = [], 0, 0
+    while i < len(masked):
+        if masked[i:i + 2] in ("&&", "||"):
+            out.append(text[start:i])
+            i += 2
+            start = i
+            continue
+        if masked[i] in ";\r\n":
+            out.append(text[start:i])
+            start = i + 1
+        i += 1
+    out.append(text[start:])
+    return [s.strip() for s in out if s.strip()]
+
+
+# Title: the folder a cd-style statement moves to (None when it cannot be worked out)
+def _cd_resolve(args, cur):
+    skip_next, target = False, ""
+    for a in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if a.lower() in _CD_VALUE_PARAMS:
+            skip_next = True
+            continue
+        if a.startswith("-") and a != "-":
+            continue
+        target = a
+        break
+    if not target:
+        return cur                      # PowerShell 5.1: a bare cd stays put
+    if target == "-" or re.search(r"[$(`*?{]", target):
+        return None
+    t = _expand(target)
+    if re.search(r"[$(`]", t) or re.match(r"[A-Za-z][A-Za-z0-9_]+:", t):
+        return None                     # a variable left, or Env:, HKLM: and the like
+    if re.fullmatch(r"[A-Za-z]:", t):
+        return None                     # drive-relative: that drive's own current folder
+    if _ABS_PATH_RX.match(t):
+        return os.path.normpath(t)
+    if cur is None:
+        return None
+    return os.path.normpath(os.path.join(cur, t))
+
+
+# Title: each statement of a command with the folder it runs in
+def statement_folders(command, start):
+    """[(statement, folder or None when unknown, is a folder change)]."""
+    cur, stack, out = start, [], []
+    for stmt in command_statements(command):
+        found = _TOKEN_RX.findall(stmt)
+        toks = [a or b or c for a, b, c in found]
+        verb = toks[0].lower() if toks else ""
+        if verb in _CD_VERBS:
+            out.append((stmt, cur, True))
+            if verb in _PUSH_VERBS:
+                stack.append(cur)
+            if re.search(r"[|(){}`]", _outside_quotes(stmt)):
+                cur = None               # a pipeline, sub-expression or script block
+            else:
+                cur = _cd_resolve(toks[1:], cur)
+            continue
+        if verb in _POP_VERBS:
+            out.append((stmt, cur, True))
+            cur = stack.pop() if stack else None
+            continue
+        out.append((stmt, cur, False))
+        # A folder change later in this statement (a pipeline or script block).
+        bare = [c.lower() for _a, _b, c in found[1:] if c]
+        if any(t in _CD_VERBS or t in _POP_VERBS for t in bare):
+            cur = None
+    return out
+
+
+# Title: where a run_command parameter does its work, for the confirm card
+def command_run_folder(param, resolve=None):
+    """(start folder, the folder its changing statements run in (None when a
+    folder change could not be worked out), problem "" | "missing")."""
+    text = str(param or "")
+    if callable(resolve):
+        try:
+            text = resolve(text)
+        except Exception:
+            pass
+    start, problem = command_start_folder(text)
+    if problem:
+        return start, start, problem
+    rows = [(s, f) for s, f, cd in statement_folders(command_timeout(text)[1], start) if not cd]
+    if not rows:
+        return start, start, ""
+    changing = [r for r in rows if command_is_mutating(r[0])] or rows
+    return start, changing[-1][1], ""
+
+
+# Title: a content-free label for a folder, for the audit trail
+def folder_kind(path, api=None):
+    """mistai (MistAI's own folder) | project (the open project) | repo
+    (inside a git repository) | temp | home | user-folder (Desktop,
+    Documents, Downloads...) | home-subfolder | other | unknown (None) |
+    missing. Never the path itself."""
+    import tempfile
+
+    if path is None:
+        return "unknown"
+    if not os.path.isdir(path):
+        return "missing"
+    if own_folder_hit(path):
+        return "mistai"
+    n = _norm(path)
+
+    # Title: whether the normalised path n is the folder f or inside it
+    def inside(f):
+        g = _norm(f)
+        return bool(g) and (n == g or n.startswith(g.rstrip("\\") + "\\"))
+
+    root = getattr(getattr(api, "workspace", None), "project_root", None)
+    if isinstance(root, str) and root and inside(root):
+        return "project"
+    probe = os.path.abspath(path)
+    for _ in range(40):
+        if os.path.exists(os.path.join(probe, ".git")):
+            return "repo"
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if inside(tempfile.gettempdir()):
+        return "temp"
+    home = os.path.expanduser("~")
+    if n == _norm(home):
+        return "home"
+    if any(inside(f) for f in _shell_folders()):
+        return "user-folder"
+    return "home-subfolder" if inside(home) else "other"
+
+
+# Title: content-free audit fields for an action (lengths and a folder kind)
+def audit_fields(action, param, api=None):
+    text = str(param or "")
+    if action != "run_command":
+        return {"param_len": len(text)}
+    resolve = getattr(api, "_resolve_path_placeholders", None)
+    try:
+        _start, where, problem = command_run_folder(text, resolve if callable(resolve) else None)
+        kind = "missing" if problem else folder_kind(where, api)
+    except Exception:
+        kind = "unknown"
+    return {"cmd_len": len(command_timeout(text)[1]), "folder": kind}
 
 
 # ============================================================
@@ -588,6 +798,102 @@ def classify_ui(action, param, ctx, row=None):
 # CLASSIFY: FILES AND COMMANDS
 # ============================================================
 
+_GIT_C_RX = re.compile(r"(?<![\w-])git(?:\.exe)?\s+-C\s+(\"[^\"]*\"|'[^']*'|\S+)", re.I)
+
+
+# Title: a hold for a command touching a protected location
+def _protected_decision(hit, deleting):
+    what = f"{'delete' if deleting else 'change'} files in the protected location {hit}"
+    d = _confirm("protected location", what)
+    d.protected = hit
+    d.warning = f"Warning: this would {what}."
+    return d
+
+
+# Title: the strong hold for a command acting inside MistAI's own folder
+def _own_folder_decision(own, deleting):
+    what = f"{'delete' if deleting else 'change'} files inside MistAI's own folder {own}"
+    d = _confirm("mistai folder", what,
+                 question=f"Warning: this would {what}. That can break MistAI. Proceed?")
+    d.protected = own
+    d.warning = f"Warning: this would {what}. That can break MistAI."
+    return d
+
+
+# Title: a statement's targets in a known folder, and whether the folder itself was used
+def _statement_targets(stmt, folder):
+    """(paths, used the folder): relative arguments are joined to ``folder``;
+    a statement with no path argument also works in the folder (used)."""
+    paths, used = [], False
+    for t, pathish in _path_tokens(stmt):
+        if _ABS_PATH_RX.match(t):
+            paths.append(t)
+        elif pathish or os.path.exists(os.path.join(folder, t)):
+            paths.append(os.path.join(folder, t))
+            used = True
+    return paths, used or not paths
+
+
+# Title: the guard's decision for one run_command parameter
+def classify_command(param, entries, cwd=None):
+    """Protected-location check for run_command. ``cwd`` is the folder it
+    starts in (None = the [in=] folder or home, like the action). Each
+    statement's relative paths resolve from the folder it really runs in
+    (cd / Set-Location / Push-Location followed); a delete that names no path
+    acts on that folder; anything inside MistAI's own folder gets the strong
+    warning; a delete after a folder change that cannot be worked out asks."""
+    start = cwd
+    if start is None:
+        start, problem = command_start_folder(param)
+        if problem:
+            return Decision()            # nothing runs: the action says the folder is missing
+    command = command_timeout(param)[1]
+    mutating = command_is_mutating(command)
+    if not mutating and command_read_only_tier(command):
+        return Decision()                # on the read-only allowlist
+    deleting = bool(_DELETE_VERB_RX.search(command) or GIT_DESTRUCTIVE_RX.search(command))
+    targets, own, unknown = [], "", False
+    for stmt, folder, is_cd in statement_folders(command, start):
+        if is_cd:
+            continue
+        acts = not command_read_only_tier(stmt)        # anything off the allowlist
+        stmt_deletes = bool(_DELETE_VERB_RX.search(stmt) or GIT_DESTRUCTIVE_RX.search(stmt))
+        if folder is None:
+            toks = list(_path_tokens(stmt))
+            absolute = [t for t, _p in toks if _ABS_PATH_RX.match(t)]
+            targets += absolute if (mutating or acts) else []
+            if stmt_deletes and (not absolute or any(p and not _ABS_PATH_RX.match(t)
+                                                     for t, p in toks)):
+                unknown = True
+            continue
+        paths, used = _statement_targets(stmt, folder)
+        targets += paths if (mutating or acts) else []
+        if GIT_DESTRUCTIVE_RX.search(stmt):
+            m = _GIT_C_RX.search(stmt)
+            targets.append(_expand(m.group(1).strip('"\'')) if m else folder)
+        if stmt_deletes and not paths:
+            targets.append(folder)       # e.g. Get-ChildItem -File | Remove-Item
+        if used and acts:
+            own = own or own_folder_hit(folder)
+    for p in targets:
+        own = own or own_folder_hit(p)
+    if own:
+        return _own_folder_decision(own, deleting)
+    if not mutating:
+        return Decision()                # only MistAI's own folder is checked for these
+    for p in targets:
+        hit = display(protected_hit(p, entries, deleting=deleting))
+        if hit:
+            return _protected_decision(hit, deleting)
+    if unknown:
+        what = "delete files in a folder the command switches to that could not be worked out"
+        d = _confirm("unknown folder", what)
+        d.warning = ("Warning: this command changes folder in a way I can't follow, so I can't "
+                     "tell which files it would delete.")
+        return d
+    return Decision()
+
+
 def classify_paths(action, param, entries, resolve=None, cwd=None):
     """Protected-location check for commands and file tools; Decision."""
     text = str(param or "")
@@ -597,22 +903,7 @@ def classify_paths(action, param, entries, resolve=None, cwd=None):
         except Exception:
             pass
     if action == "run_command":
-        if not command_is_mutating(text):
-            return Decision()
-        deleting = bool(_DELETE_VERB_RX.search(text) or GIT_DESTRUCTIVE_RX.search(text))
-        paths = command_paths(text, cwd)
-        git = GIT_DESTRUCTIVE_RX.search(text)
-        if git:
-            m = re.search(r"(?<![\w-])git(?:\.exe)?\s+-C\s+(\"[^\"]*\"|'[^']*'|\S+)", text, re.I)
-            paths.append(_expand(m.group(1).strip('"\'')) if m else (cwd or os.getcwd()))
-        for p in paths:
-            hit = display(protected_hit(p, entries, deleting=deleting))
-            if hit:
-                d = _confirm("protected location", f"{'delete' if deleting else 'change'} files in "
-                             f"the protected location {hit}")
-                d.protected = hit
-                return d
-        return Decision()
+        return classify_command(text, entries, cwd)
     if action in FILE_WRITE_ACTIONS:
         path = text.split("|||", 1)[0].strip().strip('"')
         if path and os.path.exists(_expand(path)):

@@ -2177,7 +2177,7 @@ def test_run_command_timeout_result_says_it_was_stopped(monkeypatch, tmp_path):
     api = _api_with_workspace(tmp_path)
     seen = {}
 
-    def slow(args, timeout, stop_event=None):
+    def slow(args, timeout, stop_event=None, cwd=None):
         seen["timeout"] = timeout
         raise subprocess.TimeoutExpired(args, timeout, output="", stderr="")
 
@@ -2194,12 +2194,13 @@ def test_run_command_timeout_result_says_it_was_stopped(monkeypatch, tmp_path):
 def test_run_command_stopped_result(monkeypatch, tmp_path):
     api = _api_with_workspace(tmp_path)
 
-    def stopped(args, timeout, stop_event=None):
+    def stopped(args, timeout, stop_event=None, cwd=None):
         raise _rc_api.CommandStopped("partial", "")
 
     monkeypatch.setattr("core.api.run_bounded", stopped)
     assert not Api._act_run_command(api, "Start-Sleep 999")
-    assert api.last_result_text.startswith("COMMAND STOPPED")
+    assert api.last_result_text.startswith("RAN IN: ")
+    assert api.last_result_text.splitlines()[1].startswith("COMMAND STOPPED")
     assert "partial" not in api.last_result_text
     assert api.last_command_result["stopped"]
 
@@ -2209,7 +2210,7 @@ def test_run_command_passes_the_stop_flag(monkeypatch, tmp_path):
     api._stop_requested = threading.Event()
     seen = {}
 
-    def fake(args, timeout, stop_event=None):
+    def fake(args, timeout, stop_event=None, cwd=None):
         seen["stop"] = stop_event
         return subprocess.CompletedProcess(args, 0, "ok", "")
 
@@ -2224,6 +2225,80 @@ def test_command_timeout_prefix_is_parsed_and_capped():
     assert _rc_tools.command_timeout(" [ TIMEOUT = 600s ]  Get-Date") == (120, "Get-Date", 600)
     # A PowerShell type literal is not a timeout.
     assert _rc_tools.command_timeout("[Environment]::OSVersion")[0] == 30
+    assert _rc_tools.command_timeout("[timeout=0] Get-Date") == (1, "Get-Date", 0)
+
+
+# Start folder (safety batch 2b1, part 1): [in=folder], home by default, RAN IN.
+def test_in_prefix_is_parsed_in_either_order_and_quoted():
+    opts = _rc_tools.command_options
+    assert opts("Get-Date") == (30, "Get-Date", 0, "")
+    assert opts("[in=C:\\x y] Get-Date") == (30, "Get-Date", 0, "C:\\x y")
+    assert opts("[timeout=60] [in='C:\\a b'] dir") == (60, "dir", 60, "C:\\a b")
+    assert opts('[in="C:\\q"] [timeout=90] dir') == (90, "dir", 90, "C:\\q")
+    # command_timeout keeps its 3-tuple and drops the folder prefix too.
+    assert _rc_tools.command_timeout("[in=C:\\x] Get-Date") == (30, "Get-Date", 0)
+
+
+def test_start_folder_is_home_without_a_prefix_and_never_this_process_folder():
+    folder, problem = _rc_tools.command_start_folder("Get-ChildItem")
+    assert folder == os.path.expanduser("~") and problem == ""
+    assert os.path.normcase(folder) != os.path.normcase(os.getcwd()) or \
+        os.path.normcase(os.getcwd()) == os.path.normcase(os.path.expanduser("~"))
+
+
+def test_start_folder_resolves_placeholders_and_flags_a_missing_folder(tmp_path):
+    resolve = lambda p: p.replace("{tmp}", str(tmp_path))  # noqa: E731
+    assert _rc_tools.command_start_folder("[in={tmp}] dir", resolve) == (str(tmp_path), "")
+    missing = tmp_path / "nope"
+    got = _rc_tools.command_start_folder(f"[in={missing}] dir")
+    assert got == (str(missing), "missing")
+
+
+def _rc_capture(monkeypatch, seen):
+    def fake(args, timeout, stop_event=None, cwd=None):
+        seen["cwd"] = cwd
+        seen["args"] = args
+        return subprocess.CompletedProcess(args, 0, "ok", "")
+    monkeypatch.setattr("core.api.run_bounded", fake)
+
+
+def test_run_command_starts_in_home_and_says_ran_in(monkeypatch, tmp_path):
+    api = _api_with_workspace(tmp_path)
+    seen = {}
+    _rc_capture(monkeypatch, seen)
+    assert Api._act_run_command(api, "Get-Date")
+    home = os.path.expanduser("~")
+    assert seen["cwd"] == home
+    assert api.last_result_text.splitlines()[0] == f"RAN IN: {home}"
+    assert "COMMAND COMPLETED SUCCESSFULLY" in api.last_result_text
+    assert seen["args"][-1] == "Get-Date"
+
+
+def test_run_command_in_prefix_sets_the_folder_and_is_not_sent(monkeypatch, tmp_path):
+    api = _api_with_workspace(tmp_path)
+    seen = {}
+    _rc_capture(monkeypatch, seen)
+    assert Api._act_run_command(api, f"[timeout=40] [in={tmp_path}] git status")
+    assert seen["cwd"] == str(tmp_path)
+    assert seen["args"][-1] == "git status"
+    assert api.last_result_text.startswith(f"RAN IN: {tmp_path}\n")
+    assert api.last_command_result["folder"] == str(tmp_path)
+
+
+def test_run_command_with_a_missing_folder_runs_nothing(monkeypatch, tmp_path):
+    api = _api_with_workspace(tmp_path)
+    called = []
+    monkeypatch.setattr("core.api.run_bounded", lambda *a, **k: called.append(1))
+    missing = tmp_path / "not-here"
+    assert not Api._act_run_command(api, f"[in={missing}] Remove-Item *.tmp")
+    assert called == []
+    assert api.last_result_text.startswith("COMMAND NOT RUN: the folder given with [in=...]")
+    assert str(missing) in api.last_result_text
+
+
+def test_run_bounded_really_starts_in_the_given_folder(tmp_path):
+    got = _rc_api.run_bounded(_rc_py("import os; print(os.getcwd())"), 10, cwd=str(tmp_path))
+    assert os.path.normcase(got.stdout.strip()) == os.path.normcase(str(tmp_path))
 
 
 def test_long_timeout_asks_first_and_the_card_states_it(tmp_path):
@@ -2241,8 +2316,10 @@ def test_confirm_card_shows_purpose_and_the_command_to_300_chars():
     loop = AgentLoop(SimpleNamespace(_resolve_path_placeholders=lambda p: p), None)
     long_cmd = "Remove-Item -Recurse " + " ".join(f"C:\\tmp\\file{i}.txt" for i in range(40))
     q = loop._confirmation_question("run_command", long_cmd)
-    assert q.startswith("Run a command to delete files or folders: Remove-Item")
-    shown = q[len("Run a command to delete files or folders: "):q.index(" (+")]
+    # 2b1: the card also names the folder the command runs in (home by default).
+    lead = f"Run a command to delete files or folders in {os.path.expanduser('~')}: "
+    assert q.startswith(lead + "Remove-Item")
+    shown = q[len(lead):q.index(" (+")]
     assert len(shown.rstrip(".")) <= 300 and long_cmd.startswith(shown.rstrip(".").rstrip())
     assert f"(+{len(long_cmd) - 300} more characters)" in q
     assert "can't easily be undone" in q

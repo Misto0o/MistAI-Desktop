@@ -2492,14 +2492,15 @@ def test_the_router_fixed_text_does_not_grow():
 
 
 def test_the_agents_fixed_system_prompt_keeps_its_length():
-    # The agent's empty system prompt is pinned at 16,540 (facts never enter
-    # it: OWNERSHIP is dynamic and empty for this "none" task).
+    # The agent's empty system prompt is pinned at 16,538 (facts never enter
+    # it: OWNERSHIP is dynamic and empty for this "none" task; 16,540 before
+    # safety batch 2b1 named [in=folder] in run_command's menu line).
     api = SimpleNamespace(workspace=SimpleNamespace(context_block=lambda: ""),
                           _resolve_path_placeholders=lambda p: p)
     text = AgentLoop(api, None)._build_system("none", {"open_apps": []}, "", "", [])
     text = re.sub(r"CURRENT DATE/TIME: [^\n]*",
                   "CURRENT DATE/TIME: Wednesday, September 30, 2026 at 12:00 PM", text)
-    assert len(text) == 16_540, len(text)
+    assert len(text) == 16_538, len(text)
 
 
 def test_the_local_fallback_keeps_its_fixed_reply_for_an_about_me_question(monkeypatch, capsys):

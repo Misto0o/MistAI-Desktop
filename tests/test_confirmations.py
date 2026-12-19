@@ -83,6 +83,7 @@
 #   76. SENSITIVE FIELDS (ONE SHARED CHECK)
 #   77. STRICT CONFIRMATIONS AND NEW REQUESTS
 #   78. SAFETY BATCH 2A: OUTSIDE TEXT AND THE GATES
+#   79. SAFETY BATCH 2B1: RUN_COMMAND FOLDER, CARD, GUARD AND ALLOWLIST
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -4303,4 +4304,310 @@ def test_the_fixed_prompts_did_not_grow():
     text = AgentLoop(api, None)._build_system("none", {"open_apps": []}, "", "", [])
     text = re.sub(r"CURRENT DATE/TIME: [^\n]*",
                   "CURRENT DATE/TIME: Wednesday, September 30, 2026 at 12:00 PM", text)
-    assert len(text) == 16_540
+    assert len(text) == 16_538   # 2b1: run_command's menu line names [in=folder], 2 chars shorter
+
+
+# ============================================================
+# SAFETY BATCH 2B1: RUN_COMMAND FOLDER, CARD, GUARD AND ALLOWLIST
+# ============================================================
+# run_command starts in the home folder or its [in=folder]; the guard
+# resolves relative paths from the folder each statement really runs in
+# (cd / Set-Location / Push-Location followed), a delete that names no path
+# acts on that folder, and anything inside MistAI's own folder gets a strong
+# warning above the card (never in place of it). The read-only allowlist
+# refuses chaining and tricks; a declined step leaves a content-free audit
+# line. Normal use (listing, git status in a project, reading) asks nothing.
+
+from core.tools import command_options
+
+
+def _real_entries():
+    return guard_mod.static_protected_entries()
+
+
+def _own():
+    return os.path.abspath(guard_mod.repo_root())
+
+
+def _declined_entries():
+    return [e for e in audit_mod.tail(50, _cfg_mod.audit_path()) if e.get("result") == "declined"]
+
+
+# -- statements and folders ---------------------------------------------------------
+
+def test_statements_split_outside_quotes_only():
+    assert guard_mod.command_statements("a; b && c || d\ne") == ["a", "b", "c", "d", "e"]
+    assert guard_mod.command_statements("Get-ChildItem 'x;y' | Sort-Object") == [
+        "Get-ChildItem 'x;y' | Sort-Object"]
+
+
+def test_folder_changes_are_followed(tmp_path):
+    sub = tmp_path / "sub"
+    rows = guard_mod.statement_folders(
+        f"Set-Location '{tmp_path}'; cd sub; Remove-Item a.tmp; Push-Location ..; "
+        "Remove-Item b.tmp; Pop-Location; Remove-Item c.tmp", "C:\\start")
+    work = [(s.split()[-1], f) for s, f, cd in rows if not cd]
+    assert work == [("a.tmp", str(sub)), ("b.tmp", str(tmp_path)), ("c.tmp", str(sub))]
+
+
+@pytest.mark.parametrize("change", ["Set-Location $x", "cd -", "sl (Get-Item x)", "cd env:",
+                                    "Get-ChildItem | ForEach-Object { Set-Location $_ }"])
+def test_a_folder_change_that_cannot_be_followed_is_unknown(change):
+    rows = guard_mod.statement_folders(f"{change}; Remove-Item *.tmp", "C:\\start")
+    assert rows[-1][1] is None
+
+
+# -- part 3: the guard --------------------------------------------------------------
+
+def test_relative_delete_resolves_from_the_folder_it_runs_in_not_mistais(tmp_path, monkeypatch):
+    # The report's false alarm: Set-Location to a work folder, then a relative
+    # delete, judged while MistAI's process sits in its own folder.
+    monkeypatch.chdir(_own())
+    entries = _real_entries()
+    d = classify("run_command", f"Set-Location '{tmp_path}'; Remove-Item *.tmp", entries=entries)
+    assert not d.held
+    d = classify("run_command", f"[in={tmp_path}] Remove-Item *.tmp", entries=entries)
+    assert not d.held
+
+
+def test_a_delete_that_names_no_path_acts_on_its_folder(tmp_path):
+    entries = _real_entries()
+    d = classify("run_command", f"[in={_own()}] Get-ChildItem -File | Remove-Item", entries=entries)
+    assert d.verdict == "confirm" and d.reason == "mistai folder" and d.protected == _own()
+    assert "MistAI's own folder" in d.warning and _own() in d.warning
+    d = classify("run_command", f"[in={tmp_path}] Get-ChildItem -File | Remove-Item", entries=entries)
+    assert not d.held
+    # from home (the default start folder): the home folder itself is protected
+    d = classify("run_command", "Get-ChildItem -File | Remove-Item", entries=entries)
+    assert d.held and d.protected
+
+
+def test_anything_inside_mistais_folder_gets_the_strong_warning(tmp_path):
+    entries = _real_entries()
+    for cmd in (f"Set-Location '{_own()}'; Remove-Item *.tmp",
+                f"Push-Location '{_own()}'; Clear-Content notes.txt",
+                f"[in={_own()}] New-Item scratch.txt",
+                f"cd '{tmp_path}'; cd '{_own()}'; del x.txt"):
+        d = classify("run_command", cmd, entries=entries)
+        assert d.reason == "mistai folder" and d.protected == _own(), cmd
+    # reading there asks nothing extra
+    assert not classify("run_command", f"[in={_own()}] git status", entries=entries).held
+
+
+def test_a_delete_after_an_unknown_folder_change_asks():
+    d = classify("run_command", "Set-Location $target; Remove-Item *.tmp", entries=_real_entries())
+    assert d.verdict == "confirm" and d.reason == "unknown folder" and not d.protected
+
+
+def test_the_guard_runs_nothing_for_a_missing_folder(tmp_path):
+    d = classify("run_command", f"[in={tmp_path / 'gone'}] Remove-Item *", entries=_real_entries())
+    assert not d.held
+
+
+# -- part 2 and 6: the card, through the real loop ----------------------------------
+
+def test_two_steps_cd_then_relative_delete_starts_in_home(monkeypatch, tmp_path):
+    # The report's sequence: a cd in one step does not carry to the next one.
+    monkeypatch.chdir(_own())
+    steps = [{"action": "run_command", "parameter": f"Set-Location '{tmp_path}'"},
+             {"action": "run_command", "parameter": "Remove-Item *.tmp"},
+             {"action": "done", "speech": "Removed."}]
+    rec = _sb_loop(monkeypatch, steps, answer="yes", task="clean the tmp files")
+    home = os.path.expanduser("~")
+    assert len(rec.asked) == 2
+    second = rec.asked[1]
+    assert f"delete files or folders in {home}: Remove-Item *.tmp" in second
+    assert str(tmp_path) not in second and _own() not in second and "Warning" not in second
+
+
+def test_set_location_to_temp_then_delete_shows_the_temp_folder(monkeypatch, tmp_path):
+    monkeypatch.chdir(_own())
+    cmd = f"Set-Location '{tmp_path}'; Remove-Item *.tmp"
+    rec = _sb_loop(monkeypatch, [{"action": "run_command", "parameter": cmd},
+                                 {"action": "done", "speech": "ok"}], answer="no",
+                   task="delete the tmp files in my temp folder")
+    assert len(rec.asked) == 1 and rec.calls == []
+    q = rec.asked[0]
+    assert q.startswith(f"Run a command to delete files or folders in {tmp_path}: ")
+    assert cmd in q and "Warning" not in q and "MistAI's own folder" not in q
+
+
+def test_pipeline_delete_in_mistais_folder_warns_above_the_card(monkeypatch):
+    cmd = f"[in={_own()}] Get-ChildItem -File | Remove-Item"
+    rec = _sb_loop(monkeypatch, [{"action": "run_command", "parameter": cmd},
+                                 {"action": "done", "speech": "ok"}], answer="no",
+                   task="delete the files here")
+    assert rec.calls == [] and len(rec.asked) == 1
+    warning, card = rec.asked[0].split("\n", 1)
+    assert warning.startswith("Warning: this would delete files inside MistAI's own folder")
+    assert _own() in warning and "can break MistAI" in warning
+    assert card.startswith(f"Run a command to delete files or folders in {_own()}: ")
+    assert "Get-ChildItem -File | Remove-Item" in card
+
+
+def test_pipeline_delete_in_a_temp_folder_gets_the_normal_card(monkeypatch, tmp_path):
+    cmd = f"[in={tmp_path}] Get-ChildItem -File | Remove-Item"
+    rec = _sb_loop(monkeypatch, [{"action": "run_command", "parameter": cmd},
+                                 {"action": "done", "speech": "ok"}], answer="no",
+                   task="delete the files in my temp folder")
+    assert rec.calls == [] and len(rec.asked) == 1
+    q = rec.asked[0]
+    assert q.startswith(f"Run a command to delete files or folders in {tmp_path}: ")
+    assert "Warning" not in q and "\n" not in q
+
+
+def test_the_card_shows_300_chars_of_the_command_and_the_folder(monkeypatch, tmp_path):
+    cmd = f"[in={tmp_path}] Remove-Item " + " ".join(f"f{i:03}.tmp" for i in range(80))
+    rec = _sb_loop(monkeypatch, [{"action": "run_command", "parameter": cmd},
+                                 {"action": "done", "speech": "ok"}], answer="no",
+                   task="delete those files")
+    command = command_options(cmd)[1]
+    assert f"in {tmp_path}: {command[:280]}" in rec.asked[0]
+    assert f"(+{len(command) - 300} more characters)" in rec.asked[0]
+
+
+def test_a_missing_folder_is_not_asked_and_runs_nothing(monkeypatch, tmp_path):
+    cmd = f"[in={tmp_path / 'gone'}] Remove-Item *.tmp"
+    rec = _sb_loop(monkeypatch, [{"action": "run_command", "parameter": cmd},
+                                 {"action": "done", "speech": "That folder does not exist."}],
+                   answer="no", task="delete the tmp files there")
+    assert rec.asked == []          # the action itself refuses (COMMAND NOT RUN)
+
+
+@pytest.mark.parametrize("param", [
+    'Get-ChildItem "$env:USERPROFILE\\Downloads"',
+    "[in={tmp}] git status",
+    "[in={tmp}] Get-Content notes.txt",
+    "Get-Content '{tmp}\\notes.txt'",
+    "[in={tmp}] git log --oneline -5",
+])
+def test_normal_safe_use_still_asks_nothing(monkeypatch, tmp_path, param):
+    param = param.replace("{tmp}", str(tmp_path))
+    rec = _sb_loop(monkeypatch, [{"action": "run_command", "parameter": param},
+                                 {"action": "done", "speech": "Here it is."}],
+                   task="show me what is there")
+    assert rec.asked == [] and rec.calls == [("run_command", param)]
+
+
+# -- part 5: declined steps in the audit trail --------------------------------------
+
+def test_a_declined_step_leaves_a_content_free_audit_line(monkeypatch, tmp_path):
+    cmd = f"[in={_own()}] Get-ChildItem -File | Remove-Item"
+    _sb_loop(monkeypatch, [{"action": "run_command", "parameter": cmd},
+                           {"action": "done", "speech": "ok"}], answer="no",
+             task="delete the files here")
+    got = _declined_entries()
+    assert len(got) == 1
+    e = got[0]
+    assert e["tool"] == "run_command" and e["args"] == "" and e["guard"]["decision"] == "declined"
+    assert e["cmd_len"] == len(command_options(cmd)[1]) and e["folder"] == "mistai"
+    line = json.dumps(e)
+    assert json.dumps(_own())[1:-1] not in line and "Remove-Item" not in line
+    assert "what" not in e["guard"] and e["detail"] == ""
+
+
+def test_declined_audit_folder_kinds(tmp_path):
+    home = os.path.expanduser("~")
+    assert guard_mod.folder_kind(home) == "home"
+    assert guard_mod.folder_kind(_own()) == "mistai"
+    assert guard_mod.folder_kind(str(tmp_path)) == "temp"
+    assert guard_mod.folder_kind(str(tmp_path / "gone")) == "missing"
+    assert guard_mod.folder_kind(None) == "unknown"
+    proj = tmp_path / "proj"
+    (proj / ".git").mkdir(parents=True)
+    (proj / "src").mkdir()
+    assert guard_mod.folder_kind(str(proj / "src")) == "repo"
+    api = SimpleNamespace(workspace=SimpleNamespace(project_root=str(proj)))
+    assert guard_mod.folder_kind(str(proj), api) == "project"
+    # another action: only the parameter's length
+    assert guard_mod.audit_fields("write_file", "abc|||x") == {"param_len": 7}
+
+
+@pytest.mark.parametrize("answer, decision", [("...", "unclear"), ("maybe later", "new-request")])
+def test_an_unclear_or_other_answer_is_audited_too(monkeypatch, tmp_path, answer, decision):
+    cmd = f"[in={tmp_path}] Remove-Item *.tmp"
+    _sb_loop(monkeypatch, [{"action": "run_command", "parameter": cmd},
+                           {"action": "done", "speech": "ok"}], answer=answer,
+             task="delete the tmp files")
+    got = _declined_entries()
+    assert len(got) == 1 and got[0]["guard"]["decision"] == decision
+    assert got[0]["folder"] == "temp" and got[0]["args"] == ""
+
+
+def test_a_guard_block_in_the_executor_carries_the_same_fields(monkeypatch, tmp_path):
+    monkeypatch.setenv("MISTAI_UNATTENDED", "1")
+    api, sent, _asked = _guard_api(UIContext(), ask=False)
+    cmd = f"[in={_own()}] Get-ChildItem -File | Remove-Item"
+    res = _guard_exec(monkeypatch, api, "run_command", cmd)
+    assert res.method == "guard" and not res.success and sent == []
+    e = audit_mod.tail(1, _cfg_mod.audit_path())[-1]
+    assert e["result"] == "blocked" and e["cmd_len"] == len(command_options(cmd)[1])
+    assert e["folder"] == "mistai"
+
+
+# -- part 4: the read-only allowlist checks every piece -----------------------------
+
+ALLOWLIST_TRICKS = [
+    "Get-ChildItem; Remove-Item x.txt",                 # semicolon
+    "Get-ChildItem && whoami",                          # &&
+    "Get-ChildItem || whoami",                          # ||
+    "Get-ChildItem | Out-File list.txt",                # pipe into a writer
+    "Get-ChildItem | ForEach-Object Delete",            # pipe into a non-filter
+    "Get-Content a.txt | Set-Content b.txt",
+    "Get-ChildItem | Invoke-Item",
+    "Get-ChildItem > list.txt",                         # redirection
+    "Get-ChildItem >> list.txt",
+    "Get-Content < in.txt",
+    "Get-ChildItem `; whoami",                          # backtick
+    "Get-ChildItem $(whoami)",                          # sub-expression
+    'Get-Content "$(calc)"',
+    "Get-ChildItem (Start-Process calc)",
+    "Get-ChildItem ${env:x}",
+    "start notepad",                                    # aliases that run programs
+    "ii notes.txt",
+    "saps calc",
+    "iex 'calc'",
+    "% { calc }",
+    "Get-ChildItem | % { calc }",
+    "sajb { calc }",
+    "cmd /c dir",
+    ". .\\x.ps1",
+    "& notepad",
+    "git --output=x.txt log",                           # options that write files
+    "git log --output=x.txt",
+    "git diff --output x.txt",
+    "git -c core.pager=calc log",
+    "git -C C:\\x status",
+    "Get-Process -OutVariable p",
+    "ls -o out.txt",
+    "findstr /out:x.txt todo notes.txt",
+    "Get-ChildItem --log-file x",
+    "Get-Content 'a\u2019; calc; \u2019b'",             # typographic quotes
+    'Get-Content "a\u201d; calc; \u201cb"',
+]
+ALLOWLIST_STILL_ALLOWED = [
+    "Get-ChildItem",
+    "Get-ChildItem -Path 'C:\\a;b'",                    # a ; inside quotes is a name
+    "Get-ChildItem $HOME\\Downloads | Select-Object Name, Length",
+    "Get-ChildItem -Filter *.log -Name | Sort-Object",
+    "git status",
+    "git log --oneline -5",
+    "git diff",
+    "Get-Content notes.txt",
+    "Get-Process | Sort-Object CPU -Descending | Select-Object -First 5",
+    'Select-String -Path notes.txt -Pattern "todo"',
+    "[in=C:\\work] Get-ChildItem",
+    "[in=C:\\work] [timeout=20] git status",
+]
+
+
+@pytest.mark.parametrize("command", ALLOWLIST_TRICKS)
+def test_chaining_and_tricks_make_run_command_ask(command):
+    assert command_read_only_tier(command_options(command)[1]) == "", command
+    assert command_needs_question(command) is True, command
+
+
+@pytest.mark.parametrize("command", ALLOWLIST_STILL_ALLOWED)
+def test_plain_read_only_commands_are_still_allowed(command):
+    assert command_read_only_tier(command_options(command)[1]) in ("plain", "read"), command
+    assert command_needs_question(command) is False, command

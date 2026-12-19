@@ -712,6 +712,9 @@ class Executor:
                 # very step (AgentLoop sets _guard_preapproved around the run).
                 asked="yes" if getattr(self.api, "_guard_preapproved", None) == (
                     res.action, str(res.parameter or "")) else None,
+                # run_command: the command's length and a folder kind (no text).
+                fields=(guard.audit_fields(res.action, res.parameter, self.api)
+                        if res.action == "run_command" else None),
             )
         except Exception:
             pass

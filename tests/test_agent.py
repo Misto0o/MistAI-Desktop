@@ -2935,14 +2935,15 @@ STATES = {
 # the routine menu line (V2 batch 1; paid for by the Electron sentence), then for the
 # routine menu line naming where steps come from (batch 1 follow-up, 3 chars shorter),
 # then for one remind_me <when|text> line replacing remind_me + schedule_reminder
-# (reminders fix, 8 chars shorter).
+# (reminders fix, 8 chars shorter), then for run_command's menu line naming the
+# [in=folder] prefix (safety batch 2b1, 2 chars shorter).
 PROMPT_HASHES = {
-    "plain": "27fc25371133850df6b2079d5a870fd673cb83d47150b2afb0864b9e97ece091",
-    "project": "aacf9ba91bccc9ce28681b31c1d023fec5eb333418eef15a37faa1d12eba1b1d",
-    "long-screen": "f5ff6e8fd84678ce3c27a7f7c9f5b2a290f5450828e82d8e45e2ed04ad11606e",
-    "hints-and-conversation": "9931bed4c4e7912242a98f056bd7223d746229411314f578864a3599106d9b9e",
+    "plain": "37486dbbcdc159d83f876766215cb627febc01237d8fa6ad65301c33f4208180",
+    "project": "a3a130a38d6080cada9329ada8f5912741e6b8ebe94bceaa03b3e93ac133ccc5",
+    "long-screen": "108a49b5f1e450cf2db3cbf125a93abe7cd752bd92fb5946b4f1331a4e72ec66",
+    "hints-and-conversation": "96af64ce4ee006da8dbde643e3ed67b6abf8313de5ae67acd817ce6df40d4e20",
 }
-PLAIN_LENGTH = 16527            # 16,535 before remind_me <when|text> replaced remind_me + schedule_reminder; 16,538 before the routine line rewording; 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16525            # 16,527 before run_command's [in=folder] menu line; 16,535 before remind_me <when|text> replaced remind_me + schedule_reminder; 16,538 before the routine line rewording; 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================
@@ -3003,7 +3004,7 @@ def test_the_template_has_no_indentation_or_trailing_spaces():
     assert not bad, bad[:3]
     text = build("plain")
     # Line breaks and list markers are kept.
-    assert "\n- run_command <the command>: Run PowerShell" in text
+    assert "\n- run_command <[in=folder] command>: Run PowerShell" in text
     assert "\n1. run_command (PowerShell)" in text
     assert "\n- done <spoken line>: End" in text
 

@@ -149,7 +149,8 @@ from .floating_orb import chat_step_label, signal_scope, waiting_scope
 from .memory import (Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS,
                      FACT_MAX_CHARS, FACTS_PER_SAVE_MAX, _normalize_fact)
 from .screen import WindowWatch, CohereVision
-from .tools import ToolRegistry, command_timeout, RUN_COMMAND_MAX_TIMEOUT_S
+from .tools import (ToolRegistry, command_timeout, command_start_folder,
+                    RUN_COMMAND_MAX_TIMEOUT_S)
 from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
 from .tts import NeuralTTS, VoiceCatalog, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
 from .tts import (SPEECH_LEVEL_HINT, SPEECH_LEVEL_KEY, SPEECH_LEVELS, SPEECH_WORD_BUDGET,
@@ -397,13 +398,14 @@ def kill_process_tree(pid):
         return True
 
 
-def run_bounded(args, timeout, stop_event=None):
+def run_bounded(args, timeout, stop_event=None, cwd=None):
     """Run args (no stdin) for at most ``timeout`` seconds; see the section
-    comment. Polls ``stop_event`` every COMMAND_POLL_S."""
+    comment. Polls ``stop_event`` every COMMAND_POLL_S. ``cwd`` is the
+    folder the process starts in (None = this process's own folder)."""
     import locale
 
     proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE)
+                            stderr=subprocess.PIPE, cwd=cwd)
     chunks = {"out": [], "err": []}
 
     def _reader(stream, key):
@@ -9618,15 +9620,42 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         return os.path.join(os.path.expanduser("~"), fallback_subdir)
 
     def _act_run_command(self, param):
-        # "[timeout=N] command": N seconds (capped); the gate already asked
-        # when N is over the default (tools.command_timeout).
+        # "[timeout=N] [in=folder] command": N seconds (capped; the gate
+        # already asked when N is over the default) and the start folder
+        # (tools RUN_COMMAND START FOLDER: the home folder when none is
+        # given). Every result starts with "RAN IN: <folder>" for the model.
+        folder, problem = command_start_folder(param, self._resolve_path_placeholders)
         limit, param, _asked = command_timeout(param)
         param = self._resolve_path_placeholders(param)
+        if problem:
+            self.last_command_result = {
+                "command": param, "completed": False, "timed_out": False, "success": False,
+                "exit_code": None, "stdout": "", "stderr": "", "has_warnings": False,
+                "status": "COMMAND NOT RUN", "folder": folder,
+            }
+            print("[Command] not run (start folder missing)")
+            self.last_result_text = (
+                f"COMMAND NOT RUN: the folder given with [in=...] does not exist: {folder}. "
+                "Nothing ran. Check the folder path (find_file, or Test-Path on its parent) "
+                "or ask_user.")
+            return False
+        ran_in = f"RAN IN: {folder}"
+        details = self._run_command_in(param, limit, folder)
+        self.last_result_text = (ran_in + "\n" + details)[:_RESULT_MEMORY_CHARS]
+        if isinstance(getattr(self, "last_command_result", None), dict):
+            self.last_command_result["folder"] = folder
+        return bool(self.last_command_result.get("success"))
+
+    # Title: run one PowerShell command in a folder; the result text without RAN IN
+    def _run_command_in(self, param, limit, folder):
+        """Runs ``param`` and fills last_command_result; returns the result
+        text (status, output or the withheld note) for the model."""
         try:
             result = run_bounded(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", param],
                 limit,
                 stop_event=getattr(self, "_stop_requested", None),
+                cwd=folder,
             )
             stdout = (result.stdout or "").strip()
             stderr = (result.stderr or "").strip()
@@ -9675,8 +9704,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     details.append(f"STDERR: {stderr}")
                 if not stdout and not stderr and not no_results:
                     details.append("OUTPUT: (no output)")
-            self.last_result_text = "\n".join(details)[:_RESULT_MEMORY_CHARS]
-            return success
+            return "\n".join(details)
         except subprocess.TimeoutExpired as e:
             def _text(value):
                 return value.decode(errors="replace") if isinstance(value, bytes) else (value or "")
@@ -9708,8 +9736,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     details.append(f"STDOUT: {stdout}")
                 if stderr:
                     details.append(f"STDERR: {stderr}")
-            self.last_result_text = "\n".join(details)[:_RESULT_MEMORY_CHARS]
-            return False
+            return "\n".join(details)
         except CommandStopped:
             # Output read before the stop is not shown: the task is ending.
             self.last_command_result = {
@@ -9718,9 +9745,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 "has_warnings": False, "status": "COMMAND STOPPED",
             }
             print("[Command] stopped by the user -- process tree killed")
-            self.last_result_text = ("COMMAND STOPPED: the user pressed Stop; the command and "
-                                     "everything it started were stopped.")
-            return False
+            return ("COMMAND STOPPED: the user pressed Stop; the command and "
+                    "everything it started were stopped.")
         except Exception as e:
             self.last_command_result = {
                 "command": param,
@@ -9733,8 +9759,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 "has_warnings": False,
                 "status": "COMMAND FAILED",
             }
-            self.last_result_text = f"COMMAND FAILED: {e}"
-            return False
+            return f"COMMAND FAILED: {e}"
 
     def _act_open_project_in_vscode(self, path):
         try:

@@ -280,18 +280,78 @@ def command_is_mutating(command, _depth=0):
 RUN_COMMAND_TIMEOUT_S = 30
 RUN_COMMAND_MAX_TIMEOUT_S = 120
 _TIMEOUT_PREFIX_RX = re.compile(r"^\s*\[\s*timeout\s*=\s*(\d{1,5})\s*s?\s*\]\s*", re.I)
+# "[in=folder]": the folder the command starts in (quotes allowed). Either
+# prefix may come first. No prefix = the user's home folder, never MistAI's
+# own launch folder (RUN_COMMAND START FOLDER below).
+_IN_PREFIX_RX = re.compile(r"""^\s*\[\s*in\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*?))\s*\]\s*""", re.I)
+
+
+# Title: split a run_command parameter into its prefixes and the command
+def command_options(param):
+    """(timeout seconds, command without prefixes, asked timeout, folder
+    text as written or "") for a run_command parameter."""
+    text = str(param or "")
+    asked, folder, timed = 0, "", False
+    for _ in range(2):
+        m = _TIMEOUT_PREFIX_RX.match(text)
+        if m and not timed:
+            asked, timed = int(m.group(1)), True
+            text = text[m.end():]
+            continue
+        m = _IN_PREFIX_RX.match(text)
+        if m and not folder:
+            folder = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            text = text[m.end():]
+            if folder:
+                continue
+        break
+    secs = max(1, min(asked, RUN_COMMAND_MAX_TIMEOUT_S)) if timed else RUN_COMMAND_TIMEOUT_S
+    return secs, text, asked, folder
 
 
 def command_timeout(param):
-    """(seconds, command without the prefix, asked) for a run_command
-    parameter. ``asked`` is the number the prefix asked for (0 = none)."""
-    text = str(param or "")
-    m = _TIMEOUT_PREFIX_RX.match(text)
-    if not m:
-        return RUN_COMMAND_TIMEOUT_S, text, 0
-    asked = int(m.group(1))
-    secs = max(1, min(asked, RUN_COMMAND_MAX_TIMEOUT_S))
-    return secs, text[m.end():], asked
+    """(seconds, command without the prefixes, asked) for a run_command
+    parameter. ``asked`` is the number the prefix asked for (0 = none).
+    An [in=folder] prefix is removed too (command_options keeps it)."""
+    secs, command, asked, _folder = command_options(param)
+    return secs, command, asked
+
+
+# ============================================================
+# RUN_COMMAND START FOLDER
+# ============================================================
+# Every run_command is a new PowerShell process. It starts in the [in=folder]
+# folder when one is given (placeholders, ~, %VAR%, $env:VAR and $HOME are
+# expanded; a relative folder is taken from the home folder), else in the
+# user's home folder. A folder that does not exist runs nothing.
+
+# Title: expand ~, %VAR%, $env:VAR and $HOME in a path
+def expand_shell_path(path):
+    t = str(path or "").strip().strip('"\'')
+    t = re.sub(r"(?i)\$env:(\w+)", lambda m: os.environ.get(m.group(1), m.group(0)), t)
+    t = re.sub(r"(?i)\$home\b", lambda m: os.path.expanduser("~"), t)
+    return os.path.expandvars(os.path.expanduser(t))
+
+
+# Title: the folder a run_command parameter starts in, and any problem
+def command_start_folder(param, resolve=None):
+    """(absolute folder, problem): problem is "" or "missing" (the [in=]
+    folder is not an existing folder). ``resolve`` expands {desktop}-style
+    placeholders (Api._resolve_path_placeholders)."""
+    home = os.path.expanduser("~")
+    raw = command_options(param)[3]
+    if not raw:
+        return home, ""
+    if callable(resolve):
+        try:
+            raw = resolve(raw)
+        except Exception:
+            pass
+    path = expand_shell_path(raw)
+    if not re.match(r"[A-Za-z]:|\\\\", path):
+        path = os.path.join(home, path)
+    path = os.path.normpath(path)
+    return path, ("" if os.path.isdir(path) else "missing")
 
 
 def command_wants_long_timeout(param):
@@ -420,8 +480,15 @@ _RO_GIT_ONLY_ARGS = {
 }
 _RO_GIT_BAD_ARG_RX = re.compile(r"^--(?:output|ext-diff|textconv|exec|upload-pack|open-files)",
                                 re.I)
-# Anywhere in the raw text: newlines, escapes, sub-expressions, URLs.
-_RO_RAW_BAD_RX = re.compile(r"[\r\n`]|\$\(|@\(|\$\{|://")
+# Anywhere in the raw text: newlines, escapes, sub-expressions, URLs, and the
+# typographic quotes PowerShell also accepts as quotes (‘ ’ ‚ ‛ “ ” „), which
+# the quote-aware checks below do not know: a ; or | they wrap could run.
+_RO_RAW_BAD_RX = re.compile("[\\r\\n`\u2018\u2019\u201a\u201b\u201c\u201d\u201e]"
+                            r"|\$\(|@\(|\$\{|://")
+# An argument that writes a file (or names an output target): -o, --output,
+# -OutFile / -OutVariable style, /out:, --log-file. Asked, never allowlisted.
+_RO_WRITE_ARG_RX = re.compile(r"^(?:-o(?:[=:].*)?|--?out[\w-]*(?:[=:].*)?|--?log-?file\b.*"
+                              r"|/(?:out|output|log)(?::.*)?)$", re.I)
 # Outside quotes: statement separators, redirection, grouping, script blocks.
 _RO_OUTSIDE_BAD_RX = re.compile(r"[;&<>(){}\[\]]")
 # A $ that is not $env:NAME, $HOME or $PWD.
@@ -476,7 +543,7 @@ def _ro_args_ok(args):
     """No argument names a non-file drive, a network path or a remote
     computer; no argument starts another command."""
     for a in args:
-        if _RO_BAD_PATH_RX.match(a) or _RO_BAD_PARAM_RX.match(a):
+        if _RO_BAD_PATH_RX.match(a) or _RO_BAD_PARAM_RX.match(a) or _RO_WRITE_ARG_RX.match(a):
             return False
     return True
 
@@ -1234,8 +1301,11 @@ _PLAYBOOK = {
         "Uses the app's own quick-switch/search hotkey. ALWAYS TRY THIS FIRST for messaging "
         "a SPECIFIC, CLEARLY NAMED person; if it fails, use the manual flow.",
         "discord|Alex|running 5 minutes late"),
-    "run_command": ("Run PowerShell, get exact stdout/stderr (your DEFAULT tool for system "
-                    "tasks)", "the command",
+    "run_command": ("Run PowerShell, get exact stdout/stderr (DEFAULT for system tasks)",
+                    "[in=folder] command",
+                    "Each call is a new PowerShell that starts in the user's home folder, or in "
+                    "the folder given by the optional [in=folder] prefix; a cd does not carry to "
+                    "the next call. The result's first line says RAN IN: <folder>. "
                     f"Stopped after {RUN_COMMAND_TIMEOUT_S}s (the whole process tree). A slow "
                     "command may start with [timeout=N] (seconds, at most "
                     f"{RUN_COMMAND_MAX_TIMEOUT_S}); over {RUN_COMMAND_TIMEOUT_S}s the user is "
