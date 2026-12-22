@@ -99,6 +99,7 @@ from .config import (
     orb_pointer_enabled,
     PTT_PAUSE_THRESHOLD,
     PTT_PHRASE_TIME_LIMIT,
+    SPEECH_PHRASE_THRESHOLD,
     CONFIRM_LEAD_IN_SECONDS,
     PTT_THRESHOLD_MAX_AGE,
     search_routes,
@@ -257,6 +258,16 @@ def js_label(js):
 # ============================================================
 # STOPPABLE MICROPHONE STREAM
 # ============================================================
+
+# Keeps a recognizer from trimming speech. Used on EVERY recognizer that records.
+def keep_whole_speech(rec):
+    """Fix the loudness threshold between calibrations (the library's dynamic
+    one climbs while you talk, so quieter last words count as silence and are
+    cut off) and let short words count as speech. Returns ``rec``."""
+    rec.dynamic_energy_threshold = False
+    rec.phrase_threshold = SPEECH_PHRASE_THRESHOLD
+    return rec
+
 
 class _StoppableStream:
     """The microphone stream of ONE push-to-talk listen. read() returns b""
@@ -4216,7 +4227,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         # inspect any readable file, but that must not make its parent folder
         # a trusted project root.
         self._trusted_project_roots = set()
-        self.recognizer = sr.Recognizer()
+        self.recognizer = keep_whole_speech(sr.Recognizer())
         self.microphone = sr.Microphone()
         self.is_listening = False
         self._listening_lock = threading.Lock()
@@ -5063,11 +5074,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         print(f"[Wake] {self.__dict__.get('_wake_clips_sent', 0)} clips sent this session")
 
     def _google_wake_loop(self):
-        rec = sr.Recognizer()
+        rec = keep_whole_speech(sr.Recognizer())
         # Fixed threshold between calibrations. With dynamic adjustment the
         # threshold climbed during a loud "hey" until a quiet "mist" counted
         # as silence and was cut off (real logs: 'hey', 'hey miss').
-        rec.dynamic_energy_threshold = False
         rec.pause_threshold = 0.8
         # Keep all trailing below-threshold audio up to the pause (the library
         # trims anything past non_speaking_duration) and a matching pre-roll.
@@ -5541,7 +5551,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         settings and noise threshold never touch the shared one."""
         rec = getattr(self, "ptt_recognizer", None)
         if rec is None:
-            rec = self.ptt_recognizer = sr.Recognizer()
+            rec = self.ptt_recognizer = keep_whole_speech(sr.Recognizer())
         return rec
 
     def _confirm_recognizer(self):
@@ -5550,7 +5560,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         push-to-talk recognizers are never changed by them."""
         rec = getattr(self, "confirm_recognizer", None)
         if rec is None:
-            rec = self.confirm_recognizer = sr.Recognizer()
+            rec = self.confirm_recognizer = keep_whole_speech(sr.Recognizer())
         return rec
 
     def _fresh_ptt_threshold(self):

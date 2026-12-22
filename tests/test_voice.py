@@ -5642,3 +5642,114 @@ def test_real_speech_streams_survive_a_30s_cut_and_interrupt_soak():
     assert r["ok"], soak.summary_line(r)
     assert r["stats"]["spoken"] > 0 and r["stats"]["cuts"] > 0
     assert r["stats"]["interrupts"] > 0 and r["stats"]["sd_stop_calls"] == 0
+
+
+# Title: speech trimming -- audio builders
+def _trim_pcm(*parts):
+    """16 kHz mono PCM from (seconds, amplitude) square-wave parts."""
+    out = bytearray()
+    for seconds, amp in parts:
+        for i in range(int(16000 * seconds)):
+            out += int(amp if (i // 8) % 2 else -amp).to_bytes(2, "little", signed=True)
+    return bytes(out)
+
+
+# Title: speech trimming -- a real listen() over a built clip
+def _trim_listen(rec, pcm):
+    """What listen() keeps of the clip, as (seconds of loud audio kept, audio)."""
+    import audioop
+    import io
+
+    class Source(sr.AudioSource):
+        __init__ = lambda self: None
+        SAMPLE_RATE, SAMPLE_WIDTH, CHUNK = 16000, 2, 1024
+        stream = SimpleNamespace(read=lambda n, f=io.BytesIO(pcm): f.read(n * 2))
+
+    data = rec.listen(Source(), timeout=4, phrase_time_limit=20).frame_data
+    loud = sum(1 for i in range(0, len(data) - 2047, 2048)
+               if audioop.rms(data[i:i + 2048], 2) > 300)
+    return loud * 0.064, data
+
+
+# Title: speech trimming -- quieter last words are kept
+@pytest.mark.parametrize("pause", [0.8, 1.0, 2.0])
+def test_quieter_last_words_are_not_trimmed(pause):
+    pcm = _trim_pcm((0.3, 10), (2.0, 4000), (1.0, 900), (3.0, 10))
+    kept = {}
+    for name, rec in (("old", sr.Recognizer()),
+                      ("new", api_mod.keep_whole_speech(sr.Recognizer()))):
+        rec.energy_threshold = 300
+        rec.pause_threshold, rec.non_speaking_duration = pause, 0.5
+        kept[name] = _trim_listen(rec, pcm)[0]
+    assert kept["old"] < 2.6                     # the climbing threshold cuts the tail
+    assert kept["new"] >= 2.9                    # all 3.0 s of speech
+
+
+# Title: speech trimming -- a short word ends the listen
+def test_a_short_word_counts_as_speech():
+    pcm = _trim_pcm((0.3, 10), (0.2, 4000), (1.5, 10), (1.0, 4000), (2.0, 10))
+    new = api_mod.keep_whole_speech(sr.Recognizer())
+    new.energy_threshold = 300
+    old = sr.Recognizer()
+    old.energy_threshold, old.dynamic_energy_threshold = 300, False
+    assert _trim_listen(new, pcm)[0] < 0.4       # the short word itself
+    assert _trim_listen(old, pcm)[0] >= 0.9      # skipped it, took the next sound
+
+
+# Title: speech trimming -- every recording recognizer is set up
+def test_every_listen_recognizer_keeps_whole_speech(monkeypatch):
+    api = Api.__new__(Api)
+    for rec in (api._ptt_recognizer(), api._confirm_recognizer()):
+        assert rec.dynamic_energy_threshold is False
+        assert rec.phrase_threshold == config.SPEECH_PHRASE_THRESHOLD
+    wake = _make_api(monkeypatch, [], [300])
+    wake._google_wake_loop()
+    assert wake.rec.dynamic_energy_threshold is False
+    assert wake.rec.phrase_threshold == config.SPEECH_PHRASE_THRESHOLD
+    source = inspect.getsource(api_mod)          # none is built without the helper
+    assert source.count("sr.Recognizer()") == source.count("keep_whole_speech(sr.Recognizer())")
+
+
+# Title: speech trimming -- a double clap still ends the listen unsent
+def test_double_clap_still_fires_with_short_sounds_accepted():
+    from core.greeting import ClapDetector, ClapTap
+
+    pcm = _trim_pcm((1.0, 10), (0.03, 20000), (0.4, 10), (0.03, 20000), (2.0, 10))
+    rec = api_mod.keep_whole_speech(sr.Recognizer())
+    rec.energy_threshold = 300
+    rec.pause_threshold = rec.non_speaking_duration = 0.8
+    import io
+    buf = io.BytesIO(pcm)
+    tap = ClapTap(SimpleNamespace(read=lambda n: buf.read(n * 2)), ClapDetector("medium"),
+                  2, 16000, clock=lambda: buf.tell() / 32000.0)
+
+    class Source(sr.AudioSource):
+        __init__ = lambda self: None
+        SAMPLE_RATE, SAMPLE_WIDTH, CHUNK = 16000, 2, 1024
+        stream = tap
+
+    rec.listen(Source(), timeout=4, phrase_time_limit=6)
+    assert tap.fired
+
+
+# Title: speech trimming -- the stop still ends a listen at once
+def test_stop_still_ends_a_listen_with_the_fixed_threshold():
+    rec = api_mod.keep_whole_speech(sr.Recognizer())
+    rec.energy_threshold = 300
+    rec.pause_threshold, rec.non_speaking_duration = 2.0, 0.5
+    stop, reads = threading.Event(), []
+    loud = _trim_pcm((0.064, 4000))
+
+    def read(n):
+        reads.append(n)
+        if len(reads) == 20:
+            stop.set()
+        return loud
+
+    class Source(sr.AudioSource):
+        __init__ = lambda self: None
+        SAMPLE_RATE, SAMPLE_WIDTH, CHUNK = 16000, 2, 1024
+        stream = _StoppableStream(SimpleNamespace(read=read), stop, rec, 2)
+
+    rec.listen(Source(), timeout=4, phrase_time_limit=30)
+    assert len(reads) == 20 and Source.stream.speech

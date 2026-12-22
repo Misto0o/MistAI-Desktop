@@ -299,6 +299,10 @@ PTT_PAUSE_THRESHOLD = 2.0
 PTT_PHRASE_TIME_LIMIT = 30
 PTT_THRESHOLD_MAX_AGE = 600
 
+# Every listen (Api keep_whole_speech): a sound this long counts as speech.
+# The library's 0.3s drops short words such as "no".
+SPEECH_PHRASE_THRESHOLD = 0.1
+
 # Wake-loop energy threshold (core/wake_calibration.py). The threshold is
 # fixed between calibrations. A calibration outside [MIN, MAX] is clamped and
 # retried once. MIN keeps hum from opening clips; MAX only catches a
