@@ -444,6 +444,17 @@ def settle_after(api, action, param, spec, cap):
 # ACTION EXECUTOR
 # ============================================================
 
+# Title: did the agent's own gate ask about this very step and get a yes?
+def gate_said_yes(api, res):
+    """AgentLoop sets _gate_confirmed = (action, param) on any gate yes and
+    _guard_preapproved = (action, param, reason) when that question was the
+    guard's own; either matching this step counts."""
+    key = (res.action, str(res.parameter or ""))
+    pre = getattr(api, "_guard_preapproved", None)
+    return (getattr(api, "_gate_confirmed", None) == key
+            or (isinstance(pre, tuple) and tuple(pre[:2]) == key))
+
+
 # Title: the audit entry's extra content-free fields for one step
 def audit_extra_fields(api, res, decision, outcome):
     """run_command: cmd_len and folder kind. confirm_reason: the agent
@@ -453,7 +464,7 @@ def audit_extra_fields(api, res, decision, outcome):
 
     fields = (dict(guard.audit_fields(res.action, res.parameter, api) or {})
               if res.action == "run_command" else {})
-    if getattr(api, "_guard_preapproved", None) == (res.action, str(res.parameter or "")):
+    if gate_said_yes(api, res):
         reason = getattr(api, "_confirm_reason", None)
         if reason:
             fields["confirm_reason"] = reason_id(reason)
@@ -614,11 +625,13 @@ class Executor:
                     risky = reg.is_destructive(fb, param, untrusted=task_untrusted(self.api))
                 except TypeError:                     # a stand-in registry (tests)
                     risky = reg.is_destructive(fb, param)
-                if risky:
+                if risky or self._fallback_needs_question(fb, param):
                     continue  # never auto-escalate INTO something destructive
                 fb_param = self._map_param(action, fb, param)
                 if fb_param is None:
                     continue
+                if fb_param != param and self._fallback_needs_question(fb, fb_param):
+                    continue  # nor into anything the agent's gate would ask about
                 print(f"[Executor] Escalating {action} -> {fb} "
                       f"(conf {res.confidence:.2f})")
                 sub = self.run(fb, fb_param, _depth + 1)
@@ -662,6 +675,22 @@ class Executor:
         elif verified is False:
             c = min(c, 0.3)
         return round(c, 2)
+
+    # Title: would the agent's gate ask before this fallback? (it is then never auto-run)
+    def _fallback_needs_question(self, fb, param):
+        """ToolRegistry.requires_confirmation for a fallback, judged with the
+        task's flag and without the gate's per-step exceptions (so Enter or
+        Delete always count). A stand-in registry without it: False."""
+        needs = getattr(self.api.tools, "requires_confirmation", None)
+        if not callable(needs):
+            return False
+        try:
+            try:
+                return bool(needs(fb, param, untrusted=task_untrusted(self.api)))
+            except TypeError:                     # a stand-in registry (tests)
+                return bool(needs(fb, param))
+        except Exception:
+            return True                           # unknown: never auto-run it
 
     def _map_param(self, from_action, to_action, param):
         """Parameter translation between a tool and its fallback.
@@ -728,8 +757,7 @@ class Executor:
                 ms=(res.duration or 0) * 1000,
                 # The agent's confirmation gate asked and got a yes for this
                 # very step (AgentLoop sets _guard_preapproved around the run).
-                asked="yes" if getattr(self.api, "_guard_preapproved", None) == (
-                    res.action, str(res.parameter or "")) else None,
+                asked="yes" if gate_said_yes(self.api, res) else None,
                 # run_command: the command's length and a folder kind (no text);
                 # the reason id of a question asked about this step.
                 fields=audit_extra_fields(self.api, res, decision, outcome),

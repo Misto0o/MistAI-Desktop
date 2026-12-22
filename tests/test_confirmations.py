@@ -85,6 +85,8 @@
 #   78. SAFETY BATCH 2A: OUTSIDE TEXT AND THE GATES
 #   79. SAFETY BATCH 2B1: RUN_COMMAND FOLDER, CARD, GUARD AND ALLOWLIST
 #   80. CONFIRM TUNING: REASON IDS AND BROWSER SUBMIT TARGETS
+#   81. STAGE 1 GOLDEN MATRIX
+#   82. KEY NAME ALIASES
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -1042,7 +1044,8 @@ def _click_during_listen(api, answer, then_heard="no"):
     what speech it would have returned."""
     def listen(timeout=6, stop_event=None, **_k):
         api.rec["listens"].append((timeout, stop_event is api._answer_event))
-        threading.Timer(0.05, lambda: Api.submit_answer(api, answer, "button")).start()
+        threading.Timer(0.05, lambda: Api.submit_answer(api, answer, "button",
+                                                       api._confirm_nonce)).start()  # the page's nonce
         assert stop_event.wait(2)
         return None if stop_event.is_set() else then_heard
     api._listen_once = listen
@@ -1061,7 +1064,8 @@ def test_a_click_answers_while_a_listen_is_pending_and_stops_it(capsys):
     assert Api.ask_confirmation(api, "Send hi to Ada?", "voice") == ("yes", "button")
     assert api.rec["listens"] == [(10, True)]          # the answer event is the stop_event
     assert api.rec["spoken"] == ["Send hi to Ada?"]
-    assert api.rec["js"] == ['showConfirmPrompt("Send hi to Ada?")', "closeConfirmPrompt()"]
+    assert [_no_nonce(j) for j in api.rec["js"]] == ['showConfirmPrompt("Send hi to Ada?")',
+                                                     "closeConfirmPrompt()"]
     assert not api._answer_event.is_set() and not api._awaiting_text_answer.is_set()
     assert "Ada" not in capsys.readouterr().out
 
@@ -1075,7 +1079,7 @@ def test_a_click_wins_over_speech_heard_in_the_same_listen():
     api = _confirmation_buttons_api()
 
     def listen(timeout=6, stop_event=None, **_k):
-        Api.submit_answer(api, "no", "button")       # clicked as the listen returned
+        Api.submit_answer(api, "no", "button", api._confirm_nonce)   # clicked as it returned
         return "yes"
     api._listen_once = listen
     assert Api.ask_confirmation(api, "q?", "voice") == ("no", "button")
@@ -1084,16 +1088,18 @@ def test_a_click_wins_over_speech_heard_in_the_same_listen():
 def test_a_click_while_the_question_is_still_spoken_skips_the_listen():
     api = _confirmation_buttons_api()
     api.tts = SimpleNamespace(speaking=True)
-    api.speak = lambda _t: Api.submit_answer(api, "yes", "button")
+    api.speak = lambda _t: Api.submit_answer(api, "yes", "button", api._confirm_nonce)
     assert Api.ask_confirmation(api, "q?", "voice") == ("yes", "button")
     assert api.rec["listens"] == []
 
 
 def test_typed_mode_takes_a_button_or_the_text_box():
     api = _confirmation_buttons_api()
-    api._notify_js = lambda js: js.startswith("show") and Api.submit_answer(api, "yes", "button")
+    api._notify_js = lambda js: js.startswith("show") and Api.submit_answer(
+        api, "yes", "button", api_mod.prompt_nonce(js))
     assert Api.ask_confirmation(api, "q?", "text") == ("yes", "button")
-    api._notify_js = lambda js: js.startswith("show") and Api.submit_answer(api, "Yes, go")
+    api._notify_js = lambda js: js.startswith("show") and Api.submit_answer(
+        api, "Yes, go", None, api_mod.prompt_nonce(js))
     assert Api.ask_confirmation(api, "q?", "text") == ("Yes, go", "typed")
     assert api.rec["listens"] == []                  # typed mode never listens
 
@@ -1211,7 +1217,8 @@ def test_a_click_after_an_unclear_first_listen_answers(monkeypatch, capsys):
     def listen(timeout=6, stop_event=None, **_k):
         if first.pop() if first else False:
             return ""                                # nothing heard: unclear
-        threading.Timer(0.05, lambda: Api.submit_answer(api, "yes", "button")).start()
+        threading.Timer(0.05, lambda: Api.submit_answer(api, "yes", "button",
+                                                       api._confirm_nonce)).start()
         stop_event.wait(2)
         return None
     api._listen_once = listen
@@ -1226,7 +1233,8 @@ def test_a_click_after_an_unclear_first_listen_answers(monkeypatch, capsys):
 @pytest.mark.parametrize("answer, ran", [("yes", True), ("no", False)])
 def test_a_button_answers_the_agent_gate_in_typed_mode(monkeypatch, capsys, answer, ran):
     api = _confirmation_buttons_api()
-    api._notify_js = lambda js: js.startswith("show") and Api.submit_answer(api, answer, "button")
+    api._notify_js = lambda js: js.startswith("show") and Api.submit_answer(
+        api, answer, "button", api_mod.prompt_nonce(js))
     _result, calls = _confirmation_buttons_loop(monkeypatch, api, [CONFIRMATION_BUTTONS_SEND, CONFIRMATION_BUTTONS_DONE, CONFIRMATION_BUTTONS_DONE], mode="text")
     assert (calls == ["quick_message"]) is ran
     assert f"[Confirm] answer={answer} (button)" in capsys.readouterr().out
@@ -1425,6 +1433,13 @@ def _run_confirm_page(tmp_path, steps):
 # ============================================================
 
 QUESTION = 'Send "<b>hi</b>" to Ada on Discord?'
+PAGE_NONCE = "0123456789abcdef0123456789abcdef"
+
+
+# Title: a page call without its prompt nonce (showConfirmPrompt's 2nd/3rd arguments)
+def _no_nonce(js):
+    js = re.sub(r',false,"[0-9a-f]+"\)$', ")", js)
+    return re.sub(r',true,"[0-9a-f]+"\)$', ",true)", js)
 
 
 # ============================================================
@@ -1434,17 +1449,17 @@ QUESTION = 'Send "<b>hi</b>" to Ada on Discord?'
 @needs_node
 def test_page_shows_text_and_buttons_and_one_click_sends_one_answer(tmp_path):
     r = _run_confirm_page(tmp_path, [
-        {"name": "shown", "js": f"showConfirmPrompt({json.dumps(QUESTION)})"},
+        {"name": "shown", "js": f"showConfirmPrompt({json.dumps(QUESTION)}, false, {PAGE_NONCE!r})"},
         {"name": "clicked", "click": 0, "times": 2},           # a double click
         {"name": "closed", "js": "closeConfirmPrompt()"},     # Python closes it after
     ])
     assert r["shown"]["question"] == QUESTION                  # text, not markup
     assert r["shown"]["buttons"] == [["Yes", "btn-save"], ["No", "btn-cancel"]]
     assert r["shown"]["answering"] == "true" and r["shown"]["inputDisabled"] is False
-    assert r["clicked"]["submitted"] == [["yes", "button"]]     # exactly one submit
+    assert r["clicked"]["submitted"] == [["yes", "button", PAGE_NONCE]]   # exactly one submit
     assert r["clicked"]["buttons"] == [] and r["clicked"]["lastUser"] == "Yes"
     assert r["clicked"]["answering"] == "false"
-    assert r["closed"]["submitted"] == [["yes", "button"]]
+    assert r["closed"]["submitted"] == [["yes", "button", PAGE_NONCE]]
     assert r["consoleErrors"] == []
 
 
@@ -1453,13 +1468,13 @@ def test_page_buttons_go_away_after_a_voice_or_typed_answer(tmp_path):
     r = _run_confirm_page(tmp_path, [
         {"name": "shown", "js": "showConfirmPrompt('Proceed?')"},
         {"name": "voice", "js": "closeConfirmPrompt()"},      # answered by speech
-        {"name": "again", "js": "showConfirmPrompt('Sorry, yes or no?')"},
+        {"name": "again", "js": f"showConfirmPrompt('Sorry, yes or no?', false, {PAGE_NONCE!r})"},
         {"name": "typed", "type": "no"},
     ])
     assert r["voice"]["buttons"] == [] and r["voice"]["answering"] == "false"
     assert r["voice"]["submitted"] == []
     assert r["again"]["buttons"] == [["Yes", "btn-save"], ["No", "btn-cancel"]]
-    assert r["typed"]["buttons"] == [] and r["typed"]["submitted"] == [["no"]]
+    assert r["typed"]["buttons"] == [] and r["typed"]["submitted"] == [["no", None, PAGE_NONCE]]
 
 
 def test_page_builds_the_prompt_with_text_only_and_no_storage():
@@ -1467,7 +1482,7 @@ def test_page_builds_the_prompt_with_text_only_and_no_storage():
     body = js.split("function showConfirmPrompt(question){", 1)[1].split("\nfunction openAPIModal", 1)[0]
     assert "innerHTML" not in body
     assert "q.textContent=String(question||'');" in body
-    assert "pywebview.api.submit_answer(answer,'button')" in body
+    assert "pywebview.api.submit_answer(answer,'button',nonce)" in body
     assert not re.search(r"localstorage|sessionstorage|indexeddb", js, re.I)
 
 
@@ -2072,7 +2087,7 @@ def memory(monkeypatch, tmp_path):
 def _remembered_approvals_api(memory, mode="when_unsure", seen=None):
     api = SimpleNamespace(memory=memory)
     memory.set_profile("ask_before_sending", mode)
-    for name in ("ask_before_sending_mode", "_approval_id", "remember_send_approval",
+    for name in ("ask_before_sending_mode", "_approval_id", "_remember_send_approval",
                  "is_send_approved", "get_remembered_approvals_count",
                  "forget_remembered_approvals", "_qm_read_name"):
         setattr(api, name, getattr(Api, name).__get__(api))
@@ -2199,8 +2214,9 @@ def test_the_page_call_carries_the_offer_only_when_asked():
     api._notify_js = sent.append
     Api.ask_confirmation(api, "Send it?", "text")
     Api.ask_confirmation(api, "Send it?", "text", offer_remember=True)
-    assert sent == ['showConfirmPrompt("Send it?")', "closeConfirmPrompt()",
-                    'showConfirmPrompt("Send it?",true)', "closeConfirmPrompt()"]
+    assert [_no_nonce(j) for j in sent] == ['showConfirmPrompt("Send it?")', "closeConfirmPrompt()",
+                                            'showConfirmPrompt("Send it?",true)',
+                                            "closeConfirmPrompt()"]
 
 
 # -- remembering and using it ---------------------------------------------------------------
@@ -2259,7 +2275,7 @@ def test_forget_removes_only_the_approvals(monkeypatch, memory):
         memory.set_profile(key, value)
     _remembered_approvals_run(monkeypatch, memory, [REMEMBERED_APPROVALS_SEND, REMEMBERED_APPROVALS_DONE], [CLICK], gen=1)
     api = _remembered_approvals_api(memory)
-    api.remember_send_approval("slack", "Someone")
+    api._remember_send_approval("slack", "Someone")
     assert api.get_remembered_approvals_count() == 2
     before = {k: v for k, v in _profile_rows(memory) if not k.startswith(APPROVED_PREFIX)}
     assert api.forget_remembered_approvals() == {"success": True, "removed": 2}
@@ -2272,9 +2288,9 @@ def test_matching_is_normalized_and_checking_creates_no_key(memory):
     api = _remembered_approvals_api(memory)
     assert api.is_send_approved("discord", REMEMBERED_APPROVALS_CONTACT) is False
     assert memory.get_profile("approval_key") is None     # a check never creates the key
-    assert api.remember_send_approval("Discord", "  zorblax   QUINDLEWHIP. ") is True
+    assert api._remember_send_approval("Discord", "  zorblax   QUINDLEWHIP. ") is True
     assert api.is_send_approved("discord", REMEMBERED_APPROVALS_CONTACT) is True
-    assert api.remember_send_approval("discord", "  ") is False
+    assert api._remember_send_approval("discord", "  ") is False
 
 
 def test_logs_name_no_person(monkeypatch, memory, capsys):
@@ -2370,7 +2386,7 @@ const buttons = () => {
   const out = {};
   showConfirmPrompt('Send it?'); out.plain = buttons(); closeConfirmPrompt();
   showConfirmPrompt('Send it?', 'yes'); out.notTrue = buttons(); closeConfirmPrompt();
-  showConfirmPrompt('Send it?', true); out.offered = buttons();
+  showConfirmPrompt('Send it?', true, 'feedc0defeedc0de'); out.offered = buttons();
   const row = document.getElementById('chat').children.flatMap(m => m.children)
     .find(c => c.className === 'confirm-buttons');
   await row.children[2].onclick(); await settle();
@@ -2406,7 +2422,7 @@ def test_whole_page_third_button_and_forget_all(tmp_path):
     r = json.loads(out.stdout)
     assert r["plain"] == ["Yes", "No"] and r["notTrue"] == ["Yes", "No"]
     assert r["offered"] == ["Yes", "No", "Always for this person"]
-    assert r["submitted"] == [["remember", "button"]] and r["afterClick"] == []
+    assert r["submitted"] == [["remember", "button", "feedc0defeedc0de"]] and r["afterClick"] == []
     assert r["note"] == "Remembered approvals: 2" and r["rowHidden"] is False
     assert r["armed"] == ["Click again to forget all", 0]            # the first click only asks
     assert r["forgot"] == ["Forget all", 1, "", True]                # none left: hidden
@@ -3096,7 +3112,7 @@ def test_guard_approve_sends_once_and_does_not_escalate(monkeypatch):
     assert sent == []
     # preapproved by the agent's own gate with the same question: not asked again
     api, sent, asked = _guard_api(_window("ListItem", "a.txt", "Explorer"), [])
-    api._guard_preapproved = ("press_key", "delete")
+    api._guard_preapproved = ("press_key", "delete", "delete key on a list item")  # (2c: + reason)
     _guard_exec(monkeypatch, api, "press_key", "delete")
     assert sent == [("press_key", "delete")] and asked == []
 
@@ -3115,7 +3131,8 @@ def test_guard_protected_location_needs_a_second_yes(monkeypatch, tmp_path):
     assert sent == [("press_key", "enter")] and len(asked) == 2
     # a command on a protected folder after the agent's yes still asks the second question
     api, sent, asked = _guard_api(UIContext(), ["no"])
-    api._guard_preapproved = ("run_command", f"Remove-Item -Recurse '{target}'")
+    api._guard_preapproved = ("run_command", f"Remove-Item -Recurse '{target}'",
+                              "protected location")                       # (2c: + reason)
     _guard_exec(monkeypatch, api, "run_command", f"Remove-Item -Recurse '{target}'")
     assert sent == [] and len(asked) == 1 and "protected location" in asked[0]
 
@@ -4865,3 +4882,900 @@ def test_reason_ids_are_log_safe():
     assert reason_id("") == "confirm" and reason_id("send_chord") == "send_chord"
     assert len(reason_id("x" * 200)) <= 60
 
+
+
+# ============================================================
+# STAGE 1 GOLDEN MATRIX
+# ============================================================
+# Today's gate decisions, recorded from the code before the confirmation
+# refactor (core/authority.py) and replayed through the real AgentLoop:
+# for each row (inputs) the questions asked, their reason ids, the
+# "[Confirm] ..." lines other than "asked:", what ran and which deferred send
+# hooks the action got. The table is the proof that the refactor kept every
+# decision. Rows marked STAGE 1B were added or changed on purpose in Stage 1b
+# (the letter is the fix: 2a type_search, 2b hotkey Enter/Delete, ...).
+
+import contextlib as _gm_contextlib
+import io as _gm_io
+
+GM_NOWHERE = "C:\\mist_gm_nowhere"
+GM_WORK = "C:\\mist_gm_work"
+GM_STARTUP = ("C:\\mist_gm_nowhere\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"
+              "\\Startup\\gm.txt")
+
+
+# Title: a stand-in registry with the older signature and no reason ids
+class _GmOldRegistry:
+    def __init__(self):
+        self._real = _registry()
+
+    def requires_confirmation(self, action, parameter="", resolve_path=None, enter_safe=False,
+                              dialog_key_safe=False):
+        return self._real.requires_confirmation(action, parameter, resolve_path=resolve_path,
+                                                enter_safe=enter_safe,
+                                                dialog_key_safe=dialog_key_safe)
+
+    def __getattr__(self, name):
+        if name == "confirmation_reason":
+            raise AttributeError(name)
+        return getattr(self._real, name)
+
+
+# Title: one golden row through the real AgentLoop: what was asked, logged and run
+def _gm_run(monkeypatch, tmp_path, row):
+    """row keys: steps [(action, param)], flagged, mode (ask-before-sending),
+    task, answers (list, default ["no"]), safe (enter_target_is_safe), submit
+    (browser_submit_target (kind, label)), work, preview (routine preview or
+    None), hold (a guard preview Decision), old_registry, approved (a
+    remembered send approval), exact / differs (what the action's recipient
+    checks find), open_chat (Api._qm_open_chat)."""
+    from core import guard as guard_mod
+
+    tmp = str(tmp_path)
+    home = os.path.expanduser("~")
+    fill = lambda s: str(s).replace("{tmp}", tmp)
+    shown = lambda s: str(s).replace(tmp, "{tmp}").replace(home, "{home}")
+    if row.get("existing"):
+        (tmp_path / row["existing"]).write_text("old", encoding="utf-8")
+    steps = [{"action": a, "parameter": fill(p)} for a, p in row["steps"]]
+    steps.append({"action": "done", "speech": "Done."})
+    replies = iter(json.dumps(s) for s in steps)
+    answers = list(row.get("answers", ["no"]))
+    out = {"asked": [], "runs": []}
+    flag = UntrustedContext()
+
+    def answer(q, timeout=60):
+        out["asked"].append(shown(q))
+        return answers.pop(0) if answers else "no"
+
+    def run(a, p):
+        hook = getattr(api, "_send_confirm", None)
+        name_hook = getattr(api, "_send_name_confirm", None)
+        out["runs"].append((a, shown(p), bool(hook), bool(name_hook),
+                            getattr(api, "_guard_preapproved", None) is not None,
+                            getattr(api, "_confirm_reason", None)))
+        if a == "quick_message" and hook:
+            hook(row.get("exact", True))
+        if a == "quick_message" and name_hook and row.get("differs"):
+            name_hook()
+        return _sb_result(a, p)
+
+    preview = row.get("preview", {"name": "gmroutine", "steps": 2, "first": "open Notepad",
+                                  "exists": False})
+    api = SimpleNamespace(
+        task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
+        _stop_requested=threading.Event(),
+        live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
+        api_manager=SimpleNamespace(get_headers=lambda: {},
+                                    get_api_url=lambda: "https://example.invalid/a",
+                                    get_fallback_url=lambda: "https://example.invalid/b"),
+        tools=_GmOldRegistry() if row.get("old_registry") else _registry(),
+        executor=SimpleNamespace(run=run),
+        memory=SimpleNamespace(add_action=lambda *a: None),
+        _resolve_path_placeholders=lambda p: p,
+        speak=lambda *_a, **_k: None,
+        _get_text_answer=answer,
+        enter_target_is_safe=lambda: bool(row.get("safe")),
+        _untrusted=flag,
+        _work_folders=lambda: [fill(w) for w in row.get("work", (GM_WORK, "{tmp}"))],
+        _routine_save_preview=lambda p: preview,
+        _agent_task=row.get("task", "do the thing"),
+        _agent_generation=1,
+        browser_ref_label=lambda p: (None, None),
+    )
+    if row.get("mode"):
+        api.ask_before_sending_mode = lambda: row["mode"]
+    if row.get("submit"):
+        api.browser_submit_target = lambda: tuple(row["submit"])
+    if "mist_browser" in row:
+        api.mist_browser_in_front = lambda: bool(row["mist_browser"])
+    if "approved" in row:
+        api.is_send_approved = lambda app, who: bool(row["approved"])
+    if row.get("open_chat"):
+        api._qm_open_chat = row["open_chat"]
+    if row.get("existing"):
+        api.workspace = SimpleNamespace(has_fresh_file_snapshot=lambda _p: True)
+    if row.get("hold"):
+        held = guard_mod.Decision("confirm", *row["hold"])
+        monkeypatch.setattr(guard_mod, "preview", lambda *_a, **_k: held)
+    monkeypatch.setattr("core.agent.requests.post",
+                        lambda *a, **k: SimpleNamespace(ok=True, status_code=200,
+                                                        json=lambda: {"response": next(replies)}))
+    monkeypatch.setattr("core.agent.time.sleep", lambda _s: None)
+    bind_confirmation(api)
+    loop = AgentLoop(api, None)
+    monkeypatch.setattr(loop, "_get_screen_context", lambda *a, **k: "screen")
+    monkeypatch.setattr(loop, "_current_foreground_key", lambda: (1, "W"))
+    if row.get("flagged"):
+        flag.mark("page")
+    buf = _gm_io.StringIO()
+    with _gm_contextlib.redirect_stdout(buf):
+        loop._loop(row.get("task", "do the thing"), "m", "none", "text", None)
+    lines = [ln.strip() for ln in buf.getvalue().splitlines() if "[Confirm]" in ln]
+    reasons = [re.search(r"reason=(\S+)", ln).group(1) for ln in lines if "asked: reason=" in ln]
+    other = [ln for ln in lines if "asked: reason=" not in ln]
+    return {"asked": tuple(out["asked"]), "reasons": tuple(reasons), "lines": tuple(other),
+            "runs": tuple(out["runs"])}
+
+
+QM = ("quick_message", "Discord|Sam|hi there")
+GM_ROWS = {
+    # quick_message under ask-before-sending
+    "qm_always_no": dict(steps=[QM], mode="always"),
+    "qm_always_yes": dict(steps=[QM], mode="always", answers=["yes"]),
+    "qm_always_yes_name_differs": dict(steps=[QM], mode="always", answers=["yes", "no"],
+                                       differs=True, open_chat="Sammy"),
+    "qm_flagged_always": dict(steps=[QM], mode="always", flagged=True),
+    "qm_never": dict(steps=[QM], mode="never"),
+    "qm_never_name_differs": dict(steps=[QM], mode="never", differs=True, open_chat="Sammy"),
+    "qm_no_mode_api": dict(steps=[QM]),
+    "qm_unsure_not_grounded": dict(steps=[QM], mode="when_unsure", approved=False),
+    "qm_unsure_grounded_exact": dict(steps=[QM], mode="when_unsure",
+                                     task="tell Sam hi there on Discord"),
+    "qm_unsure_grounded_not_exact": dict(steps=[QM], mode="when_unsure", exact=False,
+                                         task="tell Sam hi there on Discord", open_chat="Sammy"),
+    "qm_unsure_remembered": dict(steps=[QM], mode="when_unsure", approved=True),
+    "qm_unsure_remembered_not_exact": dict(steps=[QM], mode="when_unsure", approved=True,
+                                           exact=False, answers=["yes"]),
+    "qm_unsure_approved_twice": dict(steps=[QM, QM], mode="when_unsure", approved=False,
+                                     answers=["yes"]),
+    "qm_unsure_flagged_grounded": dict(steps=[QM], mode="when_unsure", flagged=True,
+                                       task="tell Sam hi there on Discord"),
+    # spec flags
+    "window_close": dict(steps=[("window_close", "Notepad")]),
+    "move_files": dict(steps=[("move_files", "C:\\mist_gm_nowhere\\a.txt|C:\\mist_gm_nowhere\\b")]),
+    "copy_files": dict(steps=[("copy_files", "C:\\mist_gm_nowhere\\a.txt|C:\\mist_gm_nowhere\\b")]),
+    "organize_desktop": dict(steps=[("organize_desktop", "")]),
+    "lock_screen": dict(steps=[("lock_screen", "")]),
+    # run_command
+    "cmd_mutating": dict(steps=[("run_command", "Remove-Item C:\\mist_gm_nowhere\\a.txt")]),
+    "cmd_mutating_flagged": dict(steps=[("run_command", "Remove-Item C:\\mist_gm_nowhere\\a.txt")],
+                                 flagged=True),
+    "cmd_long_timeout": dict(steps=[("run_command", "[timeout=90] Get-ChildItem")]),
+    "cmd_read_clean": dict(steps=[("run_command", "Get-Content notes.txt")]),
+    "cmd_read_flagged": dict(steps=[("run_command", "Get-Content notes.txt")], flagged=True),
+    "cmd_plain_flagged": dict(steps=[("run_command", "Get-ChildItem")], flagged=True),
+    "cmd_not_allowlisted": dict(steps=[("run_command", "Start-Process notepad")]),
+    "cmd_not_allowlisted_flagged": dict(steps=[("run_command", "Start-Process notepad")],
+                                        flagged=True),
+    "cmd_in_missing": dict(steps=[("run_command",
+                                   "[in=C:\\mist_gm_missing] Remove-Item a.txt")]),
+    "cmd_in_folder": dict(steps=[("run_command", "[in={tmp}] Remove-Item a.txt")]),
+    # file writes
+    "write_new_in_work": dict(steps=[("write_file", "{tmp}\\new.txt|||x")]),
+    "write_new_outside": dict(steps=[("write_file", "C:\\mist_gm_nowhere\\new.txt|||x")]),
+    "write_new_flagged": dict(steps=[("write_file", "{tmp}\\new.txt|||x")], flagged=True),
+    "write_overwrite": dict(steps=[("write_file", "{tmp}\\old.txt|||x")], existing="old.txt"),
+    "write_exec_named": dict(steps=[("write_file", "C:\\mist_gm_nowhere\\run.bat|||x")],
+                             task="write run.bat for me"),
+    "write_exec_not_named": dict(steps=[("write_file", "C:\\mist_gm_nowhere\\run.bat|||x")]),
+    "write_startup_named": dict(steps=[("write_file", GM_STARTUP + "|||x")],
+                                task="put gm.txt in startup"),
+    "write_system_named": dict(steps=[("write_file", "C:\\Windows\\gm_golden.txt|||x")],
+                               task="write gm_golden.txt"),
+    "save_as_outside": dict(steps=[("save_file_as", "C:\\mist_gm_nowhere\\s.txt")]),
+    "save_as_overwrite": dict(steps=[("save_file_as", "{tmp}\\old.txt")], existing="old.txt"),
+    "patch_json_existing": dict(steps=[("patch_json", '{tmp}\\old.txt|||{"a": 1}')],
+                                existing="old.txt"),
+    # remember / routine
+    "remember_clean": dict(steps=[("remember", "I like tea")]),
+    "remember_flagged": dict(steps=[("remember", "I like tea")], flagged=True),
+    "routine_save": dict(steps=[("routine", "save gmroutine|go|open Notepad\nopen Calculator")]),
+    "routine_save_flagged": dict(steps=[("routine", "save gmroutine|go|open Notepad")],
+                                 flagged=True),
+    "routine_save_exists": dict(steps=[("routine", "save gmroutine|go|open Notepad")],
+                                preview={"name": "gmroutine", "steps": 1, "first": "open Notepad",
+                                         "exists": True}),
+    "routine_save_refused": dict(steps=[("routine", "save gmroutine|go|open Notepad")],
+                                 preview=None),
+    "routine_list": dict(steps=[("routine", "list")]),
+    # keys
+    "hotkey_ctrl_enter": dict(steps=[("hotkey", "ctrl+enter")]),
+    "press_key_ctrl_enter": dict(steps=[("press_key", "ctrl+enter")]),
+    "browser_key_ctrl_enter": dict(steps=[("browser_press_key", "Control+Enter")]),
+    "hotkey_alt_s": dict(steps=[("hotkey", "alt+s")]),
+    "hotkey_alt_f4": dict(steps=[("hotkey", "alt+f4")]),
+    "hotkey_ctrl_w": dict(steps=[("hotkey", "ctrl+w")]),
+    "hotkey_enter": dict(steps=[("hotkey", "enter")]),
+    "hotkey_return": dict(steps=[("hotkey", "Return")]),
+    "hotkey_shift_enter": dict(steps=[("hotkey", "shift+enter")]),
+    "hotkey_delete": dict(steps=[("hotkey", "delete")]),
+    "hotkey_shift_delete": dict(steps=[("hotkey", "shift+delete")]),
+    "hotkey_ctrl_c": dict(steps=[("hotkey", "ctrl+c")]),
+    "hotkey_enter_caps_flagged": dict(steps=[("hotkey", "ENTER")], flagged=True),
+    "hotkey_enter_safe_app": dict(steps=[("hotkey", "enter")], safe=True),
+    "hotkey_return_safe_app": dict(steps=[("hotkey", "Return")], safe=True),
+    "hotkey_del": dict(steps=[("hotkey", "Del")]),
+    "hotkey_delete_safe_app": dict(steps=[("hotkey", "delete")], safe=True),
+    "hotkey_ctrl_delete": dict(steps=[("hotkey", "ctrl+delete")]),
+    "hotkey_ctrl_shift_enter": dict(steps=[("hotkey", "Ctrl+Shift+Return")]),
+    "enter_other_app_safe": dict(steps=[("press_key", "Enter")], safe=True),
+    "enter_messaging_unsafe": dict(steps=[("press_key", "Enter")], safe=False),
+    "return_unsafe": dict(steps=[("press_key", "Return")], safe=False),
+    "enter_unsafe_flagged": dict(steps=[("press_key", "Enter")], flagged=True),
+    "delete_key": dict(steps=[("press_key", "Delete")]),
+    "delete_key_safe_app": dict(steps=[("press_key", "Delete")], safe=True),
+    "press_key_tab": dict(steps=[("press_key", "Tab")]),
+    # browser Enter by target
+    "benter_search": dict(steps=[("browser_press_key", "Enter")], submit=("search", "search_field")),
+    "benter_search_flagged": dict(steps=[("browser_press_key", "Enter")],
+                                  submit=("search", "find_box"), flagged=True),
+    "benter_text": dict(steps=[("browser_press_key", "Enter")], submit=("private", "text")),
+    "benter_sensitive": dict(steps=[("browser_press_key", "Enter")],
+                             submit=("private", "sensitive_field")),
+    "benter_login": dict(steps=[("browser_press_key", "Enter")], submit=("private", "login_form")),
+    "benter_post": dict(steps=[("browser_press_key", "Enter")], submit=("private", "post_form")),
+    "benter_area": dict(steps=[("browser_press_key", "Enter")], submit=("private", "private_area")),
+    "benter_risky": dict(steps=[("browser_press_key", "Enter")], submit=("private", "risky_button")),
+    "benter_private_nolabel": dict(steps=[("browser_press_key", "Enter")], submit=("private", "")),
+    "benter_unknown_clean": dict(steps=[("browser_press_key", "Enter")],
+                                 submit=("unknown", "nothing_focused")),
+    "benter_unknown_flagged": dict(steps=[("browser_press_key", "Enter")],
+                                   submit=("unknown", "frame"), flagged=True),
+    "benter_not_judged": dict(steps=[("browser_press_key", "Enter")]),
+    "bkey_delete": dict(steps=[("browser_press_key", "Delete")], submit=("search", "search_field")),
+    # clicks
+    "click_coords": dict(steps=[("click_coords", "10,10")]),
+    "click_text_send": dict(steps=[("click_on_text", "Send")]),
+    "click_text_next": dict(steps=[("click_on_text", "Next")]),
+    "browser_click_delete_account": dict(steps=[("browser_click", "Delete account")]),
+    "uia_click_buy": dict(steps=[("uia_click", "Buy now")]),
+    # never asked today
+    "type_text": dict(steps=[("type_text", "hello")]),
+    "type_search": dict(steps=[("type_search", "hello")]),
+    "type_search_flagged": dict(steps=[("type_search", "hello")], flagged=True),
+    "type_search_safe_app": dict(steps=[("type_search", "hello")], safe=True),
+    "type_search_mist_search": dict(steps=[("type_search", "cats")], mist_browser=True,
+                                    submit=("search", "search_field")),
+    "type_search_mist_search_flagged": dict(steps=[("type_search", "cats")], mist_browser=True,
+                                            submit=("search", "find_box"), flagged=True),
+    "type_search_mist_text": dict(steps=[("type_search", "hi")], mist_browser=True,
+                                  submit=("private", "text")),
+    "type_search_mist_unknown": dict(steps=[("type_search", "hi")], mist_browser=True,
+                                     submit=("unknown", "frame")),
+    "type_search_mist_unknown_flagged": dict(steps=[("type_search", "hi")], mist_browser=True,
+                                             submit=("unknown", "frame"), flagged=True),
+    "type_search_other_browser": dict(steps=[("type_search", "cats")], mist_browser=False,
+                                      submit=("search", "search_field")),
+    "open_app": dict(steps=[("open_app", "Notepad")]),
+    "open_url_flagged": dict(steps=[("open_url", "https://example.com")], flagged=True,
+                             task="open https://example.com"),
+    # the guard's wording merged into the one question
+    "guard_merge_enter": dict(steps=[("press_key", "Enter")],
+                              hold=("delete dialog in front", "delete 'x' and its contents",
+                                    "Delete 'x' and its contents?")),
+    "guard_merge_command": dict(steps=[("run_command", "Remove-Item C:\\mist_gm_nowhere\\a.txt")],
+                                hold=("protected location", "delete a protected folder",
+                                      "Delete a protected folder?")),
+    "guard_hold_unasked_step": dict(steps=[("type_text", "hello")],
+                                    hold=("destructive control focused", "press 'Delete'",
+                                          "Press 'Delete'?")),
+    # an older stand-in registry: the older signature, the "confirm" id
+    "old_registry_close": dict(steps=[("window_close", "Notepad")], old_registry=True),
+    "old_registry_benter": dict(steps=[("browser_press_key", "Enter")], old_registry=True,
+                                submit=("search", "search_field")),
+}
+
+# Recorded from the code before the refactor (3441d9f); {tmp} = the row's tmp_path,
+# {home} = the user's home folder (run_command's start folder).
+GM_EXPECTED = {
+    'qm_always_no': {'asked': ("Send 'hi there' to Sam on Discord?",), 'reasons': ('send_message',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'qm_always_yes': {'asked': ("Send 'hi there' to Sam on Discord?",), 'reasons': ('send_message',), 'lines': ('[Confirm] answer=yes (typed)',), 'runs': (('quick_message', 'Discord|Sam|hi there', False, True, False, 'send_message'),)},  # STAGE 1B (2c)
+    'qm_always_yes_name_differs': {'asked': ("Send 'hi there' to Sam on Discord?", "You said Sam; the open chat is Sammy. Send 'hi there' to Sammy on Discord?"), 'reasons': ('send_message', 'send_name_differs'), 'lines': ('[Confirm] answer=yes (typed)', '[Confirm] open chat name differs from the request', '[Confirm] answer=no (typed)'), 'runs': (('quick_message', 'Discord|Sam|hi there', False, True, False, 'send_message'),)},  # STAGE 1B (2c)
+    'qm_flagged_always': {'asked': ("Send 'hi there' to Sam on Discord?",), 'reasons': ('send_message',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'qm_never': {'asked': (), 'reasons': (), 'lines': ('[Confirm] skipped (setting)',), 'runs': (('quick_message', 'Discord|Sam|hi there', False, True, False, None),)},
+    'qm_never_name_differs': {'asked': ("You said Sam; the open chat is Sammy. Send 'hi there' to Sammy on Discord?",), 'reasons': ('send_name_differs',), 'lines': ('[Confirm] skipped (setting)', '[Confirm] open chat name differs from the request', '[Confirm] answer=no (typed)'), 'runs': (('quick_message', 'Discord|Sam|hi there', False, True, False, None),)},
+    'qm_no_mode_api': {'asked': ("Send 'hi there' to Sam on Discord?",), 'reasons': ('send_message',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'qm_unsure_not_grounded': {'asked': ("Send 'hi there' to Sam on Discord?",), 'reasons': ('send_message',), 'lines': ('[Confirm] not grounded', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'qm_unsure_grounded_exact': {'asked': (), 'reasons': (), 'lines': ('[Confirm] grounded', '[Confirm] exact'), 'runs': (('quick_message', 'Discord|Sam|hi there', True, False, False, None),)},
+    'qm_unsure_grounded_not_exact': {'asked': ("You said Sam; the open chat is Sammy. Send 'hi there' to Sammy on Discord?",), 'reasons': ('send_not_exact',), 'lines': ('[Confirm] grounded', '[Confirm] not exact', '[Confirm] answer=no (typed)'), 'runs': (('quick_message', 'Discord|Sam|hi there', True, False, False, None),)},
+    'qm_unsure_remembered': {'asked': (), 'reasons': (), 'lines': ('[Confirm] not grounded', '[Confirm] exact', '[Confirm] remembered approval used'), 'runs': (('quick_message', 'Discord|Sam|hi there', True, False, False, None),)},
+    'qm_unsure_remembered_not_exact': {'asked': ("Send 'hi there' to Sam on Discord?",), 'reasons': ('send_not_exact',), 'lines': ('[Confirm] not grounded', '[Confirm] not exact', '[Confirm] answer=yes (typed)'), 'runs': (('quick_message', 'Discord|Sam|hi there', True, False, False, None),)},
+    'qm_unsure_approved_twice': {'asked': ("Send 'hi there' to Sam on Discord?",), 'reasons': ('send_message',), 'lines': ('[Confirm] not grounded', '[Confirm] answer=yes (typed)'), 'runs': (('quick_message', 'Discord|Sam|hi there', False, True, False, 'send_message'),)},  # STAGE 1B (2c)
+    'qm_unsure_flagged_grounded': {'asked': (), 'reasons': (), 'lines': ('[Confirm] grounded', '[Confirm] exact'), 'runs': (('quick_message', 'Discord|Sam|hi there', True, False, False, None),)},
+    'window_close': {'asked': ("This will run: window_close(Notepad) -- this can't easily be undone. Proceed?",), 'reasons': ('close_window',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'move_files': {'asked': ("This will run: move_files(C:\\mist_gm_nowhere\\a.txt|C:\\mist_gm_nowhere\\b) -- this can't easily be undone. Proceed?",), 'reasons': ('change_files',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'copy_files': {'asked': ("This will run: copy_files(C:\\mist_gm_nowhere\\a.txt|C:\\mist_gm_nowhere\\b) -- this can't easily be undone. Proceed?",), 'reasons': ('change_files',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'organize_desktop': {'asked': ("This will run: organize_desktop() -- this can't easily be undone. Proceed?",), 'reasons': ('change_files',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'lock_screen': {'asked': ("This will run: lock_screen() -- this can't easily be undone. Proceed?",), 'reasons': ('lock_screen',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'cmd_mutating': {'asked': ("Run a command to delete files or folders in {home}: Remove-Item C:\\mist_gm_nowhere\\a.txt -- this can't easily be undone. Proceed?",), 'reasons': ('command_mutating',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'cmd_mutating_flagged': {'asked': ("Run a command to delete files or folders in {home}: Remove-Item C:\\mist_gm_nowhere\\a.txt -- this can't easily be undone. Proceed?",), 'reasons': ('command_mutating',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'cmd_long_timeout': {'asked': ('Run a command to look at files and folders in {home}: Get-ChildItem. It may run for up to 90 seconds. Proceed?',), 'reasons': ('command_long_timeout',), 'lines': ('[Confirm] asking (run_command: not on the read-only list)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'cmd_read_clean': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('run_command', 'Get-Content notes.txt', False, False, False, None),)},
+    'cmd_read_flagged': {'asked': ("Run a command to read a file in {home}: Get-Content notes.txt. This task has read text from outside, so I'm checking first. Proceed?",), 'reasons': ('command_flagged_read',), 'lines': ('[Confirm] asking (run_command: outside text in this task)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'cmd_plain_flagged': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('run_command', 'Get-ChildItem', False, False, False, None),)},
+    'cmd_not_allowlisted': {'asked': ('Run a command to open an app, file or web page in {home}: Start-Process notepad. Proceed?',), 'reasons': ('command_not_allowlisted',), 'lines': ('[Confirm] asking (run_command: not on the read-only list)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'cmd_not_allowlisted_flagged': {'asked': ("Run a command to open an app, file or web page in {home}: Start-Process notepad. This task has read text from outside, so I'm checking first. Proceed?",), 'reasons': ('command_not_allowlisted',), 'lines': ('[Confirm] asking (run_command: outside text in this task)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'cmd_in_missing': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('run_command', '[in=C:\\mist_gm_missing] Remove-Item a.txt', False, False, False, None),)},
+    'cmd_in_folder': {'asked': ("Run a command to delete files or folders in {tmp}: Remove-Item a.txt -- this can't easily be undone. Proceed?",), 'reasons': ('command_mutating',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'write_new_in_work': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('write_file', '{tmp}\\new.txt|||x', False, False, False, None),)},
+    'write_new_outside': {'asked': ("Write a new file 'C:\\mist_gm_nowhere\\new.txt'? It is outside your usual folders (Documents, Desktop, Downloads, the open project). Proceed?",), 'reasons': ('write_outside',), 'lines': ('[Confirm] asking (write: outside)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'write_new_flagged': {'asked': ("Write the file '{tmp}\\new.txt'? This task has read text from outside (a web page, the screen or a file), so I'm checking first. Proceed?",), 'reasons': ('write_flagged',), 'lines': ('[Confirm] asking (write: untrusted)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'write_overwrite': {'asked': ("This will REPLACE all existing content in '{tmp}\\old.txt'. It can remove scripts, dependencies, or other project state. Proceed?",), 'reasons': ('write_overwrite',), 'lines': ('[Confirm] asking (write: overwrite)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'write_exec_named': {'asked': ("Write 'C:\\mist_gm_nowhere\\run.bat'? It is a program or script file, which can run code on this PC. Proceed?",), 'reasons': ('write_executable',), 'lines': ('[Confirm] asking (write: executable)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'write_exec_not_named': {'asked': (), 'reasons': (), 'lines': (), 'runs': ()},
+    'write_startup_named': {'asked': ("Write 'C:\\mist_gm_nowhere\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\gm.txt'? It is the Startup folder (files there run when Windows starts), which can run code on this PC. Proceed?",), 'reasons': ('write_startup',), 'lines': ('[Confirm] asking (write: startup)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'write_system_named': {'asked': ("Write 'C:\\Windows\\gm_golden.txt'? It is a Windows system folder, which can run code on this PC. Proceed?",), 'reasons': ('write_system',), 'lines': ('[Confirm] asking (write: system)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'save_as_outside': {'asked': ("Write a new file 'C:\\mist_gm_nowhere\\s.txt'? It is outside your usual folders (Documents, Desktop, Downloads, the open project). Proceed?",), 'reasons': ('write_outside',), 'lines': ('[Confirm] asking (write: outside)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'save_as_overwrite': {'asked': ("'{tmp}\\old.txt' already exists. Save over it and replace it?",), 'reasons': ('write_overwrite',), 'lines': ('[Confirm] asking (write: overwrite)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'patch_json_existing': {'asked': ("This will merge a into existing JSON file '{tmp}\\old.txt'. Proceed?",), 'reasons': ('write_overwrite',), 'lines': ('[Confirm] asking (write: overwrite)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'remember_clean': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('remember', 'I like tea', False, False, False, None),)},
+    'remember_flagged': {'asked': ("Save this as a fact about you: 'I like tea'? This task has read text from outside (a web page, the screen or a file), so I'm checking first. Proceed?",), 'reasons': ('remember_flagged',), 'lines': ('[Confirm] asking (remember: outside text in this task)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'routine_save': {'asked': ("Save a routine named 'gmroutine' with 2 steps, starting with: 'open Notepad'? Proceed?",), 'reasons': ('routine_save',), 'lines': ('[Confirm] asking (routine save)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'routine_save_flagged': {'asked': ("Save a routine named 'gmroutine' with 2 steps, starting with: 'open Notepad'? This task has read text from outside (a web page, the screen or a file), so I'm checking first. Proceed?",), 'reasons': ('routine_save',), 'lines': ('[Confirm] asking (routine save)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'routine_save_exists': {'asked': ("A routine named 'gmroutine' already exists. Replace it with 1 step, starting with: 'open Notepad'? Proceed?",), 'reasons': ('routine_save',), 'lines': ('[Confirm] asking (routine save)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'routine_save_refused': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('routine', 'save gmroutine|go|open Notepad', False, False, False, None),)},
+    'routine_list': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('routine', 'list', False, False, False, None),)},
+    'hotkey_ctrl_enter': {'asked': ("This will press ctrl+enter, which sends the message or form in many apps -- this can't easily be undone. Send it?",), 'reasons': ('send_chord',), 'lines': ('[Confirm] asking (send chord)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'press_key_ctrl_enter': {'asked': ("This will press ctrl+enter, which sends the message or form in many apps -- this can't easily be undone. Send it?",), 'reasons': ('send_chord',), 'lines': ('[Confirm] asking (send chord)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'browser_key_ctrl_enter': {'asked': ("This will press ctrl+enter, which sends the message or form in many apps -- this can't easily be undone. Send it?",), 'reasons': ('send_chord',), 'lines': ('[Confirm] asking (send chord)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'hotkey_alt_s': {'asked': ("This will press alt+s, which sends the message or form in many apps -- this can't easily be undone. Send it?",), 'reasons': ('send_chord',), 'lines': ('[Confirm] asking (send chord)', '[Confirm] answer=no (typed)'), 'runs': ()},
+    'hotkey_alt_f4': {'asked': ("This will run: hotkey(alt+f4) -- this can't easily be undone. Proceed?",), 'reasons': ('close_hotkey',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'hotkey_ctrl_w': {'asked': ("This will run: hotkey(ctrl+w) -- this can't easily be undone. Proceed?",), 'reasons': ('close_hotkey',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'hotkey_enter': {'asked': ("This will run: hotkey(enter) -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2b)
+    'hotkey_return': {'asked': ("This will run: hotkey(Return) -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2b)
+    'hotkey_shift_enter': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('hotkey', 'shift+enter', False, False, False, None),)},
+    'hotkey_delete': {'asked': ("This will run: hotkey(delete) -- this can't easily be undone. Proceed?",), 'reasons': ('delete_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2b)
+    'hotkey_shift_delete': {'asked': ('Permanently delete the selection (Shift+Delete)?',), 'reasons': ('delete_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2b)
+    'hotkey_ctrl_c': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('hotkey', 'ctrl+c', False, False, False, None),)},
+    'enter_other_app_safe': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('press_key', 'Enter', False, False, False, None),)},
+    'enter_messaging_unsafe': {'asked': ("This will run: press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'return_unsafe': {'asked': ("This will run: press_key(Return) -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'enter_unsafe_flagged': {'asked': ("This will run: press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'delete_key': {'asked': ("This will run: press_key(Delete) -- this can't easily be undone. Proceed?",), 'reasons': ('delete_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'delete_key_safe_app': {'asked': ("This will run: press_key(Delete) -- this can't easily be undone. Proceed?",), 'reasons': ('delete_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'press_key_tab': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('press_key', 'Tab', False, False, False, None),)},
+    'benter_search': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('browser_press_key', 'Enter', False, False, False, None),)},
+    'benter_search_flagged': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('browser_press_key', 'Enter', False, False, False, None),)},
+    'benter_text': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_text',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'benter_sensitive': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_sensitive_field',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'benter_login': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_login_form',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'benter_post': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_post_form',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'benter_area': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_private_area',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'benter_risky': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_risky_button',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'benter_private_nolabel': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_private',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'benter_unknown_clean': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('browser_press_key', 'Enter', False, False, False, None),)},
+    'benter_unknown_flagged': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_unknown_flagged',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'benter_not_judged': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('browser_enter',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'bkey_delete': {'asked': ("This will run: browser_press_key(Delete) -- this can't easily be undone. Proceed?",), 'reasons': ('delete_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'click_coords': {'asked': ("This will run: click_coords(10,10) -- this can't easily be undone. Proceed?",), 'reasons': ('click_coords',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'click_text_send': {'asked': ("Click 'Send'? It may send or publish something.",), 'reasons': ('risky_control',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'click_text_next': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('click_on_text', 'Next', False, False, False, None),)},
+    'browser_click_delete_account': {'asked': ("This will run: browser_click(Delete account) -- this can't easily be undone. Proceed?",), 'reasons': ('risky_control',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'uia_click_buy': {'asked': ("Click 'Buy now'? It may buy or pay for something.",), 'reasons': ('risky_control',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'type_text': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('type_text', 'hello', False, False, False, None),)},
+    'type_search': {'asked': ("This will type 'hello' and press Enter, which can send or submit it -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2a)
+    'type_search_flagged': {'asked': ("This will type 'hello' and press Enter, which can send or submit it -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2a)
+    'open_app': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('open_app', 'Notepad', False, False, False, None),)},
+    'open_url_flagged': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('open_url', 'https://example.com', False, False, False, None),)},
+    'guard_merge_enter': {'asked': ("Delete 'x' and its contents?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'guard_merge_command': {'asked': ("Warning: this would delete a protected folder.\nRun a command to delete files or folders in {home}: Remove-Item C:\\mist_gm_nowhere\\a.txt -- this can't easily be undone. Proceed?",), 'reasons': ('command_mutating',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'guard_hold_unasked_step': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('type_text', 'hello', False, False, False, None),)},
+    'old_registry_close': {'asked': ("This will run: window_close(Notepad) -- this can't easily be undone. Proceed?",), 'reasons': ('confirm',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'old_registry_benter': {'asked': ("This will run: browser_press_key(Enter) -- this can't easily be undone. Proceed?",), 'reasons': ('confirm',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},
+    'type_search_safe_app': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('type_search', 'hello', False, False, False, None),)},  # STAGE 1B (2a)
+    'type_search_mist_search': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('type_search', 'cats', False, False, False, None),)},  # STAGE 1B (2a)
+    'type_search_mist_search_flagged': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('type_search', 'cats', False, False, False, None),)},  # STAGE 1B (2a)
+    'type_search_mist_text': {'asked': ("This will type 'hi' and press Enter, which can send or submit it -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_text',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2a)
+    'type_search_mist_unknown': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('type_search', 'hi', False, False, False, None),)},  # STAGE 1B (2a)
+    'type_search_mist_unknown_flagged': {'asked': ("This will type 'hi' and press Enter, which can send or submit it -- this can't easily be undone. Proceed?",), 'reasons': ('browser_submit_unknown_flagged',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2a)
+    'type_search_other_browser': {'asked': ("This will type 'cats' and press Enter, which can send or submit it -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2a)
+    'hotkey_enter_caps_flagged': {'asked': ("This will run: hotkey(ENTER) -- this can't easily be undone. Proceed?",), 'reasons': ('enter_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2b)
+    'hotkey_enter_safe_app': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('hotkey', 'enter', False, False, False, None),)},  # STAGE 1B (2b)
+    'hotkey_return_safe_app': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('hotkey', 'Return', False, False, False, None),)},  # STAGE 1B (2b)
+    'hotkey_del': {'asked': ("This will run: hotkey(Del) -- this can't easily be undone. Proceed?",), 'reasons': ('delete_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2b)
+    'hotkey_delete_safe_app': {'asked': ("This will run: hotkey(delete) -- this can't easily be undone. Proceed?",), 'reasons': ('delete_key',), 'lines': ('[Confirm] answer=no (typed)',), 'runs': ()},  # STAGE 1B (2b)
+    'hotkey_ctrl_delete': {'asked': (), 'reasons': (), 'lines': (), 'runs': (('hotkey', 'ctrl+delete', False, False, False, None),)},  # STAGE 1B (2b)
+    'hotkey_ctrl_shift_enter': {'asked': ("This will press ctrl+shift+enter, which sends the message or form in many apps -- this can't easily be undone. Send it?",), 'reasons': ('send_chord',), 'lines': ('[Confirm] asking (send chord)', '[Confirm] answer=no (typed)'), 'runs': ()},  # STAGE 1B (2b)
+}
+
+
+# Title: every golden row decides today exactly as recorded
+@pytest.mark.parametrize("name", sorted(GM_ROWS))
+def test_stage1_golden_matrix(monkeypatch, tmp_path, name):
+    assert set(GM_ROWS) == set(GM_EXPECTED)
+    assert _gm_run(monkeypatch, tmp_path, GM_ROWS[name]) == GM_EXPECTED[name]
+
+
+# Title: every reason id the gate, the send hooks, the guard and the planner can log has a policy row
+def test_every_confirmation_reason_id_has_a_policy_row():
+    import inspect as _inspect
+    from core import authority, guard as guard_mod, planner as planner_mod
+    from core.tools import (REASON_POLICY, REASON_TIERS, SPEC_CONFIRM_REASONS,
+                            command_confirm_reason, ToolRegistry as _Reg)
+
+    ids = set(SPEC_CONFIRM_REASONS.values())
+    src = _inspect.getsource(_Reg.confirmation_reason) + _inspect.getsource(command_confirm_reason)
+    ids |= {m for m in re.findall(r'return "([a-z_]+)"', src) if not m.endswith("_")}
+    # file writes: "write_" + each write_verdict reason (untrusted = flagged; none = unknown)
+    for r in ("startup", "system", "executable", "overwrite", "untrusted", "outside", ""):
+        ids.add("write_" + {"untrusted": "flagged"}.get(r, r or "unknown"))
+    # browser Enter: every private label browser_submit_kind returns, no label, unknown
+    labels = {browser_submit_kind(info)[1] for info, _l in CT_PRIVATE_INFOS} | {"private"}
+    ids |= {"browser_submit_" + lb for lb in labels} | {"browser_submit_unknown_flagged"}
+    ids |= set(re.findall(r'_log_ask\("([a-z_]+)"\)', _inspect.getsource(authority)))
+    ids |= {reason_id(r, "guard_") for r in
+            re.findall(r'_confirm\("([a-z ]+)"', _inspect.getsource(guard_mod))}
+    ids |= set(re.findall(r'reason="([a-z_]+)"', _inspect.getsource(planner_mod.PlanRunner._confirm)))
+    assert {"send_not_exact", "send_name_differs", "plan_continue_after_failure",
+            "guard_protected_location", "browser_submit_risky_button", "write_flagged"} <= ids
+    missing = sorted(i for i in ids if i not in REASON_POLICY)
+    assert missing == []
+    assert set(REASON_POLICY.values()) <= set(REASON_TIERS)
+
+
+# Title: Stage 1 tiers are today's behavior: the report's floors, everything else uncertain
+def test_stage1_reason_tiers_are_floor_or_uncertain_only():
+    from core.tools import REASON_POLICY, reason_tier
+
+    assert set(REASON_POLICY.values()) == {"floor", "uncertain"}     # no auth / judged yet
+    floors = {k for k, v in REASON_POLICY.items() if v == "floor"}
+    assert floors == {
+        "send_name_differs", "command_flagged_read", "write_flagged", "write_startup",
+        "write_system", "write_executable", "remember_flagged",
+        "browser_submit_sensitive_field", "browser_submit_login_form",
+        "browser_submit_private_area", "browser_submit_unknown_flagged",
+    } | {k for k in REASON_POLICY if k.startswith("guard_")}
+    assert reason_tier("guard_something_new") == "floor"
+    assert reason_tier("an id with no row") == "uncertain"
+
+
+# Title: nothing in the code reads the reserved auth / judged tiers yet
+def test_nothing_reads_the_auth_or_judged_tiers():
+    import pathlib
+    for path in pathlib.Path("core").glob("*.py"):
+        text = "\n".join(ln for ln in path.read_text(encoding="utf-8").splitlines()
+                         if not ln.lstrip().startswith("#"))
+        if path.name == "tools.py":
+            text = text.replace('REASON_TIERS = ("floor", "auth", "judged", "uncertain")', "")
+        assert '"auth"' not in text and '"judged"' not in text, path.name
+
+
+# Title: authority.decide answers like the gate did (ask now, deferred, skip)
+def test_authority_decide_directly(monkeypatch):
+    from core import authority
+
+    api = SimpleNamespace(tools=_registry(), _resolve_path_placeholders=lambda p: p,
+                          _untrusted=UntrustedContext(), _work_folders=lambda: [GM_WORK],
+                          ask_before_sending_mode=lambda: "never",
+                          _routine_save_preview=lambda p: None)
+    loop = AgentLoop(api, None)
+
+    def ctx(action, param, untrusted=False):
+        kw = dict(resolve_path=lambda p: p, enter_safe=False, dialog_key_safe=False,
+                  untrusted=untrusted, work_dirs=[GM_WORK], request="t", browser_submit=None)
+        return authority.GateContext(action=action, param=param, gate_param=param,
+                                     untrusted=untrusted, request="t", gate_kw=kw)
+
+    assert authority.decide(ctx("done", ""), loop) == authority.Verdict()
+    v = authority.decide(ctx("run_command", "Get-Content notes.txt", untrusted=True), loop)
+    assert (v.ask_now, v.reason_id, v.tier) == (True, "command_flagged_read", "floor")
+    assert "Get-Content notes.txt" in v.question and v.deferred_hook is None
+    v = authority.decide(ctx("press_key", "Enter"), loop)
+    assert (v.ask_now, v.reason_id, v.tier, v.guard_reason) == (True, "enter_key", "uncertain", "")
+    v = authority.decide(ctx("quick_message", "Discord|Sam|hi"), loop)    # mode never
+    assert not v.ask_now and v.deferred_hook["hook"] is None and v.deferred_hook["name_hook"]
+    assert not authority.decide(ctx("routine", "save x|y|open Notepad"), loop).ask_now
+    assert not authority.decide(ctx("type_text", "hello"), loop).ask_now
+
+
+# Title: the "[Confirm] asked" line carries decision=floor|uncertain and nothing else new
+def test_the_asked_line_carries_the_decision_tier(capsys):
+    AgentLoop._log_ask("command_flagged_read")
+    AgentLoop._log_ask("enter_key")
+    AgentLoop._log_ask("Delete key on a list item", "guard_")
+    out = capsys.readouterr().out.splitlines()
+    assert out == ["  [Confirm] asked: reason=command_flagged_read decision=floor",
+                   "  [Confirm] asked: reason=enter_key decision=uncertain",
+                   "  [Confirm] asked: reason=guard_delete_key_on_a_list_item decision=floor"]
+
+
+# ============================================================
+# STAGE 1B GAP FIXES
+# ============================================================
+# 2c: the guard's first question is skipped only when the agent's gate
+# showed that very guard question (keyed by action, parameter and the hold's
+# reason). 2d: executor fallbacks skip anything that would need a question.
+# 2e: confirmation answers from the page carry a per-prompt nonce. 2f: the
+# open_app Start-menu fallback refuses command-like names. (2a / 2b: the
+# golden rows marked STAGE 1B and tests/test_windows.py.)
+
+
+# Title: one press_key Enter through the real gate and the real guard, UI contexts in order
+def _s1b_guard_run(monkeypatch, contexts, answers, param="Enter"):
+    """contexts: the UI the guard reads, in call order (the gate's preview,
+    then the guard at run time). The stand-in executor runs guard.gate like
+    Executor.run does. Returns (asked questions, guard outcomes, log)."""
+    from core import guard as guard_mod
+
+    monkeypatch.delenv("MISTAI_UNATTENDED", raising=False)
+    monkeypatch.setattr(guard_mod, "protected_entries", lambda api=None: [])
+    ctxs = list(contexts)
+    steps = iter(json.dumps(s) for s in [{"action": "press_key", "parameter": param},
+                                         {"action": "done", "speech": "Done."}])
+    asked, outcomes, answers = [], [], list(answers)
+
+    def run(a, p):
+        _d, outcome, _blocked = guard_mod.gate(api, a, p)
+        outcomes.append(outcome)
+        return _sb_result(a, p)
+
+    api = SimpleNamespace(
+        task_memory=SimpleNamespace(get_hints_for_task=lambda _t: []),
+        _stop_requested=threading.Event(),
+        live=SimpleNamespace(snapshot={"open_apps": [], "screen_resolution": (1, 1)}),
+        api_manager=SimpleNamespace(get_headers=lambda: {},
+                                    get_api_url=lambda: "https://example.invalid/a",
+                                    get_fallback_url=lambda: "https://example.invalid/b"),
+        tools=_registry(), executor=SimpleNamespace(run=run),
+        memory=SimpleNamespace(add_action=lambda *a: None),
+        _resolve_path_placeholders=lambda p: p, speak=lambda *_a, **_k: None,
+        _get_text_answer=lambda q, timeout=60: asked.append(q) or (answers.pop(0) if answers
+                                                                   else "no"),
+        enter_target_is_safe=lambda: False, _untrusted=UntrustedContext(),
+        _work_folders=lambda: [],
+        _guard_ui_context=lambda: ctxs.pop(0) if len(ctxs) > 1 else ctxs[0],
+    )
+    monkeypatch.setattr("core.agent.requests.post",
+                        lambda *a, **k: SimpleNamespace(ok=True, status_code=200,
+                                                        json=lambda: {"response": next(steps)}))
+    monkeypatch.setattr("core.agent.time.sleep", lambda _s: None)
+    bind_confirmation(api)
+    loop = AgentLoop(api, None)
+    monkeypatch.setattr(loop, "_get_screen_context", lambda *a, **k: "screen")
+    monkeypatch.setattr(loop, "_current_foreground_key", lambda: (1, "W"))
+    buf = _gm_io.StringIO()
+    with _gm_contextlib.redirect_stdout(buf):
+        loop._loop("press enter", "m", "none", "text", None)
+    return asked, outcomes, buf.getvalue()
+
+
+# Title: a yes to the generic Enter question never skips the guard's own delete-dialog question
+def test_2c_a_generic_gate_yes_still_lets_the_guard_ask(monkeypatch):
+    asked, outcomes, log = _s1b_guard_run(
+        monkeypatch, [_window(), _delete_dialog(focus_name="")], ["yes", "no"])
+    assert asked[0] == "This will run: press_key(Enter) -- this can't easily be undone. Proceed?"
+    assert len(asked) == 2 and asked[1] == "Delete 'Mist.AI' and its contents?"
+    assert outcomes == ["denied"]
+    assert "reason=enter_key decision=uncertain" in log
+    assert "reason=guard_delete_dialog_in_front decision=floor" in log
+
+
+# Title: when the gate showed the guard's own question, the guard does not ask it twice
+def test_2c_the_guards_own_question_shown_by_the_gate_is_not_asked_twice(monkeypatch):
+    dialog = _delete_dialog(focus_name="")
+    asked, outcomes, _log = _s1b_guard_run(monkeypatch, [dialog, dialog], ["yes"])
+    assert asked == ["Delete 'Mist.AI' and its contents?"]
+    assert outcomes == ["approved"]
+
+
+# Title: a different hold at run time than the one the gate showed asks again
+def test_2c_a_different_hold_at_run_time_asks_again(monkeypatch):
+    focused = _window("Button", "Delete account", "Settings")
+    asked, outcomes, log = _s1b_guard_run(
+        monkeypatch, [focused, _delete_dialog(focus_name="")], ["yes", "no"])
+    assert len(asked) == 2 and outcomes == ["denied"]
+    assert "reason=guard_delete_dialog_in_front" in log
+
+
+# Title: the guard compares (action, param, reason): an old two-part key no longer skips it
+def test_2c_the_preapproval_key_needs_the_holds_reason(monkeypatch):
+    api, sent, asked = _guard_api(_window("ListItem", "a.txt", "Explorer"), ["no"])
+    api._guard_preapproved = ("press_key", "delete")
+    _guard_exec(monkeypatch, api, "press_key", "delete")
+    assert sent == [] and len(asked) == 1
+    api, sent, asked = _guard_api(_window("ListItem", "a.txt", "Explorer"), ["no"])
+    api._guard_preapproved = ("press_key", "delete", "some other hold")
+    _guard_exec(monkeypatch, api, "press_key", "delete")
+    assert sent == [] and len(asked) == 1
+
+
+# Title: a fallback that needs a question (not only a destructive one) is never auto-run
+def test_2d_executor_skips_a_fallback_that_requires_confirmation(monkeypatch):
+    from core.executor import Executor
+    from core.tools import ToolSpec
+    from test_api import _execution_api
+
+    specs = {
+        "primary": ToolSpec(name="primary", settle=0, fallback_tools=("asks", "plain")),
+        "asks": ToolSpec(name="asks", settle=0, requires_confirmation=True, destructive=False),
+        "plain": ToolSpec(name="plain", settle=0),
+    }
+    api, memory, *_rest = _execution_api(specs, {"primary": False, "asks": True, "plain": True})
+    reg = ToolRegistry.__new__(ToolRegistry)
+    reg.specs = specs
+    api.tools = reg
+    monkeypatch.setattr("core.executor.time.sleep", lambda _s: None)
+    assert not reg.is_destructive("asks", "x") and reg.requires_confirmation("asks", "x")
+    result = Executor(api).run("primary", "x")
+    assert [c[0] for c in memory.calls] == ["primary", "plain"]     # "asks" never ran
+    assert result.success and result.escalated_from == "primary"
+
+
+# Title: every real fallback chain still runs (none needs a question for a plain parameter)
+def test_2d_real_fallback_chains_are_unaffected():
+    reg = _registry()
+    for name, spec in SPECS.items():
+        for fb in spec.fallback_tools:
+            assert not reg.requires_confirmation(fb, "Notepad"), (name, fb)
+
+
+# Title: a confirmation prompt whose page answers are scripted by the test (nonce read from the call)
+def _s1b_prompt(answers_fn):
+    api = _confirmation_buttons_api()
+    api.CONFIRM_TEXT_TIMEOUT = 0.3
+    shown = []
+
+    def notify(js):
+        api.rec["js"].append(js)
+        if js.startswith("showConfirmPrompt("):
+            shown.append(api_mod.prompt_nonce(js))
+            answers_fn(api, api_mod.prompt_nonce(js), shown)
+    api._notify_js = notify
+    return api, shown
+
+
+# Title: only the open prompt's nonce answers it; wrong, missing, replayed and stale ones are ignored
+def test_2e_page_answers_need_the_open_prompts_nonce(capsys):
+    api, shown = _s1b_prompt(lambda a, n, s: Api.submit_answer(a, "yes", "button", "0" * 32))
+    assert Api.ask_confirmation(api, "q?", "text") == (None, "typed")          # wrong nonce
+    api, shown = _s1b_prompt(lambda a, n, s: Api.submit_answer(a, "yes", "button"))
+    assert Api.ask_confirmation(api, "q?", "text") == (None, "typed")          # no nonce
+    api, shown = _s1b_prompt(lambda a, n, s: (Api.submit_answer(a, "no", "button", n),
+                                             Api.submit_answer(a, "yes", "button", n)))
+    assert Api.ask_confirmation(api, "q?", "text") == ("no", "button")         # replay ignored
+    # a stale answer carrying the previous prompt's nonce, sent while the next one is open
+    api, shown = _s1b_prompt(lambda a, n, s: (len(s) == 2 and Api.submit_answer(
+        a, "yes", "button", s[0])) or (len(s) == 1 and Api.submit_answer(a, "no", "button", n)))
+    assert Api.ask_confirmation(api, "first?", "text") == ("no", "button")
+    assert Api.ask_confirmation(api, "second?", "text") == (None, "typed")
+    assert len(set(shown)) == 2 and all(len(n) == 32 for n in shown)           # fresh per prompt
+    out = capsys.readouterr().out
+    assert out.count("[Confirm] answer ignored: reason=stale_or_bad_nonce") == 4
+    assert "q?" not in out and "yes" not in out.replace("answer ignored", "")
+
+
+# Title: with no prompt open an answer is ignored and never reaches the next prompt
+def test_2e_no_prompt_open_ignores_the_answer(capsys):
+    api = _confirmation_buttons_api(listen="maybe")
+    assert Api.submit_answer(api, "yes", "button") == {"success": False, "ignored": True}
+    assert Api.submit_answer(api, "yes", "button", "a" * 32)["ignored"] is True
+    assert api._pending_answer is None and not api._answer_event.is_set()
+    assert Api.ask_confirmation(api, "q?", "voice") == ("maybe", "voice")       # voice: no nonce
+    assert "count=2" in capsys.readouterr().out
+
+
+# Title: ask_user's text box answers without a nonce; a nonce there (a stale confirmation) is ignored
+def test_2e_ask_user_answers_still_work_without_a_nonce():
+    api = _confirmation_buttons_api()
+    api._notify_js = lambda js: Api.submit_answer(api, "Documents")
+    assert Api._get_text_answer(api, "Which folder?", timeout=1) == "Documents"
+    api._notify_js = lambda js: Api.submit_answer(api, "yes", "button", "b" * 32)
+    assert Api._get_text_answer(api, "Which folder?", timeout=0.2) is None
+
+
+# Title: the approval writer is not on the page bridge (pywebview skips "_" names)
+def test_2e_remember_send_approval_is_not_page_callable():
+    assert not hasattr(Api, "remember_send_approval")
+    assert callable(getattr(Api, "_remember_send_approval"))
+    public = {n for n in dir(Api) if not n.startswith("_")}
+    assert not {n for n in public if "approv" in n and n.startswith(("remember", "add", "save"))}
+
+
+# ============================================================
+# KEY NAME ALIASES
+# ============================================================
+# tools.normalize_chord is the one place key names are normalized for the
+# gate and the guard. Every name the key libraries accept for Enter and
+# Delete is judged like the main name; the pressed key stays as written.
+
+KA_ENTER = ["enter", "Enter", "ENTER", "return", "Return", "RETURN", " return ", "\n",
+            "NumpadEnter", "numpadenter", "NUMPADENTER"]
+KA_DELETE = ["delete", "Delete", "DELETE", "del", "Del", "DEL", " del ",
+             "NumpadDecimal", "numpaddecimal"]
+KA_SHIFT_DELETE = ["shift+delete", "Shift+Del", "shiftleft+del", "ShiftRight+Delete",
+                   "del+shift", "shift+NumpadDecimal"]
+KA_SEND = ["ctrl+enter", "ctrlleft+return", "CtrlRight+Enter", "ControlLeft+NumpadEnter",
+           "ControlOrMeta+Enter", "winleft+return", "MetaRight+Enter"]
+
+
+# Title: the gate's (asks, reason) for a key, in one context
+def _ka_gate(action, key, **kw):
+    reg = _registry()
+    return (reg.requires_confirmation(action, key, **kw),
+            reg.confirmation_reason(action, key, **kw))
+
+
+# Title: every Enter and Delete alias gets the main name's decision, in every gate context
+@pytest.mark.parametrize("main, key", [("enter", k) for k in KA_ENTER]
+                         + [("delete", k) for k in KA_DELETE])
+def test_key_aliases_are_judged_like_the_main_name(main, key):
+    assert normalize_chord(key) == main
+    contexts = [dict(), dict(enter_safe=True), dict(dialog_key_safe=True), dict(untrusted=True)]
+    for action in ("press_key", "hotkey", "browser_press_key"):
+        assert _ka_gate(action, key)[0] is True, action
+        for kw in contexts:
+            assert _ka_gate(action, key, **kw) == _ka_gate(action, main, **kw), (action, kw)
+    for submit in ("search", "private", "unknown"):
+        for flagged in (False, True):
+            kw = dict(browser_submit=submit, untrusted=flagged)
+            assert _ka_gate("browser_press_key", key, **kw) == _ka_gate(
+                "browser_press_key", main, **kw), kw
+
+
+# Title: chords spelled with key or sided-modifier aliases are judged like the main chord
+@pytest.mark.parametrize("key", KA_SHIFT_DELETE + KA_SEND)
+def test_chord_aliases_ask_like_the_main_chord(key):
+    reason = "delete_key" if key in KA_SHIFT_DELETE else "send_chord"
+    assert _ka_gate("hotkey", key, enter_safe=True, dialog_key_safe=True) == (True, reason)
+
+
+# Title: a Delete alias inside the other dangerous chords asks too
+@pytest.mark.parametrize("key", ["alt+del", "ctrl+alt+del", "AltLeft+Delete"])
+def test_dangerous_chords_with_a_delete_alias_ask(key):
+    assert _ka_gate("hotkey", key) == (True, "close_hotkey")
+
+
+# Title: keys that are not Enter or Delete still do not ask
+@pytest.mark.parametrize("key", ["a", "tab", "esc", "space", " ", "backspace", "decimal",
+                                 "separator", "insert", "+", ""])
+def test_other_keys_still_do_not_ask(key):
+    for action in ("press_key", "hotkey", "browser_press_key"):
+        assert _ka_gate(action, key) == (False, ""), action
+
+
+# Title: no name pyautogui maps to the Enter or Delete key is missing from the table
+def test_every_pyautogui_name_for_enter_and_delete_is_known():
+    win = pytest.importorskip("pyautogui._pyautogui_win")
+    keys = win.keyboardMapping
+    for main in ("enter", "delete"):
+        names = [n for n, code in keys.items() if code == keys[main]]
+        assert len(names) >= 2
+        assert [n for n in names if normalize_chord(n) != main] == []
+
+
+# Title: the guard holds every alias like the main name
+def test_guard_holds_key_aliases_like_the_main_name():
+    item = _window("ListItem", "report.docx", "Downloads - File Explorer")
+    for key in KA_DELETE:
+        for action in ("press_key", "hotkey"):
+            assert classify(action, key, item) == classify(action, "delete", item), key
+            assert classify(action, key, item).reason == "delete key on a list item", key
+            assert classify(action, key, _window("Edit")).verdict == "allow", key
+    for key in KA_SHIFT_DELETE:
+        held = classify("hotkey", key, _window("Pane", ""))
+        assert held.reason == "permanent delete key", key
+    # a destructive button in focus, outside and inside a dialog that asks nothing
+    button = _window("Button", "Delete")
+    dialog = UIContext(known=True, title="Notepad", cls="#32770", is_dialog=True,
+                       dialog_text="Notepad", buttons=("Save", "Don't save"))
+    for key in KA_ENTER + ["space", "Space", " "]:
+        assert classify("press_key", key, button).reason == "destructive control focused", repr(key)
+        assert classify("press_key", key, dialog).reason == "destructive dialog button", repr(key)
+        # backing out: the same keys on a focused Cancel are not held
+        assert classify("press_key", key, _delete_dialog("Button", "Cancel")).verdict == "allow"
+
+
+KA_SPACE = ["space", "Space", "SPACE", " space ", " "]
+KA_ACTIVATE_CHORDS = ["shift+enter", "ctrl+return", "shiftleft+space", "fn+enter", "enter+fn"]
+
+
+# Title: the guard judges a key press by its keys: press_key and hotkey get the same hold
+@pytest.mark.parametrize("key", KA_ENTER + KA_SPACE)
+def test_guard_press_key_and_hotkey_get_the_same_hold(key):
+    button = _window("Button", "Don't save")
+    dialog = UIContext(known=True, title="Notepad", cls="#32770", is_dialog=True,
+                       dialog_text="Notepad", buttons=("Save", "Don't save"))
+    asking = _delete_dialog(focus_name="")
+    for ctx, reason in ((button, "destructive control focused"),
+                        (dialog, "destructive dialog button"),
+                        (asking, "delete dialog in front")):
+        for action in ("press_key", "hotkey"):
+            assert classify(action, key, ctx).reason == reason, (action, repr(key))
+        assert classify("hotkey", key, ctx) == classify("press_key", key, ctx)
+    for action in ("press_key", "hotkey"):
+        assert classify(action, key, _delete_dialog("Button", "Cancel")).verdict == "allow"
+        assert classify(action, key, _window("Edit")).verdict == "allow"
+
+
+# Title: any chord that presses Enter or Space activates a focused risky button
+@pytest.mark.parametrize("key", KA_ACTIVATE_CHORDS)
+def test_guard_holds_chords_that_press_enter_or_space(key):
+    button = _window("Button", "Don't save")
+    for action in ("press_key", "hotkey"):
+        assert classify(action, key, button).reason == "destructive control focused", action
+        assert classify(action, key, _delete_dialog("Button", "Cancel")).held, action
+        assert classify(action, key, _window("Edit")).verdict == "allow", action
+
+
+# Title: backing out, permanent delete and sensitive fields ignore the action name too
+def test_guard_other_key_rules_ignore_the_action_name():
+    asking = _delete_dialog(focus_name="")
+    for key in ("escape", "tab", "left", "shift+tab", "alt+f4"):
+        for action in ("press_key", "hotkey"):
+            assert classify(action, key, asking).verdict == "allow", (action, key)
+    pin = _window("Edit", "PIN")
+    for key in ("5", "a", "ctrl+v"):
+        for action in ("press_key", "hotkey"):
+            assert classify(action, key, pin).verdict == "refuse", (action, key)
+    for action in ("press_key", "hotkey"):
+        held = classify(action, "shift+del", _window("Pane", ""))
+        assert held.reason == "permanent delete key", action
+
+
+# Title: type_search's Enter is held on a dialog with a destructive button
+def test_guard_holds_type_search_enter_on_a_destructive_dialog():
+    dialog = UIContext(known=True, title="Notepad", cls="#32770", is_dialog=True,
+                       focus_type="Edit", dialog_text="Notepad", buttons=("Don't save",))
+    assert classify("type_search", "hello", dialog).reason == "destructive dialog button"
+    assert classify("type_text", "hello", dialog).verdict == "allow"
+
+
+# Title: a no to Enter or Space on a focused "Don't save" sends nothing, whichever action
+@pytest.mark.parametrize("action", ["press_key", "hotkey"])
+@pytest.mark.parametrize("key", ["enter", "Return", "space"])
+def test_guard_gate_blocks_both_key_actions(monkeypatch, action, key):
+    api, sent, asked = _guard_api(_window("Button", "Don't save"), ["no"])
+    res = _guard_exec(monkeypatch, api, action, key)
+    assert sent == [] and res.method == "guard" and len(asked) == 1
+
+
+# Title: the loop's safe-app and own-dialog exceptions treat aliases like the main name
+def test_loop_exceptions_treat_aliases_alike(monkeypatch):
+    loop = AgentLoop(SimpleNamespace(enter_target_is_safe=lambda: True), None)
+    monkeypatch.setattr(loop, "_current_foreground_key", lambda: (7, "Save As"))
+    monkeypatch.setattr(loop, "_window_facts", lambda _h: (0, "", 0))    # focus unknown
+    for action in ("press_key", "hotkey"):
+        for key in KA_ENTER:
+            assert loop._enter_safe(action, key) is True, (action, key)
+            assert loop._own_dialog_key(action, key, 7) is True, (action, key)
+            assert loop._own_dialog_key(action, key, 8) is False, (action, key)
+        for key in KA_DELETE:
+            assert loop._enter_safe(action, key) is False, (action, key)
+            assert loop._own_dialog_key(action, key, 7) is False, (action, key)
+    assert loop._own_dialog_key("press_key", "esc", 7) is True
+
+
+# Title: a no to "press_key del" through the real loop means nothing runs
+@pytest.mark.parametrize("key", ["del", "Return", "\n"])
+def test_an_alias_is_asked_through_the_real_loop(monkeypatch, tmp_path, key):
+    got = _gm_run(monkeypatch, tmp_path, dict(steps=[("press_key", key)]))
+    assert len(got["asked"]) == 1 and got["runs"] == ()
+    assert got["reasons"] == (("delete_key" if key == "del" else "enter_key"),)
+
+
+# Title: normalizing never changes the key that gets pressed
+def test_the_pressed_key_is_the_models_own_text(monkeypatch):
+    from core import api as api_mod
+
+    sent = []
+    fake = SimpleNamespace(KEYBOARD_KEYS=["del", "return", "shiftleft", "\n"],
+                           press=lambda k: sent.append(k), hotkey=lambda *k: sent.append(k))
+    monkeypatch.setattr(api_mod, "pyautogui", fake)
+    monkeypatch.setattr(api_mod.time, "sleep", lambda _s: None)
+    api = SimpleNamespace(_ensure_input_target=lambda what: ("sent", True),
+                          _foreground_hwnd=lambda: 1)
+    for key in ("del", "Return", "\n"):
+        assert Api._act_press_key(api, key) is True
+    assert Api._act_hotkey(api, "shiftleft+del") is True
+    assert sent == ["del", "Return", "\n", ("shiftleft", "del")]

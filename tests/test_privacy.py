@@ -1049,7 +1049,7 @@ def _api(monkeypatch):
 
     def page(js):
         if js.startswith("showConfirmPrompt("):
-            Api.submit_answer(api, "yes")
+            Api.submit_answer(api, "yes", None, api_mod.prompt_nonce(js))
         elif js.startswith("showAskUserPrompt("):
             Api.submit_answer(api, ANSWER)
     api._notify_js = page

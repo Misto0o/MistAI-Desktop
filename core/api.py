@@ -498,6 +498,20 @@ class BrowserActionsMixin:
             entry = None
         return num, (None if entry is None else str(entry.get("name") or ""))
 
+    # Title: is MistAI's own Playwright browser the window in front (for type_search's Enter)?
+    def mist_browser_in_front(self):
+        """True only while MistAI's browser runs and its window is the real
+        foreground window; never starts the browser."""
+        if not getattr(getattr(self, "browser", None), "running", False):
+            return False
+        try:
+            import win32gui
+
+            fg = win32gui.GetAncestor(win32gui.GetForegroundWindow(), 2)   # GA_ROOT
+            return bool(fg) and fg == clip.playwright_window()
+        except Exception:
+            return False
+
     # Title: what browser_press_key Enter would submit, for the confirmation gate
     def browser_submit_target(self):
         """(kind, label) from BrowserSession.submit_target: "search" |
@@ -4102,6 +4116,43 @@ class InitiativeActionsMixin:
 # API CLASS
 # ============================================================
 
+
+# ============================================================
+# START-MENU FALLBACK NAMES
+# ============================================================
+# open_app's last resort types the name into Start's search and presses
+# Enter, and Start runs a typed command line. Characters that make a name a
+# path, a command chain or a switch refuse that fallback (plain app names,
+# spaces included, still go through).
+START_MENU_UNSAFE_CHARS = frozenset('\\/:;|&><"')
+
+
+# Title: why a name must not be typed into the Start menu ("" when it may)
+def start_menu_name_problem(name):
+    text = str(name or "").strip()
+    if text.startswith("-"):
+        return "switch"
+    if any(c in START_MENU_UNSAFE_CHARS for c in text):
+        return "command-like"
+    return ""
+
+
+# ============================================================
+# CONFIRMATION PROMPT NONCE
+# ============================================================
+# Each confirmation prompt gets a random id (Api.ask_confirmation), passed to
+# the page's showConfirmPrompt; Api.submit_answer takes a confirmation answer
+# only with that id, once. _NONCE_USED marks a prompt already answered.
+_NONCE_USED = object()
+_PROMPT_NONCE_RX = re.compile(r'^showConfirmPrompt\(.*,"([0-9a-f]{16,64})"\)$', re.S)
+
+
+# Title: the nonce in a showConfirmPrompt(...) page call, or None (what the page reads)
+def prompt_nonce(js):
+    m = _PROMPT_NONCE_RX.match(str(js or ""))
+    return m.group(1) if m else None
+
+
 class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, SystemActionsMixin,
           BrowserActionsMixin):
     _BROWSER_APP_NAMES = {"firefox", "chrome", "edge", "browser"}
@@ -4147,6 +4198,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self._answer_event = threading.Event()
         self._awaiting_text_answer = threading.Event()
         self._answer_lock = threading.Lock()
+        self._confirm_nonce = None      # the open confirmation prompt's id (ask_confirmation)
+        self._answers_ignored = 0       # page answers refused (no prompt / bad nonce)
         os.environ["PYWINAUTO_BACKEND"] = "win32"
         self._mic_lock = threading.Lock()
         self.api_manager = APIKeyManager()
@@ -6337,7 +6390,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         msg = f"{normalize_person_name(app)}|{who}".encode("utf-8")
         return hmac.new(raw, msg, hashlib.sha256).hexdigest()
 
-    def remember_send_approval(self, app, recipient):
+    # Title: remember app + recipient for "Always for this person" (never callable from the page)
+    def _remember_send_approval(self, app, recipient):
         h = self._approval_id(app, recipient, create=True)
         if h:
             self.memory.set_profile(APPROVED_PREFIX + h, "1")
@@ -6387,13 +6441,33 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         except Exception:
             return {"online": False, "reason": "Connection error"}
 
-    def submit_answer(self, text, source=None):
+    def submit_answer(self, text, source=None, nonce=None):
         """An answer from the page: the text box, or a confirmation's Yes/No
-        button (source="button")."""
+        button (source="button"). While a confirmation is open only an answer
+        carrying its prompt's nonce (showConfirmPrompt's third argument) is
+        taken, once; an ask_user prompt takes a typed answer without one. No
+        prompt open, a wrong, replayed or stale nonce: ignored (logged as a
+        count only). Voice answers never come through here."""
         with self._answer_lock:
-            self._pending_answer = text
-            self._pending_source = "button" if source == "button" else "typed"
-            self._answer_event.set()
+            open_nonce = getattr(self, "_confirm_nonce", None)
+            if open_nonce is not None:
+                ok = (isinstance(open_nonce, str) and isinstance(nonce, str)
+                      and hmac.compare_digest(nonce, open_nonce))
+            else:
+                waiting = getattr(self, "_awaiting_text_answer", None)
+                ok = nonce is None and waiting is not None and waiting.is_set()
+            if not ok:
+                self._answers_ignored = getattr(self, "_answers_ignored", 0) + 1
+                count = self._answers_ignored
+            else:
+                if open_nonce is not None:
+                    self._confirm_nonce = _NONCE_USED      # one answer per prompt
+                self._pending_answer = text
+                self._pending_source = "button" if source == "button" else "typed"
+                self._answer_event.set()
+        if not ok:
+            print(f"[Confirm] answer ignored: reason=stale_or_bad_nonce (count={count})")
+            return {"success": False, "ignored": True}
         return {"success": True}
 
     CONFIRM_LISTEN_TIMEOUT = 10
@@ -6408,10 +6482,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         request wakes it (stop_current_task). Never logs the question.
         offer_remember: also show "Always for this person" (its click answers
         "remember" from the button)."""
+        nonce = secrets.token_hex(16)           # this prompt's id: only its page answer counts
         with self._answer_lock:
             self._pending_answer = self._pending_source = None
             self._answer_event.clear()
             self._awaiting_text_answer.set()
+            self._confirm_nonce = nonce
         shown = False
         waiting = waiting_scope(self, "confirm", input_mode, question)   # the orb waits
         waiting.__enter__()
@@ -6423,8 +6499,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     shown = True
                 except Exception as e:
                     print(f"[Confirm] window not shown ({type(e).__name__})")
-            self._notify_js(f'showConfirmPrompt("{esc(question)}"'
-                            f'{",true" if offer_remember else ""})')
+            self._notify_js(f'showConfirmPrompt("{esc(question)}",'
+                            f'{"true" if offer_remember else "false"},"{nonce}")')
             heard = None
             if input_mode == "voice":
                 dropped = _tts_dropped(self.tts)
@@ -6459,6 +6535,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 return answer, source or "typed"
             return (heard, "voice") if input_mode == "voice" else (None, "typed")
         finally:
+            with self._answer_lock:
+                self._confirm_nonce = None
             self._awaiting_text_answer.clear()
             waiting.__exit__(None, None, None)
             self._notify_js("closeConfirmPrompt()")
@@ -7837,7 +7915,17 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         route = "path" if exe_path else "start-menu"
 
         # Start-menu typing is the last resort: only when there was nothing
-        # to launch by path or Start-apps ID and no window has appeared.
+        # to launch by path or Start-apps ID and no window has appeared. A
+        # name that looks like a command, path or switch is never typed
+        # there (Start's search runs a typed command line).
+        if not exe_path and start_menu_name_problem(param):
+            print("[OpenApp] Start-menu fallback refused (command-like name)")
+            self.last_result_text = (
+                "NOT OPENED: no app by that name was found (no window, App Paths or Start-apps "
+                "match), and the name looks like a command or path (it has one of \\ / : ; | "
+                "& > < \" or starts with -), so it was not typed into the Start menu. Use the "
+                "app's name as Start lists it; use run_command for commands.")
+            return False
         if not exe_path and not self._wait_for_app_window(app_lower, timeout=1.5):
             try:
                 pyautogui.press("win")
@@ -9226,6 +9314,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         return found, exact, seen
 
     def _act_type_search(self, param):
+        # Types into the window in front, then presses Enter: the same input
+        # target check as type_text (NOT SENT when the phase's app is not in
+        # front, or a terminal / the orb is).
+        report, on_target = self._ensure_input_target("search text")
+        self.last_result_text = report
+        if not on_target:
+            return False
         time.sleep(0.3)
         pyautogui.write(param, interval=0.05)
         time.sleep(0.2)

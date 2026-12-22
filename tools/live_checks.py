@@ -1314,7 +1314,7 @@ def chk_approval_send(ctx):
     skip = _send_skip(ctx)
     if skip:
         return "SKIP", [skip]
-    import core.agent as agent_mod
+    import core.authority as authority_mod     # the send gate (core/authority.py)
 
     api, rec, fails = ctx.api, ctx.rec, []
     api.set_ask_before_sending("when_unsure")
@@ -1322,7 +1322,7 @@ def chk_approval_send(ctx):
     # the user's own words; grounding is turned off for this check so the
     # remembered approval is what decides the second send.
     p = Patches()
-    p.set(agent_mod, "send_is_grounded", lambda *_a, **_k: False)
+    p.set(authority_mod, "send_is_grounded", lambda *_a, **_k: False)
     try:
         r1 = _send(ctx, answers=ctx.spec.get("answers", ["button:remember"]))
         _sent_ok(ctx, r1, fails, "first: ")

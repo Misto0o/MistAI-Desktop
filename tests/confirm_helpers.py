@@ -4,7 +4,7 @@ submitted the way the page's text box does."""
 
 import threading
 
-from core.api import Api
+from core.api import Api, prompt_nonce
 
 
 def bind_confirmation(api):
@@ -27,7 +27,7 @@ def bind_confirmation(api):
             if js.startswith("showConfirmPrompt(") and mode != "voice":
                 answer = api._get_text_answer(question, timeout=60)
                 if answer is not None:
-                    Api.submit_answer(api, answer)
+                    Api.submit_answer(api, answer, None, prompt_nonce(js))
 
         api._notify_js = notify
         if listen is not None:

@@ -761,14 +761,34 @@ def write_verdict(path, work_dirs=(), untrusted=False, exists=False, request="")
 SEND_CHORDS = frozenset({
     "ctrl+enter", "ctrl+shift+enter", "ctrl+alt+enter", "meta+enter", "alt+s",
 })
+# Other names of one key, in lower case: what pyautogui (press_key, hotkey) and
+# Playwright (browser_press_key) accept. Used only to JUDGE a key (the gate and
+# core/guard.py); the key that gets pressed is always the model's own text.
+# Playwright's NumpadDecimal is the keypad's Delete (key code 46); pyautogui's
+# "decimal" types a period, so it is not here.
 _KEY_ALIASES = {"control": "ctrl", "ctl": "ctrl", "return": "enter", "cmd": "meta",
-                "command": "meta", "win": "meta", "super": "meta", "option": "alt"}
+                "command": "meta", "win": "meta", "super": "meta", "option": "alt",
+                "del": "delete", "numpadenter": "enter", "numpaddecimal": "delete",
+                "ctrlleft": "ctrl", "ctrlright": "ctrl", "controlleft": "ctrl",
+                "controlright": "ctrl", "controlormeta": "ctrl",
+                "shiftleft": "shift", "shiftright": "shift",
+                "altleft": "alt", "altright": "alt", "winleft": "meta", "winright": "meta",
+                "metaleft": "meta", "metaright": "meta"}
+# A key given as the character itself: pyautogui presses Enter for a newline
+# and Space for a blank, which strip() would hide.
+_KEY_CHARACTERS = {"\n": "enter", "\r": "enter", " ": "space"}
+# hotkey chords judged like press_key Enter / Delete at the gate (Stage 1b).
+HOTKEY_ENTER_CHORDS = frozenset({"enter"})
+HOTKEY_DELETE_CHORDS = frozenset({"delete", "shift+delete"})
 
 
 # Title: a key chord in one canonical spelling
 def normalize_chord(keys):
     """"Control+Return" -> "ctrl+enter": lower case, known aliases mapped,
-    modifiers first in a fixed order, then the other keys."""
+    modifiers first in a fixed order, then the other keys. The one place key
+    names are normalized before the gate or the guard judges them."""
+    if str(keys or "") in _KEY_CHARACTERS:
+        return _KEY_CHARACTERS[str(keys)]
     parts = [_KEY_ALIASES.get(p.strip().lower(), p.strip().lower())
              for p in re.split(r"\s*\+\s*", str(keys or "")) if p.strip()]
     order = {"ctrl": 0, "shift": 1, "alt": 2, "meta": 3}
@@ -887,6 +907,60 @@ SPEC_CONFIRM_REASONS = {
     "move_files": "change_files", "copy_files": "change_files",
     "organize_desktop": "change_files", "lock_screen": "lock_screen",
 }
+
+# ============================================================
+# CONFIRMATION REASON POLICY
+# ============================================================
+# One row per reason id with its tier (core/authority.py reads it):
+# "floor" = code decides, always asks or refuses, nothing waives it;
+# "uncertain" = asks. "auth" and "judged" are reserved for later stages and
+# nothing reads them yet: every row is today's behavior (it asks).
+REASON_TIERS = ("floor", "auth", "judged", "uncertain")
+REASON_POLICY = {
+    # spec flags (SPEC_CONFIRM_REASONS)
+    "send_message": "uncertain", "close_window": "uncertain", "change_files": "uncertain",
+    "lock_screen": "uncertain",
+    # quick_message's deferred questions (asked inside the action)
+    "send_not_exact": "uncertain", "send_name_differs": "floor",
+    # run_command (command_confirm_reason)
+    "command_mutating": "uncertain", "command_long_timeout": "uncertain",
+    "command_not_allowlisted": "uncertain", "command_flagged_read": "floor",
+    # file writes (FILE WRITE TARGETS)
+    "write_overwrite": "uncertain", "write_outside": "uncertain", "write_flagged": "floor",
+    "write_startup": "floor", "write_system": "floor", "write_executable": "floor",
+    "write_unknown": "uncertain",
+    # remember / routine
+    "remember_flagged": "floor", "routine_save": "uncertain",
+    # keys
+    "send_chord": "uncertain", "close_hotkey": "uncertain", "enter_key": "uncertain",
+    "delete_key": "uncertain", "browser_enter": "uncertain",
+    # browser Enter by target (BROWSER SUBMIT TARGETS)
+    "browser_submit_text": "uncertain", "browser_submit_sensitive_field": "floor",
+    "browser_submit_login_form": "floor", "browser_submit_post_form": "uncertain",
+    "browser_submit_private_area": "floor", "browser_submit_risky_button": "uncertain",
+    "browser_submit_private": "uncertain", "browser_submit_unknown_flagged": "floor",
+    # clicks and the rest
+    "click_coords": "uncertain", "risky_control": "uncertain", "destructive_tool": "uncertain",
+    "confirm": "uncertain",
+    # the destructive guard's holds (core/guard.py, "guard_" + its label)
+    "guard_delete_dialog_in_front": "floor", "guard_destructive_dialog_button": "floor",
+    "guard_destructive_control": "floor", "guard_destructive_control_focused": "floor",
+    "guard_delete_key_on_a_list_item": "floor", "guard_permanent_delete_key": "floor",
+    "guard_protected_location": "floor", "guard_mistai_folder": "floor",
+    "guard_unknown_folder": "floor",
+    # PlanRunner: go on after a failed phase (a preference, not an approval)
+    "plan_continue_after_failure": "uncertain",
+}
+
+
+# Title: the tier of a confirmation reason id (floor or uncertain today)
+def reason_tier(reason):
+    """REASON_POLICY's tier for a reason id; any guard_ id is floor; an id
+    without a row is uncertain (it asks)."""
+    rid = reason_id(reason)
+    if rid in REASON_POLICY:
+        return REASON_POLICY[rid]
+    return "floor" if rid.startswith("guard_") else "uncertain"
 
 
 # Title: a reason as a log-safe id (lower case, digits and underscores)
@@ -1761,23 +1835,36 @@ class ToolRegistry:
             return routine_verb(parameter) == "save"
         if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(parameter):
             return True
-        normalized_key = "+".join(
-            p.strip().lower() for p in str(parameter or "").split("+") if p.strip()
-        )
+        if action == "type_search":
+            # Types, then presses Enter: judged like that Enter. MistAI's own
+            # browser in front (browser_submit known): by the focused field,
+            # like browser_press_key Enter; anywhere else like press_key
+            # Enter (enter_safe: the phase's own non-risky app in front).
+            if browser_submit is not None:
+                return False if browser_submit == "search" else (
+                    browser_submit == "private" or bool(untrusted))
+            return not enter_safe
+        # One canonical spelling for press_key, browser_press_key and hotkey.
+        chord = normalize_chord(parameter)
         if action == "hotkey":
-            return normalized_key in _DANGEROUS_HOTKEYS
+            # Enter and Delete through hotkey: judged like press_key Enter /
+            # Delete (send chords such as ctrl+enter above).
+            if chord in HOTKEY_ENTER_CHORDS:
+                return not (enter_safe or dialog_key_safe)
+            if chord in HOTKEY_DELETE_CHORDS:
+                return not (dialog_key_safe and chord == "delete")
+            return chord in _DANGEROUS_HOTKEYS
         if action in ("press_key", "browser_press_key"):
             if (action == "browser_press_key" and browser_submit is not None
-                    and normalized_key in {"enter", "return"}):
+                    and chord == "enter"):
                 if browser_submit == "search":
                     return False
                 return browser_submit == "private" or bool(untrusted)
-            if action == "press_key" and enter_safe and normalized_key in {"enter", "return"}:
+            if action == "press_key" and enter_safe and chord == "enter":
                 return False
-            if action == "press_key" and dialog_key_safe and normalized_key in {
-                    "enter", "return", "delete"}:
+            if action == "press_key" and dialog_key_safe and chord in ("enter", "delete"):
                 return False
-            return normalized_key in {"enter", "return", "delete"}
+            return chord in ("enter", "delete")
         if action == "click_coords":
             # Raw pixels provide no semantic label from which to distinguish
             # a harmless control from Send/Delete/Buy. It is explicitly a
@@ -1842,11 +1929,21 @@ class ToolRegistry:
             return "routine_save"
         if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(parameter):
             return "send_chord"
-        key = "+".join(p.strip().lower() for p in str(parameter or "").split("+") if p.strip())
+        if action == "type_search":
+            if browser_submit == "private":
+                return "browser_submit_" + (submit_label or "private")
+            if browser_submit is not None:
+                return "browser_submit_unknown_flagged"
+            return "enter_key"
+        chord = normalize_chord(parameter)
         if action == "hotkey":
+            if chord in HOTKEY_ENTER_CHORDS:
+                return "enter_key"
+            if chord in HOTKEY_DELETE_CHORDS:
+                return "delete_key"
             return "close_hotkey"
         if action in ("press_key", "browser_press_key"):
-            if key == "delete":
+            if chord == "delete":
                 return "delete_key"
             if action == "browser_press_key" and browser_submit == "private":
                 return "browser_submit_" + (submit_label or "private")

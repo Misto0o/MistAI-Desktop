@@ -1078,6 +1078,9 @@ function unlockForAnswer(placeholder){
 let confirmPrompt=null;
 function showConfirmPrompt(question){
   const offerRemember=arguments[1]===true;   // messages only, from Python
+  // This prompt's id from Python: every answer to it carries it, so an old or
+  // forged answer is ignored there.
+  const nonce=typeof arguments[2]==='string'?arguments[2]:'';
   closeConfirmPrompt();
   const box=addMsg('', 'assistant confirm');
   const q=document.createElement('div');
@@ -1096,7 +1099,7 @@ function showConfirmPrompt(question){
     row.appendChild(b);
   }
   box.appendChild(row);
-  confirmPrompt={row};
+  confirmPrompt={row,nonce};
   unlockForAnswer("Type yes or no, or press a button...");
 }
 function closeConfirmPrompt(){
@@ -1111,9 +1114,10 @@ function closeConfirmPrompt(){
   return true;
 }
 async function answerConfirm(answer,label){
+  const nonce=confirmPrompt?confirmPrompt.nonce:'';
   if(!closeConfirmPrompt())return;     // already answered: never a second submit
   addMsg(label,'user');
-  try{await pywebview.api.submit_answer(answer,'button');}
+  try{await pywebview.api.submit_answer(answer,'button',nonce);}
   catch(e){addMsg('Error: '+e,'error');}
 }
 
@@ -2678,6 +2682,8 @@ async function send() {
   }
 
   if (inp.dataset.answering === "true") {
+    // A confirmation's typed answer carries its prompt's id; ask_user's none.
+    const nonce = confirmPrompt ? confirmPrompt.nonce : null;
     if (confirmPrompt) { confirmPrompt.row.remove(); confirmPrompt = null; }
     inp.dataset.answering = "false";
     inp.placeholder = "Tell MistAI what to do...";
@@ -2689,7 +2695,8 @@ async function send() {
     // will clear busy when the task really ends.
     setBusy(true);
     try {
-      await pywebview.api.submit_answer(msg);
+      if (nonce === null) await pywebview.api.submit_answer(msg);
+      else await pywebview.api.submit_answer(msg, null, nonce);
     } catch(e) {
       addMsg('Error: ' + e, 'error');
     }

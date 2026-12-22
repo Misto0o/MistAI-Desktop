@@ -8,7 +8,6 @@ report back, repeat.
 """
 
 import hashlib
-import inspect
 import json
 import os
 import re
@@ -18,7 +17,7 @@ import time
 
 import requests
 
-from . import guard, planner
+from . import authority, guard, planner
 from .config import (
     NEVER_READ_RESULT,
     never_read,
@@ -59,7 +58,6 @@ from .config import (
     task_untrusted,
     scrub_outbound,
     scrub_outbound_enabled,
-    send_is_grounded,
     lazy_vision_mode,
     uia_first_enabled,
     log_text,
@@ -76,8 +74,8 @@ from . import live_state as window_events
 from .tools import (CLICK_FAMILY, FILE_WRITE_ACTIONS, READ_RESULT_CHARS, RUN_COMMAND_TIMEOUT_S,
                     SPECS, WRITE_PROBLEM_TEXT, action_entry, action_menu, arg_problem,
                     command_is_mutating, command_opens_something, command_read_only_tier,
-                    command_start_folder, command_timeout, describe_command, is_send_chord,
-                    normalize_chord, reason_id,
+                    command_timeout, describe_command, is_send_chord,
+                    normalize_chord, reason_id, reason_tier,
                     write_target, write_verdict)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
 from .tts import call_speech, dropped_count as tts_dropped_count
@@ -1560,7 +1558,8 @@ class AgentLoop:
     # Title: the one log line naming why a question is asked (a fixed id only)
     @staticmethod
     def _log_ask(reason, prefix=""):
-        print(f"  [Confirm] asked: reason={reason_id(reason, prefix)}")
+        rid = reason_id(reason, prefix)
+        print(f"  [Confirm] asked: reason={rid} decision={reason_tier(rid)}")
 
     def _ask_confirmation(self, question, input_mode, retry=False, offer_remember=False):
         """Ask a confirmation question and classify the answer: "yes", "no",
@@ -1639,10 +1638,10 @@ class AgentLoop:
 
     def _remember_send(self, parameter):
         """After an "Always for this person" click: remember app + recipient
-        (Api.remember_send_approval stores only an HMAC). Ignored unless the
-        setting is still "when_unsure"."""
+        (Api._remember_send_approval stores only an HMAC; not callable from
+        the page). Ignored unless the setting is still "when_unsure"."""
         mode_fn = getattr(self.api, "ask_before_sending_mode", None)
-        remember = getattr(self.api, "remember_send_approval", None)
+        remember = getattr(self.api, "_remember_send_approval", None)
         parts = [p.strip() for p in str(parameter).split("|", 2)]
         if (len(parts) == 3 and callable(mode_fn) and mode_fn() == "when_unsure"
                 and callable(remember)):
@@ -1685,55 +1684,10 @@ class AgentLoop:
             self._approvals_gen, self._approvals = gen, set()
         return self._approvals
 
-    def _send_gate(self, parameter, input_mode, on_step, step):
+    def _send_gate(self, parameter, input_mode, on_step, step, mode=None):
         """quick_message under the ask-before-sending setting: (ask_now,
-        deferred, offer_remember). "always" asks up front as before; "never"
-        doesn't ask; "when_unsure" doesn't ask for a send already approved in
-        this task, asks up front (offering "Always for this person") when the
-        recipient or the message are not the user's own words (the original
-        request, Api._agent_task) and the person was never approved with that
-        button, and otherwise defers: the action asks only if the recipient
-        match was not exact. Logs labels only, never the recipient or the
-        message."""
-        mode_fn = getattr(self.api, "ask_before_sending_mode", None)
-        mode = mode_fn() if callable(mode_fn) else "always"
-        if mode == "never":
-            print("  [Confirm] skipped (setting)")
-            return False, None, False
-        if mode != "when_unsure":
-            return True, None, False
-        if f"quick_message|{parameter}" in self._send_approvals():
-            print("  [Confirm] already approved in this task")
-            return False, None, False
-        grounded = send_is_grounded(parameter, getattr(self.api, "_agent_task", None) or "")
-        print(f"  [Confirm] {'grounded' if grounded else 'not grounded'}")
-        remembered = not grounded and self._send_remembered(parameter)
-        if not grounded and not remembered:
-            return True, None, True
-        state = {"asked": False, "verdict": None}
-
-        def hook(exact):
-            print(f"  [Confirm] {'exact' if exact else 'not exact'}")
-            if exact:
-                if remembered:
-                    print("  [Confirm] remembered approval used")
-                return True, False
-            state["asked"] = True
-            question = self._send_question(parameter)
-            self._log_ask("send_not_exact")
-            verdict = self._ask_confirmation(question, input_mode, offer_remember=True)
-            if verdict == "unclear":
-                verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode, retry=True,
-                                                 offer_remember=True)
-            if verdict == "yes" and self._remember_requested:
-                self._remember_send(parameter)
-            state["verdict"] = verdict
-            if verdict is not None and on_step:
-                on_step(step, "confirm", parameter, question)
-            return verdict == "yes", True
-
-        state["hook"] = hook
-        return False, state, False
+        deferred, offer_remember); authority.send_gate."""
+        return authority.send_gate(self, parameter, input_mode, on_step, step, mode=mode)
 
     # ---- _send_question: the send question, with the open chat's name when it differs ----
     def _send_question(self, parameter):
@@ -1753,28 +1707,9 @@ class AgentLoop:
 
     # ---- _send_name_state: ask when the open chat's name differs (every send mode) ----
     def _send_name_state(self, parameter, input_mode, on_step, step):
-        """A deferred-send state for quick_message when no "when_unsure" hook
-        runs ("always", "never", or a send already approved in this task):
-        its name_hook asks only when the open chat's name differs from the
-        requested one, so a merely similar name never passes unseen. Outcomes
-        go through the same deferred path as _send_gate's hook."""
-        state = {"asked": False, "verdict": None, "hook": None}
-
-        def name_hook():
-            print("  [Confirm] open chat name differs from the request")
-            state["asked"] = True
-            question = self._send_question(parameter)
-            self._log_ask("send_name_differs")
-            verdict = self._ask_confirmation(question, input_mode)
-            if verdict == "unclear":
-                verdict = self._ask_confirmation(CONFIRM_RETRY_QUESTION, input_mode, retry=True)
-            state["verdict"] = verdict
-            if verdict is not None and on_step:
-                on_step(step, "confirm", parameter, question)
-            return verdict == "yes", True
-
-        state["name_hook"] = name_hook
-        return state
+        """A deferred-send state whose name_hook asks only when the open
+        chat's name differs (authority.send_name_state)."""
+        return authority.send_name_state(self, parameter, input_mode, on_step, step)
 
     def _voice_timing(self, method, *args, **kwargs):
         """Api._voice_start / _voice_mark ([VoiceTiming] diagnostics), when
@@ -1989,9 +1924,12 @@ class AgentLoop:
             return False
 
     def _enter_safe(self, action, param):
-        """press_key Enter/Return only: may it skip confirmation? Asks the
-        Api (target this phase opened, in front, not a risky app category)."""
-        if action != "press_key" or str(param or "").strip().lower() not in ("enter", "return"):
+        """press_key Enter/Return (and type_search, which presses Enter): may
+        it skip confirmation? Asks the Api (target this phase opened, in
+        front, not a risky app category)."""
+        if action == "type_search":
+            pass                        # it presses Enter after typing
+        elif action not in ("press_key", "hotkey") or normalize_chord(param) != "enter":
             return False
         check = getattr(self.api, "enter_target_is_safe", None)
         try:
@@ -2054,12 +1992,14 @@ class AgentLoop:
         boxes) inside the file dialog this phase opened: part of that flow,
         no confirmation. Anything else -- another window, the replace prompt,
         Delete in the dialog's file list -- keeps the usual gate."""
-        key = str(param or "").strip().lower()
-        if action != "press_key" or not own_dialog or key not in OWN_DIALOG_KEYS:
+        key = normalize_chord(param)
+        if action != "press_key" and not (action == "hotkey" and key in ("enter", "delete")):
+            return False                        # hotkey Enter / Delete: the same rule
+        if not own_dialog or key not in OWN_DIALOG_KEYS:
             return False
         if self._current_foreground_key()[0] != own_dialog:
             return False
-        if key in ("delete", "del"):
+        if key == "delete":
             try:
                 import win32gui
 
@@ -2394,31 +2334,26 @@ class AgentLoop:
     def _requires_confirmation(self, action, param, untrusted=False, work_dirs=None,
                                request="", **kw):
         """ToolRegistry.requires_confirmation; a stand-in registry with the
-        older signature (tests) gets only the arguments it knows."""
-        check = self.api.tools.requires_confirmation
-        try:
-            params = inspect.signature(check).parameters
-        except (TypeError, ValueError):
-            params = {}
-        newer = {"untrusted": untrusted, "work_dirs": work_dirs, "request": request}
-        if kw.get("browser_submit") is None:
-            kw.pop("browser_submit", None)
-        elif "browser_submit" not in params and not any(
-                p.kind == p.VAR_KEYWORD for p in params.values()):
-            # An older registry cannot judge the target: the older rule (asks).
-            kw.pop("browser_submit", None)
-        if any(p.kind == p.VAR_KEYWORD for p in params.values()):
-            kw.update(newer)
-        else:
-            kw.update({k: v for k, v in newer.items() if k in params})
-        return check(action, param, **kw)
+        older signature (tests) gets only the arguments it knows
+        (authority.registry_requires)."""
+        return authority.registry_requires(self.api.tools, action, param, untrusted=untrusted,
+                                           work_dirs=work_dirs, request=request, **kw)
 
     # Title: what browser_press_key Enter would submit: (kind, label), or (None, "")
     def _browser_submit(self, action, param):
         """tools.browser_submit_kind of MistAI's browser's focused field
         (Api.browser_submit_target) for browser_press_key Enter only; (None,
         "") otherwise or for a stand-in without it (the older rule asks)."""
-        if action != "browser_press_key" or normalize_chord(param) != "enter":
+        if action == "type_search":
+            # Its Enter lands in MistAI's own browser only while that is in
+            # front; anywhere else press_key Enter's rule judges it.
+            in_front = getattr(self.api, "mist_browser_in_front", None)
+            try:
+                if not callable(in_front) or not in_front():
+                    return None, ""
+            except Exception:
+                return None, ""
+        elif action != "browser_press_key" or normalize_chord(param) != "enter":
             return None, ""
         read = getattr(self.api, "browser_submit_target", None)
         if not callable(read):
@@ -2434,13 +2369,7 @@ class AgentLoop:
     def _confirm_reason(self, action, param, submit_label, gate_kw):
         """ToolRegistry.confirmation_reason with the gate's own arguments;
         "confirm" for a stand-in registry without it or a failed lookup."""
-        get = getattr(self.api.tools, "confirmation_reason", None)
-        if not callable(get):
-            return "confirm"
-        try:
-            return reason_id(get(action, param, submit_label=submit_label, **gate_kw))
-        except Exception:
-            return "confirm"
+        return authority.registry_reason(self.api.tools, action, param, submit_label, gate_kw)
 
     # Title: the user's work folders for file writes, or None when unknown
     def _work_dirs(self):
@@ -2488,24 +2417,7 @@ class AgentLoop:
 
     # Title: a fixed label for why the gate asks (the new rules only), or ""
     def _gate_label(self, action, param, untrusted, request=""):
-        if action == "run_command":
-            _secs, command, _asked = command_timeout(param)
-            if command_is_mutating(command):
-                return ""
-            return ("run_command: outside text in this task" if untrusted
-                    else "run_command: not on the read-only list")
-        if action in FILE_WRITE_ACTIONS:
-            path = self._write_path(action, param)
-            exists = bool(path) and os.path.exists(path)
-            reason = write_verdict(path, self._work_dirs() or (), untrusted, exists, request)[1]
-            return f"write: {reason}" if reason else ""
-        if action == "remember":
-            return "remember: outside text in this task"
-        if action == "routine":
-            return "routine save"
-        if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(param):
-            return "send chord"
-        return ""
+        return authority.gate_label(self, action, param, untrusted, request)
 
     # Title: one content-free audit line for a step the user said no to
     def _audit_declined(self, action, param, decision, reason=""):
@@ -2559,6 +2471,10 @@ class AgentLoop:
         if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(parameter):
             return (f"This will press {normalize_chord(parameter)}, which sends the message or "
                     "form in many apps -- this can't easily be undone. Send it?")
+        if action == "type_search":
+            return (f"This will type '{confirm_excerpt(parameter, CONFIRM_MESSAGE_CHARS)}' and "
+                    "press Enter, which can send or submit it -- this can't easily be undone. "
+                    "Proceed?")
         if action == "quick_message":
             parts = [p.strip() for p in str(parameter).split("|", 2)]
             if len(parts) == 3 and all(parts):
@@ -3483,49 +3399,18 @@ class AgentLoop:
                 request=task,
                 browser_submit=submit_kind,
             )
-            needs_confirm = action not in ("done", "ask_user") and self._requires_confirmation(
-                action,
-                gate_param,
-                **gate_kw,
-            )
-            if needs_confirm and action == "routine" and not self._routine_preview(param):
-                # A save the action itself would refuse (format, clash...):
-                # nothing to confirm; the refusal says why.
-                needs_confirm = False
-            if needs_confirm and action == "run_command" and command_start_folder(
-                    param, self.api._resolve_path_placeholders)[1]:
-                # The [in=] folder does not exist: the action runs nothing and
-                # says so, so there is nothing to ask about.
-                needs_confirm = False
-            gate_label = self._gate_label(action, param, untrusted_now, task) if needs_confirm else ""
-            confirm_reason = (self._confirm_reason(action, gate_param, submit_label, gate_kw)
-                              if needs_confirm else "")
-            if gate_label:
-                print(f"  [Confirm] asking ({gate_label})")
-            # quick_message only: the ask-before-sending setting may skip the
-            # question or move it into the action (deferred_send), where the
-            # exactness of the recipient match is known.
-            deferred_send, offer_remember = None, False
-            if needs_confirm and action == "quick_message":
-                needs_confirm, deferred_send, offer_remember = self._send_gate(
-                    param, input_mode, on_step, steps_taken)
-            if action == "quick_message" and deferred_send is None:
-                # Any mode: a close-but-different chat name is shown and asked.
-                deferred_send = self._send_name_state(param, input_mode, on_step, steps_taken)
+            # The one gate decision (core/authority.py): whether to ask, why,
+            # now or deferred into the action, and the question.
+            gate = authority.decide(authority.GateContext(
+                action=action, param=param, gate_param=gate_param, untrusted=untrusted_now,
+                request=task, submit_kind=submit_kind, submit_label=submit_label,
+                gate_kw=gate_kw, input_mode=input_mode, on_step=on_step, step=steps_taken,
+            ), self)
+            needs_confirm, confirm_reason = gate.ask_now, gate.reason_id
+            deferred_send, offer_remember = gate.deferred_hook, gate.offer_remember
             gate_confirmed = False
             if needs_confirm:
-                confirm_q = self._confirmation_question(action, gate_param, request=task)
-                # The destructive guard's own wording ("Delete 'x' and its
-                # contents?") when it would hold this step too: one question.
-                # For run_command its warning goes above the card, which keeps
-                # the command and the folder.
-                held = guard.preview(self.api, action, param)
-                if held.verdict == "confirm" and held.question:
-                    if action == "run_command":
-                        warning = held.warning or f"Warning: this would {held.what}."
-                        confirm_q = f"{warning}\n{confirm_q}"
-                    else:
-                        confirm_q = held.question
+                confirm_q = gate.question
                 self._log_ask(confirm_reason)
                 verdict = self._ask_confirmation(confirm_q, input_mode,
                                                  offer_remember=offer_remember)
@@ -3894,17 +3779,23 @@ class AgentLoop:
                 self.api._send_confirm = deferred_send["hook"]
                 self.api._send_name_confirm = deferred_send.get("name_hook")
             # The destructive guard (core/guard.py, in Executor.run) asks
-            # through this phase's confirmation flow; a step this gate already
-            # confirmed is not asked about twice.
+            # through this phase's confirmation flow. Its first question is
+            # skipped only when this gate showed the guard's own question for
+            # this very step and hold (keyed by action, parameter and the
+            # hold's reason); any other gate question leaves the guard to ask
+            # its own. _gate_confirmed (any gate yes) is for the audit only.
             self.api._guard_ask = lambda q, reason="guard": self._guard_answer(
                 q, input_mode, reason)
-            self.api._guard_preapproved = (action, str(param)) if gate_confirmed else None
+            self.api._guard_preapproved = ((action, str(param), gate.guard_reason)
+                                           if gate_confirmed and gate.guard_reason else None)
+            self.api._gate_confirmed = (action, str(param)) if gate_confirmed else None
             self.api._confirm_reason = confirm_reason if gate_confirmed else None
             try:
                 res = self.api.executor.run(action, param)
             finally:
                 self.api._guard_ask = None
                 self.api._guard_preapproved = None
+                self.api._gate_confirmed = None
                 self.api._confirm_reason = None
                 if deferred_send is not None:
                     self.api._send_confirm = None

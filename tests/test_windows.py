@@ -216,6 +216,43 @@ def test_open_app_by_aumid_fails_fast_without_start_menu_typing(monkeypatch):
     assert "showed no window within 7s" in api.last_result_text
 
 
+# Title: an open_app name with nothing to launch, through the Start-menu fallback (keys recorded)
+def _start_menu_fallback(monkeypatch, name):
+    from core import start_apps as sa
+    api = Api.__new__(Api)
+    api._BROWSER_APP_NAMES = set()
+    api.app_window_state = lambda _n: ("not_running", "")
+    api._resolve_app_exe = lambda _n: None
+    api.start_apps = sa.StartAppsCache(loader=lambda: [])
+    api._wait_for_app_window = lambda _a, timeout: False
+    api.last_result_text = ""
+    keys = []
+    monkeypatch.setattr("core.api.time.sleep", lambda _s: None)
+    monkeypatch.setattr("core.api.pyautogui.press", lambda k: keys.append(k))
+    monkeypatch.setattr("core.api.pyautogui.write", lambda t, interval=0: keys.append(("w", t)))
+    return Api._act_open_app(api, name), keys, api.last_result_text
+
+
+# Title: a command-like or switch-like name is never typed into Start (Stage 1b, 2f)
+@pytest.mark.parametrize("name", ["cmd /c del x", "C:\\Tools\\x.exe", "calc & notepad",
+                                  "a;b", "a|b", "x > y.txt", "a<b", 'say "hi"', "-help",
+                                  "  --flag", "http://x"])
+def test_open_app_start_menu_fallback_refuses_command_like_names(monkeypatch, capsys, name):
+    ok, keys, text = _start_menu_fallback(monkeypatch, name)
+    assert ok is False and keys == []
+    assert text.startswith("NOT OPENED:") and "not typed into the Start menu" in text
+    out = capsys.readouterr().out
+    assert "[OpenApp] Start-menu fallback refused (command-like name)" in out
+    assert name.strip() not in out
+
+
+# Title: plain app names still use the Start-menu fallback
+@pytest.mark.parametrize("name", ["Notepad", "Paint 3D", "calc.exe", "Obsidian"])
+def test_open_app_start_menu_fallback_still_types_plain_names(monkeypatch, name):
+    _ok, keys, _text = _start_menu_fallback(monkeypatch, name)
+    assert keys == ["win", ("w", name), "enter"]
+
+
 # -- Input target reporting ----------------------------------------------------------
 
 
@@ -288,6 +325,32 @@ def test_keys_off_target_send_nothing_and_on_target_report_the_window(
     kind = "hotkey" if action == "hotkey" else "key"
     assert api.last_result_text == f"The {kind} '{param}' went to 'Untitled - Notepad'."
     assert events
+
+
+# Title: type_search checks the input target like type_text (Stage 1b, 2a)
+def test_type_search_off_target_sends_nothing_and_on_target_types_then_enter(monkeypatch):
+    api, events = _input_api(monkeypatch, "notepad", 21)
+    monkeypatch.setattr("core.api.pyautogui.write", lambda t, interval=0: events.append(("w", t)))
+    assert Api._exec_sync(api, "type_search", "cats") is False
+    assert api.last_result_text.startswith(
+        "NOT SENT: the search text was not sent because notepad is not in front")
+    assert events == []
+    api, events = _input_api(monkeypatch, "notepad", 20)
+    monkeypatch.setattr("core.api.pyautogui.write", lambda t, interval=0: events.append(("w", t)))
+    assert Api._exec_sync(api, "type_search", "cats") is True
+    assert api.last_result_text == "The search text went to 'Untitled - Notepad'."
+    assert events == [("w", "cats"), "enter"]
+
+
+# Title: type_search with no known target never types into a terminal
+def test_type_search_refuses_a_terminal_with_no_known_target(monkeypatch):
+    api, events = _input_api(monkeypatch, None, 21)
+    monkeypatch.setattr("core.api.pyautogui.write", lambda t, interval=0: events.append(("w", t)))
+    api._orb_in_front = lambda: False
+    api._foreground_terminal = lambda: "Windows PowerShell"
+    assert Api._exec_sync(api, "type_search", "dir") is False
+    assert api.last_result_text.startswith("NOT SENT: the search text was not sent")
+    assert events == []
 
 
 @pytest.mark.parametrize("action, param", [("type_text", "hi"), ("press_key", "a"),
@@ -3085,8 +3148,12 @@ def test_the_confirmation_gate_judges_a_list_number_by_its_controls_name(monkeyp
     import core.agent as agent_mod
     src = inspect.getsource(agent_mod.AgentLoop)
     assert "gate_param = f'{param} \"{row[\"name\"]}\"'" in src
-    assert "_requires_confirmation(\n                action,\n                gate_param," in src
-    assert "self._confirmation_question(action, gate_param, request=task)" in src
+    # The gate judges gate_param (core/authority.py decide, since Stage 1).
+    from core import authority
+    assert "action=action, param=param, gate_param=gate_param" in src
+    auth = inspect.getsource(authority.decide)
+    assert "host._requires_confirmation(action, gate_param, **ctx.gate_kw)" in auth
+    assert "host._confirmation_question(action, gate_param, request=ctx.request)" in auth
 
 
 def test_no_typing_into_a_password_field_in_the_users_browser():

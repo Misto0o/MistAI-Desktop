@@ -47,7 +47,8 @@ from .config import (
 )
 from .tools import reason_id
 from .tools import (GIT_DESTRUCTIVE_RX, _outside_quotes, command_is_mutating,
-                    command_read_only_tier, command_start_folder, command_timeout)
+                    command_read_only_tier, command_start_folder, command_timeout,
+                    normalize_chord)
 
 
 # ============================================================
@@ -82,6 +83,8 @@ BUTTON_TYPES = frozenset({"Button", "SplitButton", "MenuItem", "Hyperlink"})
 UI_INPUT_ACTIONS = ("type_text", "type_search", "press_key", "hotkey",
                     "uia_click", "click_on_text", "click_nth", "click_coords")
 KEY_ACTIONS = ("type_text", "type_search", "press_key", "hotkey")
+# The two actions whose parameter is the key or chord that gets pressed.
+KEY_PRESS_ACTIONS = ("press_key", "hotkey")
 # The user's own Firefox window (MistAI types no password into a web page).
 BROWSER_WINDOW_CLASSES = ("MozillaWindowClass",)
 FILE_WRITE_ACTIONS = ("write_file", "patch_json", "patch_file", "save_file_as")
@@ -656,10 +659,6 @@ def audit_fields(action, param, api=None):
 # CLASSIFY: UI INPUT
 # ============================================================
 
-def _key(param):
-    return "+".join(p.strip().lower() for p in str(param or "").split("+") if p.strip())
-
-
 # Keys that put text into a field: a paste, or one character key.
 PASTE_KEYS = frozenset({"ctrl+v", "shift+insert", "ctrl+shift+v"})
 # Edit-like UIA types whose name is a field label (a Document's name is a
@@ -667,17 +666,22 @@ PASTE_KEYS = frozenset({"ctrl+v", "shift+insert", "ctrl+shift+v"})
 FIELD_TYPES = frozenset({"Edit", "ComboBox"})
 
 
+# Title: the normalized chord an action will press
+def pressed_chord(action, param):
+    """press_key and hotkey: their keys (tools.normalize_chord), so both are
+    judged the same way; type_search: the Enter it ends with; else ""."""
+    if action == "type_search":
+        return "enter"
+    return normalize_chord(param) if action in KEY_PRESS_ACTIONS else ""
+
+
 # Title: does this key action put text into the focused field?
 def _enters_text(action, key):
-    """type_text/type_search always; hotkey only a paste; press_key only one
-    character (a digit, letter or symbol: a PIN typed key by key)."""
+    """type_text/type_search always; a key press only when it is a paste or
+    one character (a digit, letter or symbol: a PIN typed key by key)."""
     if action in ("type_text", "type_search"):
         return True
-    if action == "hotkey":
-        return key in PASTE_KEYS
-    if action == "press_key":
-        return len(key) == 1 and key.isprintable() and not key.isspace()
-    return False
+    return key in PASTE_KEYS or (len(key) == 1 and key.isprintable() and not key.isspace())
 
 
 # Title: the sensitive kind of the field with keyboard focus, if any
@@ -717,7 +721,9 @@ def _dialog_what(ctx):
 def classify_ui(action, param, ctx, row=None):
     """Decision for one UI input action. ``row``: the numbered control a
     uia_click targets ({"type", "name", "popup"}), when it is a number."""
-    key = _key(param) if action in ("press_key", "hotkey") else ""
+    key = pressed_chord(action, param)
+    pressed = set(key.split("+")) - {""}
+    activates = bool(pressed & ACTIVATE_KEYS)
     target_name = (row or {}).get("name") or (_click_text(action, param) if action in (
         "uia_click", "click_on_text", "click_nth") else "")
 
@@ -750,9 +756,8 @@ def classify_ui(action, param, ctx, row=None):
     if ctx.known and ctx.dialog_destructive:
         what = _dialog_what(ctx)
         backing_out = (
-            (action == "press_key" and (key in NAV_KEYS or (
+            (action in KEY_PRESS_ACTIONS and (key in NAV_KEYS or key in ("alt+f4", "shift+tab") or (
                 key in ACTIVATE_KEYS and ctx.focus_type in BUTTON_TYPES and is_safe_name(ctx.focus_name))))
-            or (action == "hotkey" and key in ("alt+f4", "shift+tab"))
             or (action in ("uia_click", "click_on_text", "click_nth") and is_safe_name(target_name))
         )
         if not backing_out:
@@ -760,7 +765,7 @@ def classify_ui(action, param, ctx, row=None):
 
     # (b) Enter/Space on a dialog with a destructive button, when that button
     # has focus or the focus is unknown (Enter may press the default one).
-    if (action == "press_key" and key in ACTIVATE_KEYS and ctx.known and ctx.destructive_buttons
+    if (activates and ctx.known and ctx.destructive_buttons
             and not (ctx.focus_type in BUTTON_TYPES and not is_destructive_name(ctx.focus_name))):
         name = ctx.focus_name if is_destructive_name(ctx.focus_name) else ctx.destructive_buttons[0]
         return _confirm("destructive dialog button", f"press '{name[:60]}' in '{ctx.title[:50]}'",
@@ -773,24 +778,22 @@ def classify_ui(action, param, ctx, row=None):
         return _confirm("destructive control", f"click '{target_name[:60]}'"
                         + (f" in '{ctx.title[:50]}'" if ctx.title else ""), ctx, control=target_name,
                         question=f"Click '{target_name[:60]}'? It may {_effect(target_name)}.")
-    if (action == "press_key" and key in ACTIVATE_KEYS and ctx.focus_type in BUTTON_TYPES
+    if (activates and ctx.focus_type in BUTTON_TYPES
             and is_destructive_name(ctx.focus_name)):
         return _confirm("destructive control focused", f"press '{ctx.focus_name[:60]}'", ctx,
                         control=ctx.focus_name,
                         question=f"Press '{ctx.focus_name[:60]}'? It may {_effect(ctx.focus_name)}.")
 
     # (a) Delete keys on a file/list/tree item (never in a text field).
-    if action in ("press_key", "hotkey"):
-        parts = key.split("+")
-        if parts and parts[-1] in DELETE_KEYS:
-            mods = set(parts[:-1])
-            permanent = "shift" in mods
+    if action in KEY_PRESS_ACTIONS:
+        if pressed & DELETE_KEYS:
+            permanent = "shift" in pressed
             if ctx.known and ctx.focus_is_item:
                 name = ctx.focus_name[:60]
                 what = (f"{'permanently ' if permanent else ''}delete the selected item(s)"
                         + (f" ('{name}')" if name else ""))
                 return _confirm("delete key on a list item", what, ctx, control=ctx.focus_name)
-            if action == "hotkey" and permanent and not (ctx.known and ctx.focus_is_text):
+            if permanent and not (ctx.known and ctx.focus_is_text):
                 return _confirm("permanent delete key", "permanently delete the selection "
                                 "(Shift+Delete)", ctx, control=ctx.focus_name)
     return Decision(window=ctx.title, control=target_name or ctx.focus_name)
@@ -1026,10 +1029,11 @@ def read_ui_context(budget=PROBE_BUDGET_S):
 # The question goes through api._guard_ask(question) -> "yes" | "no" |
 # "unclear" | None (stopped), which AgentLoop sets around each executor
 # call (its _ask_confirmation: Yes/No prompt, voice in voice mode, one retry
-# on unclear). api._guard_preapproved == (action, param) when the loop's
-# own gate already asked about this step with the guard's question: the
-# first question is not asked twice. A protected location always asks its
-# second question. Logs fixed labels only.
+# on unclear). api._guard_preapproved == (action, param, reason) only when
+# the loop's own gate showed this guard's question for this step and this
+# hold's reason (a different gate question, or a different hold now, asks
+# again): the first question is not asked twice. A protected location always
+# asks its second question. Logs fixed labels only.
 
 def _row_for(api, action, param):
     if action != "uia_click":
@@ -1126,7 +1130,7 @@ def gate(api, action, param):
     if unattended_mode():
         print("[Guard] blocked (unattended: nobody to ask)")
         return d, "unattended", blocked_text(d, "nobody can approve it in an unattended run")
-    pre = getattr(api, "_guard_preapproved", None) == (action, str(param))
+    pre = getattr(api, "_guard_preapproved", None) == (action, str(param), d.reason)
     if not pre:
         verdict = _ask(api, d.question, d.reason)
         if verdict != "yes":

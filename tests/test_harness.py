@@ -50,6 +50,7 @@
 
 import glob
 import json
+import re
 import os
 import sys
 import tempfile
@@ -287,7 +288,7 @@ def _changer(seen, exc):
         os.environ["MISTAI_LIVECHECK_TEST"] = "1"
         api.set_ask_before_sending("never")
         api._model_override = "mistral"            # as --model does
-        api.remember_send_approval("discord", CONTACT)
+        api._remember_send_approval("discord", CONTACT)
         raise exc
     return change
 
@@ -1276,7 +1277,8 @@ def test_a_scripted_confirmation_goes_through_the_real_yes_no_prompt(tmp_path, c
     runner.answers = ["yes"]
     assert runner.api().ask_confirmation("Delete it?", "text") == ("yes", "typed")
     assert runner.questions == ["Delete it?"]
-    assert shown == ['showConfirmPrompt("Delete it?")', "closeConfirmPrompt()"]
+    assert [re.sub(r',false,"[0-9a-f]+"\)$', ")", j) for j in shown] == [
+        'showConfirmPrompt("Delete it?")', "closeConfirmPrompt()"]          # minus the nonce
     assert api._notify_js == shown.append                  # restored afterwards
 
 

@@ -971,11 +971,14 @@ class Runner:
             def page(js):
                 notify(js)
                 if js.startswith("showConfirmPrompt("):
+                    from core.api import prompt_nonce
+
                     answer = self._answer(question)
+                    nonce = prompt_nonce(js)            # as the page sends it
                     if isinstance(answer, str) and answer.startswith("button:"):
-                        api.submit_answer(answer[len("button:"):], "button")
+                        api.submit_answer(answer[len("button:"):], "button", nonce)
                     else:
-                        api.submit_answer(answer)
+                        api.submit_answer(answer, None, nonce)
 
             api._notify_js = page
             try:

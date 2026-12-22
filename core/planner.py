@@ -976,7 +976,9 @@ class PlanRunner:
 
     def _confirm(self, question, input_mode, reason="plan_continue_after_failure"):
         api = self.api
-        print(f"[Confirm] asked: reason={reason}")
+        from .tools import reason_tier
+
+        print(f"[Confirm] asked: reason={reason} decision={reason_tier(reason)}")
         answer, source = api.ask_confirmation(question, input_mode)   # Yes/No buttons too
         if api._stop_requested.is_set():
             return False
