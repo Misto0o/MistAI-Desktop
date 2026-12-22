@@ -977,6 +977,9 @@ def waiting_scope(api, kind, input_mode, question):
     try:
         if api.orb_option("orb_panels"):
             data["question"] = str(question or "")[:QUESTION_CHARS]
+            card = getattr(api, "_open_card", None)
+            if data["kind"] == "confirm" and card:
+                data["card"] = card
     except Exception:
         pass
     return _question_scope(api, "waiting", **data)
@@ -3080,6 +3083,8 @@ ALL_KINDS = STATUS_KINDS + NOTE_KINDS + SUBTITLE_KINDS + KINDS
 SIZES = {"steps": (240, 176), "answer": (280, 140),
          "waiting": (280, 92), "error": (260, 76), "note": (300, 96),
          "subtitle": (340, 72)}   # logical px
+# The waiting panel when the question has a long detail (a confirmation card).
+WAITING_CARD_SIZE = (340, 300)
 ANSWER_S = 8.0
 NOTE_S = 20.0
 NOTE_MAX_CHARS = 400
@@ -3222,6 +3227,8 @@ class PanelModel:
             if data.get("on"):
                 self.waiting = {"text": str(data.get("question", "")),
                                 "hint": WAIT_HINTS.get((data.get("kind"), data.get("mode")), "")}
+                if data.get("card"):
+                    self.waiting["card"] = dict(data["card"])
                 self.subtitle, self.subtitle_at = "", None   # a question is never a subtitle
             else:
                 self.waiting = None
@@ -3281,7 +3288,10 @@ class PanelModel:
                                                 for s in self.steps]}
             if kind == "waiting":
                 w = self.waiting or {}
-                return {"kind": kind, "text": w.get("text", ""), "hint": w.get("hint", "")}
+                out = {"kind": kind, "text": w.get("text", ""), "hint": w.get("hint", "")}
+                if w.get("card"):
+                    out["card"] = w["card"]
+                return out
             if kind == "error":
                 return {"kind": kind, "text": self.error}
             if kind == "note":
@@ -3421,6 +3431,12 @@ class OrbPanels:
 
     def handles(self):
         return [h for k, h in self.hwnds.items() if h and self.shown.get(k)]
+
+    # Title: a panel's size in logical px (taller while it shows a confirmation card)
+    def _size_of(self, kind):
+        if kind == "waiting" and (self.model.waiting or {}).get("card"):
+            return WAITING_CARD_SIZE
+        return SIZES[kind]
 
     def obstacle_rects(self):
         """Rects of the shown panels: the orb docks and points clear of them
@@ -3579,7 +3595,7 @@ class OrbPanels:
             self._work = tuple(work)
             kinds = [k for k in ALL_KINDS
                      if (only is None or k in only) and self.model.visible(k, busy)]
-            sizes = [tuple(round(v * scale) for v in SIZES[k]) for k in kinds]
+            sizes = [tuple(round(v * scale) for v in self._size_of(k)) for k in kinds]
             spots = self._layout(kinds, sizes, work, scale, target_rect, maximized, orb, point)
             for kind, (w, h) in zip(kinds, sizes):
                 x, y = spots[kind]
@@ -3587,7 +3603,8 @@ class OrbPanels:
                 if hwnd and self.shown.get(kind) and self._user_moved(kind, hwnd):
                     continue                  # the user is moving it: leave it there
                 x, y = self.adopted.pop(kind, (x, y))
-                if (self.rects.get(kind) or (None, None))[:2] != (x, y) or not self.shown.get(kind):
+                # A move or a resize of ours is never mistaken for a user drag.
+                if self.rects.get(kind) != (x, y, x + w, y + h) or not self.shown.get(kind):
                     self._moved_at[kind] = self._clock()
                 self.rects[kind] = (x, y, x + w, y + h)
                 if kind not in self.windows:

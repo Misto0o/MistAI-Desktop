@@ -87,6 +87,7 @@
 #   80. CONFIRM TUNING: REASON IDS AND BROWSER SUBMIT TARGETS
 #   81. STAGE 1 GOLDEN MATRIX
 #   82. KEY NAME ALIASES
+#   83. CONFIRMATION CARD (LONG DETAILS)
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -5779,3 +5780,235 @@ def test_the_pressed_key_is_the_models_own_text(monkeypatch):
         assert Api._act_press_key(api, key) is True
     assert Api._act_hotkey(api, "shiftleft+del") is True
     assert sent == ["del", "Return", "\n", ("shiftleft", "del")]
+
+
+# ============================================================
+# CONFIRMATION CARD (LONG DETAILS)
+# ============================================================
+# A confirmation whose detail (a command, path or message) is long is shown as
+# parts: a short question, warning, folder, and the whole detail in its own
+# box. The question string itself (spoken, typed, golden) is unchanged.
+
+from core import authority, guard
+from core.api import prompt_nonce
+from core.config import confirm_card, set_confirm_card, take_confirm_card
+
+CARD_PATH = "C:\\Users\\someone\\" + "very-long-folder-name\\" * 6 + "notes.txt"
+CARD_HTML = "<img src=x onerror=alert(1)> </script> <b>&amp;</b> \"q\" 'q'"
+CARD_COMMAND = ("Remove-Item -Recurse -Force "
+                + " ".join(f"C:\\tmp\\folder-{i}\\file-{i}.txt" for i in range(400))
+                + f"\nWrite-Output '{CARD_HTML}'")
+
+
+# Title: a loop whose card and question builders run without a real Api
+def _card_loop(**extra):
+    return AgentLoop(SimpleNamespace(_resolve_path_placeholders=lambda p: p, **extra), None)
+
+
+def test_command_card_has_the_whole_command_its_folder_and_the_warning():
+    loop = _card_loop()
+    card = loop._confirmation_card("run_command", CARD_COMMAND)
+    assert card["detail"] == CARD_COMMAND                      # never cut, newlines kept
+    assert card["label"] == "Command" and card["folder_label"] == "Folder"
+    assert card["folder"] == os.path.expanduser("~")
+    assert card["warning"] == "This can't easily be undone."
+    assert card["question"] == "Run a command to delete files or folders?"
+    # The spoken / typed question is as before: cut at 300, in one sentence.
+    question = loop._confirmation_question("run_command", CARD_COMMAND)
+    assert "more characters)" in question and "can't easily be undone" in question
+
+
+def test_a_short_command_still_gets_its_folder_line(tmp_path):
+    card = _card_loop()._confirmation_card("run_command", f"[in={tmp_path}] [timeout=90] Get-Date")
+    assert card["detail"] == "Get-Date" and card["folder"] == str(tmp_path)
+    assert card["warning"] == "" and "up to 90 seconds" in card["question"]
+
+
+def test_long_details_get_a_card_and_short_ones_stay_as_they_were():
+    loop = _card_loop()
+    long_text = "see you at noon " * 30 + CARD_HTML
+    message = loop._confirmation_card("quick_message", f"discord|Ada|{long_text}")
+    assert message["question"] == "Send this message to Ada on discord?"
+    assert message["detail"] == long_text and message["label"] == "Message"
+    assert loop._confirmation_card("quick_message", "discord|Ada|hi") is None
+    saved = loop._confirmation_card("save_file_as", CARD_PATH)
+    assert saved["detail"] == CARD_PATH and saved["label"] == "File"
+    assert loop._confirmation_card("save_file_as", "C:\\a.txt") is None
+    fact = loop._confirmation_card("remember", long_text)
+    assert fact["detail"] == long_text.strip() and fact["label"] == "Fact"
+    typed = loop._confirmation_card("type_search", long_text)
+    assert typed["detail"] == long_text.strip() and typed["warning"]
+    other = loop._confirmation_card("window_close", long_text)
+    assert other["detail"] == long_text.strip() and "window_close" in other["question"]
+    assert loop._confirmation_card("window_close", "Discord") is None
+    assert loop._confirmation_card("hotkey", "ctrl+enter") is None
+
+
+def test_the_open_chat_question_carries_its_own_card():
+    loop = _card_loop(_qm_open_chat="Ada L.")
+    long_text = "the pelican lands at noon " * 20
+    question = loop._send_question(f"discord|Ada|{long_text}")
+    card = take_confirm_card(loop.api, question)
+    assert card["detail"] == long_text.strip()
+    assert card["question"] == ("You said Ada; the open chat is Ada L.. "
+                                "Send this message to Ada L. on discord?")
+    assert take_confirm_card(loop.api, question) is None       # taken once
+
+
+def test_a_card_is_only_taken_by_its_own_question():
+    api = SimpleNamespace()
+    set_confirm_card(api, "first?", {"detail": "x"})
+    assert take_confirm_card(api, "Sorry, yes or no?") is None
+    assert take_confirm_card(api, "first?") is None            # dropped, never reused
+
+
+def test_protected_location_holds_put_the_path_on_its_own_line():
+    d = guard.Decision("confirm", "protected location",
+                       "delete files in the protected location " + CARD_PATH, protected=CARD_PATH,
+                       warning="Warning: this would delete files.")
+    again = guard.hold_card("run_command", "Remove-Item x.txt", d, again=True)
+    assert again["detail"] == "Remove-Item x.txt" and again["label"] == "Command"
+    assert again["question"] == ("Really delete files in a protected location? "
+                                 "Say yes again only if you are sure.")
+    assert again["warning"] == f"Protected location: {CARD_PATH}" and again["folder"]
+    move = guard.hold_card("move_files", "a|b", d)
+    assert move["folder"] == CARD_PATH and move["folder_label"] == "Protected location"
+    assert move["detail"] == "a|b"
+    click = guard.hold_card("uia_click", "Delete", d)
+    assert click["detail"] == "" and click["folder"] == CARD_PATH
+    assert guard.hold_card("uia_click", "Delete", guard.Decision("confirm", "x", "press")) is None
+
+
+# Title: run the real ask_confirmation in text mode and return the page calls
+def _card_page_calls(question, card):
+    sent = []
+    api = SimpleNamespace(_answer_lock=threading.Lock(), _answer_event=threading.Event(),
+                          _awaiting_text_answer=threading.Event(), _pending_answer=None,
+                          _pending_source=None, _window=None, CONFIRM_TEXT_TIMEOUT=0)
+    api._notify_js = sent.append
+    set_confirm_card(api, question, card)
+    Api.ask_confirmation(api, "Run it?", "text")
+    assert api._open_card is None
+    return sent
+
+
+def test_the_card_goes_to_the_page_before_its_prompt_with_the_same_nonce():
+    card = confirm_card("Run a command?", CARD_COMMAND, "Command", folder="C:\\x")
+    sent = _card_page_calls("Run it?", card)
+    assert sent[0].startswith("setConfirmCard(") and sent[1].startswith("showConfirmPrompt(")
+    nonce = prompt_nonce(sent[1])
+    body, tail = sent[0][len("setConfirmCard("):].rsplit(",", 1)
+    assert tail == f'"{nonce}")' and json.loads(body) == card
+    assert [j.split("(")[0] for j in _card_page_calls("Another?", card)] == [
+        "showConfirmPrompt", "closeConfirmPrompt"]             # not this question's card
+
+
+_CARD_DRIVER = r"""
+const settle = () => new Promise(r => realSetTimeout(r, 20));
+const tree = n => [n.className || '', n.textContent || '', (n.children || []).map(tree)];
+(async () => {
+  for (const fn of listeners['pywebviewready'] || []) fn();
+  await settle();
+  setConfirmCard(CONFIG.card, CONFIG.cardNonce);
+  showConfirmPrompt(CONFIG.question, false, CONFIG.nonce);
+  const box = chat.children.filter(m => m.className.includes('confirm')).pop();
+  const out = {box: tree(box)};
+  closeConfirmPrompt();
+  showConfirmPrompt('Proceed?', false, CONFIG.nonce);
+  out.next = tree(chat.children.filter(m => m.className.includes('confirm')).pop());
+  out.consoleErrors = consoleErrors;
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+# Title: the real page script shows one confirmation card (node)
+def _run_card_page(tmp_path, card, card_nonce=PAGE_NONCE):
+    cfg = {"gender": "none", "set_gender": _real_outputs(), "flags": {"is_dev": False},
+           "card": card, "cardNonce": card_nonce, "nonce": PAGE_NONCE, "question": "Spoken one?"}
+    script = tmp_path / "card.js"
+    script.write_text(_page_harness().replace("%CONFIG%", json.dumps(cfg))
+                      + _script() + _CARD_DRIVER, encoding="utf-8")
+    out = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=30,
+                         encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+@needs_node
+def test_the_page_lays_the_card_out_with_the_whole_text_as_text(tmp_path):
+    card = confirm_card("Run a command?", CARD_COMMAND, "Command", folder=CARD_HTML,
+                        warning="This can't easily be undone.")
+    r = _run_card_page(tmp_path, card)
+    # Title: a node's text with its spans' (the stub DOM does not add them up)
+    def full(node):
+        return node[1] + "".join(full(c) for c in node[2])
+
+    cls, _text, parts = r["box"]
+    assert cls == "msg assistant confirm card"
+    assert [p[0] for p in parts] == ["confirm-q", "confirm-warning", "confirm-folder",
+                                     "confirm-label", "confirm-detail", "confirm-buttons"]
+    assert parts[0][1] == "Run a command?" and parts[1][1] == "This can't easily be undone."
+    assert parts[2][1].startswith("Folder: ") and full(parts[2][2][0]) == CARD_HTML
+    assert full(parts[4]) == CARD_COMMAND                      # all of it, as text
+    # The only elements built inside the box are text spans keeping "C:\" whole.
+    assert {c[0] for c in parts[4][2]} == {"", "drive"}
+    assert {c[1] for c in parts[4][2] if c[0] == "drive"} == {"C:\\"}
+    assert [b[1] for b in parts[5][2]] == ["Yes", "No"]
+    assert r["next"][0] == "msg assistant confirm"             # a card never carries over
+    assert [p[0] for p in r["next"][2]] == ["confirm-q", "confirm-buttons"]
+    assert r["consoleErrors"] == []
+
+
+@needs_node
+def test_a_card_for_another_prompt_is_ignored(tmp_path):
+    r = _run_card_page(tmp_path, confirm_card("Other?", CARD_PATH, "File"), card_nonce="f" * 32)
+    assert r["box"][0] == "msg assistant confirm"
+    assert r["box"][2][0][1] == "Spoken one?"
+
+
+def test_the_card_box_wraps_scrolls_and_leaves_the_buttons_outside():
+    assert re.search(r"\.confirm-detail\{[^}]*max-height:[^}]*overflow:auto[^}]*"
+                     r"white-space:pre-wrap;overflow-wrap:anywhere", HTML)
+    js = _script()
+    body = js.split("function fillConfirmCard(box,card){", 1)[1].split("\nfunction openAPIModal", 1)[0]
+    assert "innerHTML" not in body
+
+
+def test_a_guard_warning_joins_the_command_card_and_the_question_is_unchanged(monkeypatch):
+    held = guard.Decision("confirm", "protected location", "delete files", "Delete files?",
+                          warning="Warning: this would delete files.")
+    monkeypatch.setattr(guard, "preview", lambda *_a, **_k: held)
+    loop = _card_loop()
+    loop.tools = SimpleNamespace()
+    for name, value in (("_requires_confirmation", lambda *_a, **_k: True),
+                        ("_gate_label", lambda *_a, **_k: ""),
+                        ("_confirm_reason", lambda *_a, **_k: "")):
+        monkeypatch.setattr(loop, name, value)
+    verdict = authority.decide(authority.GateContext(
+        action="run_command", param=CARD_COMMAND, gate_param=CARD_COMMAND, untrusted=False,
+        request="", submit_kind=None, submit_label=None, gate_kw={}, input_mode="text",
+        on_step=None, step=1), loop)
+    assert verdict.question == (f"{held.warning}\n"
+                                + loop._confirmation_question("run_command", CARD_COMMAND))
+    assert verdict.card["warning"] == f"{held.warning} This can't easily be undone."
+    assert verdict.card["detail"] == CARD_COMMAND
+
+
+def test_the_guards_two_asks_for_a_protected_location_each_attach_a_card(monkeypatch):
+    held = guard.Decision("confirm", "protected location", "move files out of the protected "
+                          "location " + CARD_PATH, "Move files?", protected=CARD_PATH)
+    monkeypatch.setattr(guard, "preview", lambda *_a, **_k: held)
+    monkeypatch.setattr(guard, "unattended_mode", lambda: False)
+    seen = []
+    api = SimpleNamespace(_guard_preapproved=None)
+
+    def ask(question):
+        seen.append((question, take_confirm_card(api, question)))
+        return "yes"
+
+    api._guard_ask = ask
+    assert guard.gate(api, "move_files", "a|b")[1] == "approved"
+    assert [c["folder"] for _q, c in seen] == [CARD_PATH, CARD_PATH]
+    assert seen[1][0].endswith("Say yes again only if you are sure.")
+    assert seen[1][1]["question"].endswith("Say yes again only if you are sure.")

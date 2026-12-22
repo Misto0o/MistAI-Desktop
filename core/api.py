@@ -113,6 +113,7 @@ from .config import (
     confirm_listen_profile,
     confirm_reminimize_enabled,
     esc,
+    take_confirm_card,
     wake_clip_dir,
     wake_clips_enabled,
     is_secret_file,
@@ -6489,6 +6490,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self._awaiting_text_answer.set()
             self._confirm_nonce = nonce
         shown = False
+        card = take_confirm_card(self, question)          # display parts, long details only
+        self._open_card = card                            # read by the orb's waiting panel
         waiting = waiting_scope(self, "confirm", input_mode, question)   # the orb waits
         waiting.__enter__()
         try:
@@ -6499,6 +6502,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     shown = True
                 except Exception as e:
                     print(f"[Confirm] window not shown ({type(e).__name__})")
+            if card:                                     # before the prompt that uses it
+                self._notify_js(f'setConfirmCard({json.dumps(card)},"{nonce}")')
             self._notify_js(f'showConfirmPrompt("{esc(question)}",'
                             f'{"true" if offer_remember else "false"},"{nonce}")')
             heard = None
@@ -6537,6 +6542,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         finally:
             with self._answer_lock:
                 self._confirm_nonce = None
+            self._open_card = None
             self._awaiting_text_answer.clear()
             waiting.__exit__(None, None, None)
             self._notify_js("closeConfirmPrompt()")

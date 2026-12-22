@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 
 from .config import (
     PROTECTED_KNOWN_FOLDERS, PROTECTED_NAME_PREFIXES, RISKY_CONTROL_RX, SAFE_CONTROL_RX,
+    confirm_card, set_confirm_card,
     extra_protected_paths, is_risky_control, is_safe_control, memory_db_path,
     risky_control_effect, sensitive_field_kind, sensitive_field_refusal, unattended_mode,
 )
@@ -1102,6 +1103,48 @@ def redact_never_read(d):
     return d
 
 
+# Title: the display parts of a held action's question (None = show it as is)
+def hold_card(action, param, d, api=None, again=False):
+    """A command, or a hold that names a protected location: the path goes on
+    its own labeled line and the command or file in its own box. again: the
+    second ask for a protected location."""
+    command = action == "run_command"
+    if not command and not d.protected:
+        return None
+    detail, label, folder, folder_label = str(param or "").strip(), "Parameter", "", "Folder"
+    if command:
+        detail, label = command_timeout(param)[1].strip(), "Command"
+        start, folder, _problem = command_run_folder(
+            param, getattr(api, "_resolve_path_placeholders", None))
+        folder = folder or f"not certain: the command switches folders (it starts in {start})"
+    elif action in FILE_WRITE_ACTIONS:
+        detail, label = detail.split("|||", 1)[0].strip(), "File"
+    elif action != "move_files":
+        detail = ""                       # a key or a click: nothing long to box
+    warning = d.warning
+    question = "Run this command?" if command else "Go ahead?"
+    if d.protected:
+        first = d.what.split(" ", 1)[0]
+        verb = {"delete": "delete files", "permanently": "permanently delete",
+                "change": "change files", "overwrite": "overwrite a file",
+                "move": "move files out of"}.get(first, "go ahead")
+        own = d.reason == "mistai folder"
+        place = "MistAI's own folder" if own else "a protected location"
+        at = "" if first == "move" else " in"
+        question = f"Really {verb}{at} {place}?" if verb != "go ahead" else f"Go ahead in {place}?"
+        if again:
+            question += " Say yes again only if you are sure."
+            warning = ""
+        if command:
+            # Both folders matter: the one it runs in and the one it touches.
+            warning = warning or f"Protected location: {d.protected}"
+        else:
+            folder = d.protected
+            folder_label = "MistAI's own folder" if own else "Protected location"
+    return confirm_card(question, detail, label, folder=folder, folder_label=folder_label,
+                        warning=warning)
+
+
 def _ask(api, question, reason=""):
     ask = getattr(api, "_guard_ask", None)
     if not callable(ask):
@@ -1132,6 +1175,7 @@ def gate(api, action, param):
         return d, "unattended", blocked_text(d, "nobody can approve it in an unattended run")
     pre = getattr(api, "_guard_preapproved", None) == (action, str(param), d.reason)
     if not pre:
+        set_confirm_card(api, d.question, hold_card(action, param, d, api))
         verdict = _ask(api, d.question, d.reason)
         if verdict != "yes":
             outcome = {"no-prompt": "no-prompt", None: "stopped"}.get(verdict, "denied")
@@ -1140,8 +1184,10 @@ def gate(api, action, param):
                    "stopped": "the task was stopped"}.get(outcome, "the user did not approve it")
             return d, outcome, blocked_text(d, why)
     if d.protected:
-        verdict = _ask(api, f"{d.protected} is a protected location. Really {d.what}? "
-                            "Say yes again only if you are sure.", "protected location")
+        again = (f"{d.protected} is a protected location. Really {d.what}? "
+                 "Say yes again only if you are sure.")
+        set_confirm_card(api, again, hold_card(action, param, d, api, again=True))
+        verdict = _ask(api, again, "protected location")
         if verdict != "yes":
             outcome = {"no-prompt": "no-prompt", None: "stopped"}.get(verdict, "denied")
             print(f"[Guard] blocked ({outcome}, protected location)")

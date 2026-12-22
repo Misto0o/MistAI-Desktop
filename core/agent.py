@@ -44,6 +44,9 @@ from .config import (
     BATCHABLE_ACTIONS,
     BROWSER_EMPTY_LIST_MARK,
     batch_steps_enabled,
+    card_detail_is_long,
+    confirm_card,
+    set_confirm_card,
     opens_dialog,
     normalized_keys,
     DIALOG_WINDOW_CLASS,
@@ -1700,10 +1703,18 @@ class AgentLoop:
         parts = [p.strip() for p in str(parameter).split("|", 2)]
         if seen and len(parts) == 3 and all(parts):
             app, contact, message = parts
+            card = None
+            if card_detail_is_long(message):
+                card = confirm_card(f"You said {contact}; the open chat is {seen}. "
+                                    f"Send this message to {seen} on {app}?", message, "Message")
             message = confirm_excerpt(message, CONFIRM_MESSAGE_CHARS)
-            return (f"You said {contact}; the open chat is {seen}. "
-                    f"Send '{message}' to {seen} on {app}?")
-        return self._confirmation_question("quick_message", parameter)
+            question = (f"You said {contact}; the open chat is {seen}. "
+                        f"Send '{message}' to {seen} on {app}?")
+        else:
+            card = self._confirmation_card("quick_message", parameter)
+            question = self._confirmation_question("quick_message", parameter)
+        set_confirm_card(self.api, question, card)
+        return question
 
     # ---- _send_name_state: ask when the open chat's name differs (every send mode) ----
     def _send_name_state(self, parameter, input_mode, on_step, step):
@@ -2436,6 +2447,89 @@ class AgentLoop:
                          fields=fields)
         except Exception:
             pass
+
+    # Title: the display parts of a confirmation with a long detail, else None
+    def _confirmation_card(self, action, parameter, request=""):
+        """The same branches as _confirmation_question, as separate parts with
+        the whole command, path or message (never cut). A command always has
+        one (its folder gets its own line). Shown only; never spoken or logged."""
+        untrusted = task_untrusted(self.api)
+        outside_note = (" This task has read text from outside (a web page, the screen or a "
+                        "file), so I'm checking first.") if untrusted else ""
+        undo = "This can't easily be undone."
+        text = str(parameter or "").strip()
+
+        # Title: a card only when this detail is long, else the plain question
+        def boxed(question, detail, label, warning=""):
+            if not card_detail_is_long(detail):
+                return None
+            return confirm_card(question, detail, label, warning=warning)
+
+        if action == "run_command":
+            secs, command, _asked = command_timeout(parameter)
+            command = str(command).strip()
+            start, where, _problem = guard.command_run_folder(
+                parameter, getattr(self.api, "_resolve_path_placeholders", None))
+            question = f"Run a command to {describe_command(command)}?"
+            warning = undo if command_is_mutating(command) else ""
+            if not warning:
+                question += outside_note
+            if secs > RUN_COMMAND_TIMEOUT_S:
+                question += f" It may run for up to {secs} seconds."
+            folder = where or ("not certain: the command switches folders "
+                               f"(it starts in {start})")
+            return confirm_card(question, command, "Command", folder=folder, warning=warning)
+        if action in FILE_WRITE_ACTIONS:
+            path = self._write_path(action, parameter)
+            exists = bool(path) and os.path.exists(path)
+            reason = write_verdict(path, self._work_dirs() or (), untrusted, exists, request)[1]
+            if reason in WRITE_PROBLEM_TEXT:
+                return boxed(f"Write this file? It is {WRITE_PROBLEM_TEXT[reason]}, which can "
+                             "run code on this PC.", path, "File")
+            if reason == "outside" and not exists:
+                return boxed("Write this new file? It is outside your usual folders "
+                             "(Documents, Desktop, Downloads, the open project).", path, "File")
+            if reason == "untrusted" and not exists:
+                return boxed(f"Write this file?{outside_note}", path, "File")
+        if action == "remember":
+            return boxed(f"Save this as a fact about you?{outside_note}", text, "Fact")
+        if action == "routine":
+            got = self._routine_preview(parameter) or {}
+            name = confirm_excerpt(got.get("name", ""), 60)
+            n = int(got.get("steps") or 0)
+            steps = f"{n} step{'' if n == 1 else 's'}"
+            question = (f"A routine named '{name}' already exists. Replace it with {steps}?"
+                        if got.get("exists") else f"Save a routine named '{name}' with {steps}?")
+            return boxed(question + outside_note, str(got.get("first", "")), "First step")
+        if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(parameter):
+            return None
+        if action == "type_search":
+            return boxed("Type this and press Enter? That can send or submit it.", text,
+                         "Text", warning=undo)
+        if action == "quick_message":
+            parts = [p.strip() for p in str(parameter).split("|", 2)]
+            if len(parts) == 3 and all(parts):
+                app, contact, message = parts
+                return boxed(f"Send this message to {contact} on {app}?", message, "Message")
+        if action in {"write_file", "patch_json", "patch_file"} and "|||" in str(parameter):
+            raw_path, payload = str(parameter).split("|||", 1)
+            path = self.api._resolve_path_placeholders(raw_path)
+            if action == "write_file" and os.path.isfile(path):
+                return boxed("Replace all existing content in this file? It can remove scripts, "
+                             "dependencies, or other project state.", path, "File")
+            if action == "patch_json" and os.path.isfile(path):
+                try:
+                    keys = ", ".join(sorted(json.loads(payload).keys()))
+                except Exception:
+                    keys = "the supplied JSON properties"
+                return boxed(f"Merge {keys} into this existing JSON file?", path, "File")
+            if action == "patch_file" and os.path.isfile(path):
+                return boxed("Replace one exact inspected source fragment in this file, keeping "
+                             "the rest of it?", path, "File")
+        if action == "save_file_as":
+            path = self.api._resolve_path_placeholders(text.strip('"').strip())
+            return boxed("This file already exists. Save over it and replace it?", path, "File")
+        return boxed(f"This will run: {action}. Proceed?", text, "Parameter", warning=undo)
 
     def _confirmation_question(self, action, parameter, request=""):
         # Spoken and shown only (speak, caption, the typed prompt); never logged.
@@ -3411,6 +3505,7 @@ class AgentLoop:
             gate_confirmed = False
             if needs_confirm:
                 confirm_q = gate.question
+                set_confirm_card(self.api, confirm_q, gate.card)
                 self._log_ask(confirm_reason)
                 verdict = self._ask_confirmation(confirm_q, input_mode,
                                                  offer_remember=offer_remember)

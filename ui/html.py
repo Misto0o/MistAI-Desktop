@@ -157,6 +157,14 @@ button.mini:hover{background:var(--surface)}
 .btn-save:hover{background:var(--accent2)}
 .msg.confirm .confirm-buttons{display:flex;gap:8px;margin-top:8px}
 .msg.confirm .confirm-q{white-space:pre-line}
+/* A confirmation card: warning and folder on their own lines, the command,
+   path or message in a box that wraps and scrolls; Yes / No stay below it. */
+.msg.confirm.card{width:min(560px,92%)}
+.confirm-warning{color:var(--amber);margin-top:6px}
+.confirm-folder,.confirm-label{margin-top:6px;color:var(--muted2);font-size:.92em}
+.confirm-folder>span{color:var(--text);font-family:'DM Mono',monospace}
+.confirm-warning .drive,.confirm-folder .drive,.confirm-detail .drive{white-space:nowrap}
+.confirm-detail{margin-top:2px;padding:8px 10px;max-height:min(220px,28vh);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:'DM Mono',Consolas,monospace;background:var(--surface);border:1px solid var(--border);border-radius:6px;user-select:text}
 .btn-cancel{flex:1;background:var(--surface2);color:var(--text);border:1px solid var(--border);padding:8px;border-radius:6px;cursor:pointer;font-size:.8em}
 .btn-cancel:hover{border-color:var(--accent)}
 .card-note{font-size:.66em;color:var(--muted2);font-family:'DM Mono',monospace;margin-top:6px}
@@ -1076,6 +1084,40 @@ function unlockForAnswer(placeholder){
 // (a click, speech or the text box), and Python closes the prompt either way.
 // The text box keeps working as for any question.
 let confirmPrompt=null;
+// setConfirmCard: the display parts of the next prompt (same nonce), sent by
+// Python just before showConfirmPrompt when the detail is long.
+let confirmCard=null;
+function setConfirmCard(card,nonce){confirmCard={card:card,nonce:String(nonce||'')};}
+// pathText: text into el, each drive prefix (C: and so on) kept on the line with
+// the rest of its path; the text itself is unchanged
+function pathText(el,text){
+  const parts=String(text||'').split(new RegExp('([A-Za-z]:'+String.fromCharCode(92,92)+')'));
+  if(parts.length===1){el.textContent=parts[0];return el;}
+  parts.forEach((part,i)=>{
+    if(!part)return;
+    const s=document.createElement('span');
+    if(i%2)s.className='drive';
+    s.textContent=part;
+    el.appendChild(s);
+  });
+  return el;
+}
+// fillConfirmCard: the warning, folder and boxed detail under the question
+function fillConfirmCard(box,card){
+  const line=(cls,text,parent)=>{
+    const d=document.createElement(parent?'span':'div');
+    if(cls)d.className=cls;
+    pathText(d,text);
+    (parent||box).appendChild(d);
+    return d;
+  };
+  if(card.warning)line('confirm-warning',card.warning);
+  if(card.folder)line('',card.folder,line('confirm-folder',card.folder_label+': '));
+  if(card.detail){
+    line('confirm-label',card.label);
+    line('confirm-detail',card.detail).tabIndex=0;   // keyboard scroll
+  }
+}
 function showConfirmPrompt(question){
   const offerRemember=arguments[1]===true;   // messages only, from Python
   // This prompt's id from Python: every answer to it carries it, so an old or
@@ -1087,6 +1129,13 @@ function showConfirmPrompt(question){
   q.className='confirm-q';   // a guard warning sits on its own line above the card
   q.textContent=String(question||'');
   box.appendChild(q);
+  const card=confirmCard&&confirmCard.nonce===nonce?confirmCard.card:null;
+  confirmCard=null;
+  if(card){
+    box.className+=' card';
+    q.textContent=String(card.question||question||'');
+    fillConfirmCard(box,card);
+  }
   const row=document.createElement('div');
   row.className='confirm-buttons';
   // offerRemember: a third button, a yes that Python also remembers for this person.
@@ -1101,6 +1150,7 @@ function showConfirmPrompt(question){
   box.appendChild(row);
   confirmPrompt={row,nonce};
   unlockForAnswer("Type yes or no, or press a button...");
+  if(card&&typeof chat!=='undefined')chat.scrollTop=chat.scrollHeight;   // buttons in view
 }
 function closeConfirmPrompt(){
   if(!confirmPrompt)return false;
@@ -3410,6 +3460,15 @@ li.run{opacity:.75}
 .error .glyph{background:rgba(255,200,196,.95)}
 .status .q{max-height:56px;overflow:hidden}
 .status .hint{margin-top:4px;font-size:11.5px;color:rgba(255,214,140,.95)}
+/* A confirmation card in the waiting panel: the detail wraps and scrolls. */
+.status #body.card{display:flex;flex-direction:column;height:100%;overflow:auto}
+.status #body.card .q{max-height:none;overflow:visible;flex:none;overflow-wrap:anywhere}
+.card .warn,.card .folder,.card .label{flex:none;margin-top:4px;overflow-wrap:anywhere}
+.card .warn{color:rgba(255,214,140,.95)}
+.card .folder,.card .label{font-size:11.5px;color:rgba(168,222,238,.9)}
+.card .box{flex:1 1 auto;min-height:48px;overflow:auto;margin-top:2px;padding:6px 8px;border-radius:6px;background:rgba(0,0,0,.28);font:11.5px/1.45 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.card .hint{flex:none}
+.card .drive{white-space:nowrap}
 @media (prefers-reduced-motion: reduce){.panel{animation:none !important}}
 </style>
 </head>
@@ -3425,6 +3484,20 @@ window.addEventListener('pywebviewready',()=>{
   close.onclick=()=>{pywebview.api.dismiss();};
   const stop=document.getElementById('stop');
   if(stop)stop.onclick=()=>{stop.hidden=true;try{pywebview.api.stop_talking();}catch(e){}};
+  // pathText: text into el, each drive prefix (C: and so on) kept on the line with
+  // the rest of its path; the text itself is unchanged
+  function pathText(el,text){
+    const parts=String(text||'').split(new RegExp('([A-Za-z]:'+String.fromCharCode(92,92)+')'));
+    if(parts.length===1){el.textContent=parts[0];return el;}
+    parts.forEach((part,i)=>{
+      if(!part)return;
+      const s=document.createElement('span');
+      if(i%2)s.className='drive';
+      s.textContent=part;
+      el.appendChild(s);
+    });
+    return el;
+  }
   function render(s){
     const key=JSON.stringify(s);
     if(key===last)return;
@@ -3437,8 +3510,20 @@ window.addEventListener('pywebviewready',()=>{
       if(stop&&stop.parentNode)stop.parentNode.removeChild(stop);
       panel.className='panel status '+s.kind;
       const g=document.createElement('span');g.className='glyph';g.textContent=GLYPH[s.kind];
-      const q=document.createElement('div');q.className='q';q.textContent=String(s.text||'');
+      const c=s.kind==='waiting'?s.card:null;
+      body.className=c?'card':'';
+      const q=document.createElement('div');q.className='q';
+      q.textContent=String((c?c.question:s.text)||'');
       body.appendChild(g);body.appendChild(q);
+      if(c){
+        const add=(cls,text)=>{
+          const d=document.createElement('div');d.className=cls;pathText(d,text);
+          body.appendChild(d);
+        };
+        if(c.warning)add('warn',c.warning);
+        if(c.folder)add('folder',c.folder_label+': '+c.folder);
+        if(c.detail){add('label',c.label);add('box',c.detail);}
+      }
       if(s.hint){
         const h=document.createElement('div');h.className='hint';h.textContent=String(s.hint);
         body.appendChild(h);

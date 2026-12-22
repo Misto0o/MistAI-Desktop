@@ -29,7 +29,7 @@ import os
 from dataclasses import dataclass, field
 
 from . import guard
-from .config import send_is_grounded
+from .config import send_is_grounded, set_confirm_card
 from .tools import (FILE_WRITE_ACTIONS, command_is_mutating, command_start_folder,
                     command_timeout, is_send_chord, reason_id, reason_tier, write_verdict)
 
@@ -77,6 +77,7 @@ class Verdict:
     offer_remember: bool = False
     gate_label: str = ""
     guard_reason: str = ""
+    card: dict = None          # display parts of a long detail (config CONFIRMATION CARD DATA)
 
 
 # ============================================================
@@ -279,6 +280,8 @@ def decide(ctx, host):
     if not needs:
         return Verdict(reason_id=reason, deferred_hook=deferred, gate_label=label)
     question = host._confirmation_question(action, gate_param, request=ctx.request)
+    card_of = getattr(host, "_confirmation_card", None)
+    card = card_of(action, gate_param, request=ctx.request) if callable(card_of) else None
     guard_reason = ""
     # The destructive guard's own wording ("Delete 'x' and its contents?")
     # when it would hold this step too: one question. For run_command its
@@ -288,10 +291,13 @@ def decide(ctx, host):
         if action == "run_command":
             warning = held.warning or f"Warning: this would {held.what}."
             question = f"{warning}\n{question}"
+            if card:
+                card["warning"] = f"{warning} {card['warning']}".strip()
         else:
             question = held.question
+            card = guard.hold_card(action, param, held, api)
         guard_reason = held.reason
     return Verdict(tier=reason_tier(reason), reason_id=reason, ask_now=True,
                    deferred_hook=deferred, question=question,
                    offer_remember=offer_remember, gate_label=label,
-                   guard_reason=guard_reason)
+                   guard_reason=guard_reason, card=card)

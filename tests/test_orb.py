@@ -90,6 +90,7 @@
 #   83. WELCOME HOME NOTE PANEL TESTS
 #   84. SUBTITLES PANEL
 #   85. WIN32 TYPED CALLS
+#   86. CONFIRMATION CARD IN THE WAITING PANEL
 # ============================================================
 
 """The floating orb: window, states, layout geometry, motion and panels."""
@@ -5178,3 +5179,55 @@ def test_notification_state_is_typed_and_returns_a_state_or_none():
     fn = w._typed_fns["SHQueryUserNotificationState"]
     assert fn.restype is ctypes.c_long and len(fn.argtypes) == 1
     assert getattr(ctypes.windll.shell32.SHQueryUserNotificationState, "argtypes", None) is None
+
+
+# ============================================================
+# CONFIRMATION CARD IN THE WAITING PANEL
+# ============================================================
+
+ORB_CARD = {"question": "Run a command?", "warning": "This can't easily be undone.",
+            "folder_label": "Folder", "folder": "C:\\x <b>y</b>", "label": "Command",
+            "detail": "Remove-Item " + "a-very-long-argument " * 200 + "<script>x</script>"}
+
+
+@floating_orb_window_needs_node
+def test_the_waiting_panel_renders_a_card_with_the_whole_detail_as_text(tmp_path):
+    state = {"kind": "waiting", "text": "long sentence", "hint": "Say yes or no.", "card": ORB_CARD}
+    script = PANEL_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+    f = tmp_path / "panel.js"
+    f.write_text(_PANEL_DOM.replace("%STATE%", json.dumps(state)).replace("%SCRIPT%", script),
+                 encoding="utf-8")
+    out = subprocess.run(["node", str(f)], capture_output=True, text=True, timeout=30,
+                         encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    res = json.loads(out.stdout)
+    assert res["texts"] == [["glyph", "❚❚"], ["q", "Run a command?"],
+                            ["warn", ORB_CARD["warning"]], ["folder", "Folder: C:\\x <b>y</b>"],
+                            ["label", "Command"], ["box", ORB_CARD["detail"]],
+                            ["hint", "Say yes or no."]]
+
+
+def test_the_waiting_panel_keeps_the_card_and_grows_for_it(monkeypatch):
+    panels = _panels(monkeypatch)[0]
+    assert panels._size_of("waiting") == op.SIZES["waiting"]
+    panels.model._on_signal({"signal": "waiting", "on": True, "kind": "confirm", "mode": "voice",
+                             "question": "q", "card": ORB_CARD})
+    assert panels.model.state("waiting")["card"] == ORB_CARD
+    assert panels._size_of("waiting") == op.WAITING_CARD_SIZE
+    assert panels._size_of("answer") == op.SIZES["answer"]
+    panels.model._on_signal({"signal": "waiting", "on": False})
+    assert "card" not in panels.model.state("waiting")
+    assert panels._size_of("waiting") == op.SIZES["waiting"]
+
+
+def test_the_card_rides_the_signal_only_with_task_panels_on():
+    for on in (True, False):
+        api = _sig_api()
+        api.orb_option = lambda name, on=on: on
+        api._open_card = ORB_CARD
+        with fo.waiting_scope(api, "confirm", "voice", "Run it?"):
+            pass
+        with fo.waiting_scope(api, "ask", "voice", "Which?"):
+            pass
+        assert [s.get("card") for s in api.bus.signals()] == ([ORB_CARD, None, None, None]
+                                                              if on else [None] * 4)

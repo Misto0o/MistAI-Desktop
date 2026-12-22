@@ -2208,6 +2208,49 @@ def esc(s):
 
 
 # ============================================================
+# CONFIRMATION CARD DATA
+# ============================================================
+# Display-only parts of a confirmation whose detail (a command, path or
+# message) is long: the page and the orb's waiting panel lay them out on
+# their own lines. Built in code beside the question string, which stays what
+# is spoken, answered and logged about. Never logged.
+
+CARD_LONG_CHARS = 60
+
+
+# Title: is this detail long enough for its own box on a confirmation?
+def card_detail_is_long(text):
+    text = str(text or "").strip()
+    return len(text) > CARD_LONG_CHARS or "\n" in text
+
+
+# Title: the display parts of one confirmation (the detail is never cut)
+def confirm_card(question, detail="", label="", folder="", folder_label="Folder",
+                 warning=""):
+    return {"question": str(question or ""), "warning": str(warning or ""),
+            "folder_label": str(folder_label or "") if folder else "",
+            "folder": str(folder or ""), "label": str(label or "") if detail else "",
+            "detail": str(detail or "")}
+
+
+# Title: attach a card (or none) to the question about to be asked
+def set_confirm_card(api, question, card):
+    try:
+        api._confirm_card = (question, card) if card else None
+    except Exception:
+        pass
+
+
+# Title: the card attached to this very question, taken once (else None)
+def take_confirm_card(api, question):
+    pending = getattr(api, "_confirm_card", None)
+    if pending is None:
+        return None
+    set_confirm_card(api, question, None)
+    return pending[1] if pending[0] == question else None
+
+
+# ============================================================
 # TESSERACT SETUP
 # ============================================================
 
