@@ -43,6 +43,11 @@ jobs:
           $env:PLAYWRIGHT_BROWSERS_PATH = "0"
           python -m playwright install firefox
 
+      - name: Download the on-PC speech model
+        shell: pwsh
+        run: |
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-base.en', local_dir='MistAI_STTModel/faster-whisper-base.en', allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.txt'])"
+
       - name: Verify release inputs
         shell: pwsh
         run: |

@@ -2,7 +2,7 @@
 import os
 import site
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 block_cipher = None
 SPEC_DIR = os.path.dirname(os.path.abspath(SPEC))
@@ -23,6 +23,22 @@ for root, dirs, files in os.walk(TESSERACT_SOURCE):
         dest_path = os.path.join('Tesseract-OCR', rel_path)
         dest_folder = os.path.dirname(dest_path)
         tesseract_files.append((source_path, dest_folder))
+
+# ==========================================
+# ON-PC SPEECH MODEL (core/stt.py)
+# ==========================================
+# faster-whisper base.en: not in git (model.bin is over GitHub's file limit);
+# CI downloads it into this folder before building.
+STT_MODEL = os.path.join('MistAI_STTModel', 'faster-whisper-base.en')
+STT_SOURCE = os.path.join(SPEC_DIR, STT_MODEL)
+stt_files = []
+for name in ('config.json', 'model.bin', 'tokenizer.json', 'vocabulary.txt'):
+    path = os.path.join(STT_SOURCE, name)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Speech model file not found: {path}")
+    stt_files.append((path, STT_MODEL))
+# The voice activity detector that ships inside faster-whisper.
+stt_files += collect_data_files('faster_whisper')
 
 # ==========================================
 # SPLASH IMAGE & ICON
@@ -50,7 +66,7 @@ a = Analysis(
     ['assistant.py'],
     pathex=[],
     binaries=playwright_binaries,
-    datas=data_files + playwright_datas,
+    datas=data_files + playwright_datas + stt_files,
     hiddenimports=[
         'webview',
         'pyautogui',
@@ -86,6 +102,10 @@ a = Analysis(
         'comtypes',
         'comtypes.client',
         'browser_cookie3',
+        'faster_whisper',
+        'ctranslate2',
+        'tokenizers',
+        'onnxruntime',
     ] + playwright_hiddenimports,
     hookspath=[],
     hooksconfig={},
@@ -98,6 +118,10 @@ a = Analysis(
         'tensorflow',
         'torch',
         'keras',
+        # PyAV (x264/x265 libraries) only decodes audio files; core/stt.py
+        # stands in for it, so it is never bundled.
+        'av',
+        'hf_xet',   # model downloads only; the model ships with the app
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

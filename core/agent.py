@@ -19,6 +19,7 @@ import requests
 
 from . import authority, guard, planner
 from .config import (
+    with_owner,
     NEVER_READ_RESULT,
     never_read,
     never_read_label,
@@ -652,6 +653,22 @@ def _is_reset_or_refused(exc):
         todo.extend([e.__cause__, e.__context__, getattr(e, "reason", None)])
         todo.extend(a for a in getattr(e, "args", ()) if isinstance(a, BaseException))
     return False
+
+
+# Seconds for one agent call. Longer than the backend's own 55 s limit, so its
+# answer or error arrives first: writing a long file takes 20-35 s.
+AGENT_CALL_TIMEOUT = 65
+
+
+def _provider_timed_out(r):
+    """The backend gave up waiting for the model: asking the same one again
+    would most likely wait just as long."""
+    if r is None or r.ok:
+        return False
+    try:
+        return r.json().get("code") == "provider_timeout"
+    except (ValueError, AttributeError):
+        return False
 
 
 def _post(url, **kwargs):
@@ -3101,7 +3118,7 @@ class AgentLoop:
                     self._check_request_size(system, messages)
                     # model_chain: the first model, Nova (a 5xx is retried once
                     # after SERVER_RETRY_BACKOFF_S; then today's URL fallback,
-                    # except a 429 goes straight on), then the other model once
+                    # except a 429 or a model timeout goes straight on), then the other model once
                     # at the primary URL; then the error path below. A route
                     # that rejected the key is skipped for the session
                     # (config PROVIDER HEALTH); every failure is logged with
@@ -3118,15 +3135,16 @@ class AgentLoop:
                             kinds.append("key rejected")
                         else:
                             current = name
-                            r = _post(url, json=request_data, headers=headers, timeout=30)
+                            r = _post(url, json=request_data, headers=with_owner(headers, url), timeout=AGENT_CALL_TIMEOUT)
                             if (not r.ok and attempt == 0
-                                    and 500 <= int(r.status_code or 0) < 600):
+                                    and 500 <= int(r.status_code or 0) < 600
+                                    and not _provider_timed_out(r)):
                                 kinds.append(PROVIDERS.failed("AgentLoop", name, r.status_code))
                                 tried.append(f"{name} {r.status_code}")
                                 print(f"[AgentLoop] retrying {name} once after "
                                       f"{SERVER_RETRY_BACKOFF_S:.1f}s")
                                 time.sleep(SERVER_RETRY_BACKOFF_S)
-                                r = _post(url, json=request_data, headers=headers, timeout=30)
+                                r = _post(url, json=request_data, headers=with_owner(headers, url), timeout=AGENT_CALL_TIMEOUT)
                             if r.ok:
                                 break
                             failed_response = r
@@ -3134,14 +3152,15 @@ class AgentLoop:
                             kinds.append(PROVIDERS.failed("AgentLoop", name, r.status_code))
                         status = getattr(r, "status_code", None) if r is not None else None
                         fallback_url = (self.api.api_manager.get_fallback_url()
-                                        if attempt == 0 and status != 429 else None)
+                                        if attempt == 0 and status != 429
+                                        and not _provider_timed_out(r) else None)
                         fb_name = provider_name(attempt_model, fallback_url=True)
                         if fallback_url and fallback_url != url and PROVIDERS.skip(fb_name):
                             print(f"[AgentLoop] {fb_name} skipped (it rejected the key earlier)")
                         elif fallback_url and fallback_url != url:
                             current = fb_name
-                            r = _post(fallback_url, json=request_data, headers=headers,
-                                      timeout=30)
+                            r = _post(fallback_url, json=request_data, headers=with_owner(headers, fallback_url),
+                                      timeout=AGENT_CALL_TIMEOUT)
                             if r.ok:
                                 break
                             tried.append(f"{fb_name} {r.status_code}")
@@ -3732,8 +3751,11 @@ class AgentLoop:
                         profile = confirm_listen_profile()   # MISTAI_CONFIRM_LISTEN A/B
                         listen_kw = {} if profile == "shared" else {"profile": profile}
                         unheard = getattr(self.api, "_answer_unheard_question", None)
-                        if tts_dropped_count(self.api.tts) != dropped and callable(unheard):
-                            # No voice spoke it: on screen, with the full wait.
+                        deaf = getattr(self.api, "_speech_unavailable", None)
+                        if ((tts_dropped_count(self.api.tts) != dropped
+                             or (callable(deaf) and deaf())) and callable(unheard)):
+                            # No voice spoke it, or nothing can hear the answer:
+                            # on screen, with the full wait.
                             answer = unheard(question, timeout=60, listen_timeout=10,
                                              **listen_kw)
                         else:

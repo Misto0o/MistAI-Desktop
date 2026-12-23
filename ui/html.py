@@ -450,6 +450,11 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
             <div class="set-text"><span class="set-name">Speak typed answers</span><span class="set-hint">Off: answers to typed requests show on screen only.</span><span class="card-note" id="typed-speech-note" role="status"></span></div>
             <div class="sw" id="sw-typed-speech"></div>
           </div>
+          <h3 class="set-group">Hearing</h3>
+          <div class="set-row" data-label="Speech engine hearing recognition on this PC Google microphone voice private offline">
+            <div class="set-text"><label class="set-name" for="sel-stt">Speech engine</label><span class="set-hint">On this PC keeps your voice here. Google sends it to Google.</span><span class="card-note" id="stt-note" role="status"></span></div>
+            <select id="sel-stt" class="set-select"><option value="local">On this PC</option><option value="google">Google</option></select>
+          </div>
           <h3 class="set-group">Voice</h3>
           <div class="set-row set-row-wide" data-label="Voice picker neural edge-tts accent language search speech">
             <div class="set-text"><label class="set-name" for="voice-search">Voice</label><span class="set-hint" id="voice-hint">Default follows "Addresses you as". Applies to the next line.</span><span class="card-note" id="voice-note" role="status"></span></div>
@@ -536,7 +541,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
           </div>
           <h3 class="set-group">Listening</h3>
           <div class="set-row" data-label="Listen for Welcome home microphone listening voice" data-dep="wh">
-            <div class="set-text"><span class="set-name">Listen for Welcome home</span><span class="set-hint">Now only; turns itself off after the greeting.</span><span class="set-disclosure" id="wake-note">While listening, loud sounds are sent to the speech service to detect the phrase.</span><span class="card-note" id="clip-hint" role="status"></span></div>
+            <div class="set-text"><span class="set-name">Listen for Welcome home</span><span class="set-hint">Now only; turns itself off after the greeting.</span><span class="set-disclosure" id="wake-note">While listening, loud sounds are turned into text on this PC to detect the phrase.</span><span class="card-note" id="clip-hint" role="status"></span></div>
             <div class="sw" id="sw-wake"></div>
           </div>
           <div class="set-row" data-label="Start listening when MistAI starts launch welcome home" data-dep="wh">
@@ -1306,7 +1311,7 @@ function openAPIModal(){
   openPopup(apiModal,{close:closeAPIModal,items:settingsFocusables});
   showCategory(settingsCat);
   setSearch.focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('voice',loadVoice);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('typedspeech',loadTypedSpeech);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('sttengine',loadSpeechEngine);runStep('voice',loadVoice);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('typedspeech',loadTypedSpeech);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
 }
 function closeAPIModal(){
   if(!popupOpen(apiModal))return;
@@ -1523,7 +1528,7 @@ for(const [id,key] of Object.entries(WH_RECAP)){
 // Clap-only and "Require clap AND phrase" exclude each other: the one that
 // cannot be turned on now is disabled with a one-line reason.
 const WH_CONFLICTS={'sw-wh-clap':['clap_and_phrase','Off while Require clap AND phrase is on.'],
-  'sw-wh-combo':['clap_only','Off while Clap-only mode is on (the phrase needs the speech service).']};
+  'sw-wh-combo':['clap_only','Off while Clap-only mode is on (the phrase needs speech recognition).']};
 function showWelcomeDeps(s){
   const on=!!s.enabled;
   if(apiModal.querySelectorAll)for(const row of apiModal.querySelectorAll('.set-row[data-dep="wh"]'))
@@ -1648,6 +1653,26 @@ swBriefing.onclick=async()=>{
     const r=await pywebview.api.set_briefing_setting(!swBriefing.classList.contains('on'));
     setSw(swBriefing,!!(r&&r.on));briefingNote.textContent=(r&&!r.success)?(r.error||'Could not save this setting'):'';
   }catch(e){console.error('[briefing] save failed:',e);await loadBriefing();}
+};
+// SPEECH > HEARING (Api.get_speech_engine / set_speech_engine).
+const selStt=document.getElementById('sel-stt'),sttNote=document.getElementById('stt-note');
+// Title: show the engine in use and any load problem
+function showSpeechEngine(r){
+  if(!r)return;
+  if(r.engine)selStt.value=r.engine;
+  const msg=(r.success===false)?String(r.error||'Could not save this setting'):String(r.message||'');
+  sttNote.textContent=msg;sttNote.className='card-note'+(msg?' error':'');
+}
+// Title: read the engine choice when Settings opens
+async function loadSpeechEngine(){
+  if(typeof pywebview.api.get_speech_engine!=='function')return;
+  try{showSpeechEngine(await pywebview.api.get_speech_engine());}
+  catch(e){console.error('[speech engine] could not load:',e);sttNote.textContent='Could not load this setting';}
+}
+selStt.onchange=async()=>{
+  if(!ready)return;
+  try{showSpeechEngine(await pywebview.api.set_speech_engine(selStt.value));await loadWakeState();}
+  catch(e){console.error('[speech engine] save failed:',e);await loadSpeechEngine();}
 };
 // ASSISTANT > ANSWERS (Api.get_speak_typed_answers / set_speak_typed_answers).
 const swTypedSpeech=document.getElementById('sw-typed-speech'),typedSpeechNote=document.getElementById('typed-speech-note');

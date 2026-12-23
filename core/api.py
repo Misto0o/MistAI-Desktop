@@ -54,6 +54,7 @@ import speech_recognition as sr
 
 from .agent import NOT_VISIBLE_ON_SCREEN, AgentLoop, CONTINUE_MARK, CONTINUE_OFFER, LastResult
 from .config import (
+    with_owner,
     log_error,
     TALK_SHORTCUT_DEFAULT,
     TALK_SHORTCUT_HINT,
@@ -144,6 +145,7 @@ from . import planner as conversation, workspace as file_search, live_state as c
 from .live_state import EventBus, LiveStateTracker, window_belongs_to, FileWatcher, StateWatcher
 from .executor import Executor
 from . import greeting
+from . import stt
 from . import research
 from . import memory as memory_mod
 from . import config
@@ -4240,6 +4242,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         pyautogui.FAILSAFE = True
         pyautogui.PAUSE = 0.12
         self.memory = Memory()
+        stt.select(self._saved_speech_engine())
         self._load_never_read()
         from .memory import TaskMemory
 
@@ -5008,6 +5011,78 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         except Exception as e:
             print(f"[Subtitles] panel failed ({type(e).__name__})")
 
+    # -- Speech engine ------------------------------------------------------------
+    # Settings > Speech "Speech engine" (user_profile speech_engine): on this PC
+    # (default) or Google (core/stt.py). Audio goes to Google only while Google
+    # is selected; a local engine that cannot load says so and nothing else is
+    # tried.
+
+    # Title: the saved engine choice (on this PC when unsure)
+    def _saved_speech_engine(self):
+        try:
+            return self.memory.get_profile(stt.PROFILE_KEY, stt.LOCAL)
+        except Exception as e:
+            print(f"[STT] engine setting unreadable ({type(e).__name__})")
+            return stt.LOCAL
+
+    # Title: is the chosen engine one that cannot hear
+    def _speech_unavailable(self):
+        return stt.selected() == stt.LOCAL and stt.ENGINE.failed
+
+    # Title: tell the user once that the on-PC engine cannot hear them
+    def _note_speech_unavailable(self):
+        if self.__dict__.get("_stt_noted"):
+            return
+        self.__dict__["_stt_noted"] = True
+        try:
+            self._notify_js(f'handleSystemNote("{esc(stt.UNAVAILABLE_MESSAGE)}")')
+            call_speech(self.speak, stt.UNAVAILABLE_MESSAGE, kind="error")
+        except Exception as e:
+            print(f"[STT] could not show the engine note ({type(e).__name__})")
+
+    # Title: load the on-PC model in the background
+    def start_speech_engine(self):
+        """main(), and when the user picks the on-PC engine. Nothing to load
+        for Google."""
+        if stt.selected() == stt.LOCAL:
+            stt.ENGINE.preload(on_failed=self._note_speech_unavailable)
+
+    # Title: the engine choice for Settings
+    def get_speech_engine(self):
+        failed = self._speech_unavailable()
+        return {"engine": stt.selected(), "failed": failed,
+                "message": stt.UNAVAILABLE_MESSAGE if failed else ""}
+
+    # Title: save the engine choice and use it from the next clip on
+    def set_speech_engine(self, engine):
+        if engine not in (stt.LOCAL, stt.GOOGLE):
+            return dict(self.get_speech_engine(), success=False, error="Unknown speech engine")
+        try:
+            self.memory.set_profile(stt.PROFILE_KEY, engine)
+        except Exception as e:
+            print(f"[STT] engine setting not saved ({type(e).__name__})")
+            return dict(self.get_speech_engine(), success=False,
+                        error="Could not save this setting")
+        stt.select(engine)
+        print(f"[STT] engine: {engine}")
+        self.__dict__["_stt_noted"] = False
+        stt.ENGINE.retry()                  # picking it again tries the load again
+        self.start_speech_engine()
+        return dict(self.get_speech_engine(), success=True)
+
+    # Title: names from this PC's apps and the user's facts, for the on-PC engine
+    def _speech_hints(self):
+        """Never waits for the Start-apps load; never logged."""
+        apps = getattr(self, "start_apps", None)
+        entries = getattr(apps, "_entries", None) or ()
+        used, facts = (), ()
+        try:
+            used = self.memory.get_frequent_apps(20)
+            facts = [row[1] for row in self.memory.list_user_facts()]
+        except Exception as e:
+            print(f"[STT] saved names unavailable ({type(e).__name__})")
+        return stt.name_hints(entries, used, facts)
+
     # -- Wake word --------------------------------------------------------------
 
     def start_wake_word_detection(self):
@@ -5067,11 +5142,17 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         n = self.__dict__.get("_wake_clips_sent", 0) + 1
         self.__dict__["_wake_clips_sent"] = n
         if n % WAKE_CLIPS_LOG_EVERY == 0:
-            print(f"[Wake] {n} clips sent this session")
+            print(f"[Wake] {n} clips {self._clip_verb()} this session")
         return n
 
     def _log_wake_clips(self):
-        print(f"[Wake] {self.__dict__.get('_wake_clips_sent', 0)} clips sent this session")
+        print(f"[Wake] {self.__dict__.get('_wake_clips_sent', 0)} clips "
+              f"{self._clip_verb()} this session")
+
+    # Title: how the wake clip counter is worded for the engine in use
+    @staticmethod
+    def _clip_verb():
+        return "sent" if stt.selected() == stt.GOOGLE else "read on this PC"
 
     def _google_wake_loop(self):
         rec = keep_whole_speech(sr.Recognizer())
@@ -5194,12 +5275,15 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             text = error = None
             self._count_wake_clip()
             try:
-                text = rec.recognize_google(audio).lower()
+                text = stt.transcribe(rec, audio).lower()
                 print(f"[Wake] Heard: {log_text(text, unit='words')} {stats}")
                 cal.heard(True, time.monotonic())
             except sr.UnknownValueError:
                 print(f"[Wake] Heard something but couldn't transcribe it {stats}")
                 cal.heard(False, time.monotonic())
+            except stt.LocalUnavailable as e:
+                error = type(e).__name__
+                self._note_speech_unavailable()
             except Exception as e:
                 error = type(e).__name__
                 print(f"[Wake] {log_error(e)}")
@@ -5398,6 +5482,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         # profile (optional, "ptt" or "lead"): MISTAI_CONFIRM_LISTEN's set-up for
         # a confirmation or ask_user listen, on its own recognizer
         # (_confirm_listen_setup). None = the shared set-up, unchanged.
+        if self._speech_unavailable():          # no mic: nothing could read the clip
+            self._note_speech_unavailable()
+            return None
         waiting = getattr(self, "_listen_waiting", None)
         if waiting is not None:
             waiting.set()
@@ -5475,7 +5562,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                             if diag is not None:
                                 diag["result"] = "stopped"
                             return None
-                        text = rec.recognize_google(audio)
+                        # Every listen but push-to-talk answers a question of
+                        # Mist's, which the on-PC engine judges more strictly.
+                        text = stt.transcribe(rec, audio, answer=not ptt,
+                                              hints=self._speech_hints)
                         self._voice_mark("stt_done")
                         if diag is not None:
                             diag["result"] = "ok"
@@ -5488,6 +5578,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                         return None
                     print(f"[ListenOnce] {log_error(e)}")
                     self._voice_mark(f"listen_failed ({type(e).__name__})", end=True)
+                    if isinstance(e, stt.LocalUnavailable):
+                        self._note_speech_unavailable()
                     return None
         finally:
             self._set_mic_level(0.0)          # the listen is over (or failed)
@@ -5655,6 +5747,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 tts.interrupt()                   # stop Mist mid-sentence, always
         except Exception as e:
             print(f"[PushToTalk] could not stop the voice ({type(e).__name__})")
+        if self._speech_unavailable():
+            self._note_speech_unavailable()
+            return {"success": False, "error": "speech", "message": stt.UNAVAILABLE_MESSAGE}
         if self._ptt_wants_mic():
             self._ptt_stop_event().set()
             return {"success": True, "stopped": True}
@@ -5701,7 +5796,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             # Free the mic for the listening loop now (after the listen).
             self._ptt_waiting.clear()
             if not cmd:
-                idle(self._PTT_NOTHING)           # a status line, not spoken
+                idle(stt.UNAVAILABLE_MESSAGE if self._speech_unavailable()
+                     else self._PTT_NOTHING)      # a status line, not spoken
                 return
             idle()
             self._voice_mark("page_idle")
@@ -5855,14 +5951,18 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     # release docs). Clap-only mode sends nothing, so it says that instead.
     WAKE_DISCLOSURE = ("While listening, loud sounds are sent to the speech service "
                        "to detect the phrase.")
+    LOCAL_WAKE_DISCLOSURE = ("While listening, loud sounds are turned into text on this PC "
+                             "to detect the phrase.")
     CLAP_ONLY_DISCLOSURE = ("Clap-only mode: while listening, Mist only listens for a "
                             "double clap on this PC; nothing is sent to the speech service.")
 
     def get_wake_word_status(self):
         claps = self._welcome_claps_only()
+        heard = (self.WAKE_DISCLOSURE if stt.selected() == stt.GOOGLE
+                 else self.LOCAL_WAKE_DISCLOSURE)
         return {"active": self.wake_word_active,
                 "claps_only": claps,
-                "disclosure": self.CLAP_ONLY_DISCLOSURE if claps else self.WAKE_DISCLOSURE}
+                "disclosure": self.CLAP_ONLY_DISCLOSURE if claps else heard}
 
     def _welcome_claps_only(self, settings=None):
         """Clap-only mode is in effect: Welcome home on with clap-only on."""
@@ -6533,10 +6633,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                                               **({} if profile == "shared"
                                                  else {"profile": profile}))
                     self._voice_mark("answered", end=True)
-                if unheard and not heard and not self._answer_event.is_set():
-                    # No voice could speak the question: it is only on screen,
-                    # so give the reader the typed answer's full time.
-                    print("[Confirm] question not spoken (no voice) -- waiting for a button")
+                deaf = self._speech_unavailable()
+                if (unheard or deaf) and not heard and not self._answer_event.is_set():
+                    # No voice could speak the question, or nothing can hear the
+                    # answer: give the reader the typed answer's full time.
+                    print(f"[Confirm] {'no speech engine' if deaf else 'question not spoken (no voice)'}"
+                          " -- waiting for a button")
                     self._answer_event.wait(timeout=max(
                         0.0, self.CONFIRM_TEXT_TIMEOUT - (time.monotonic() - started)))
             else:
@@ -9108,7 +9210,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 r = requests.post(
                     url,
                     json={"message": prompt, "model": attempt_model},
-                    headers=headers,
+                    headers=with_owner(headers, url),
                     timeout=10,
                 )
                 if r.ok:
@@ -9945,12 +10047,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 with self.microphone as src:
                     self.recognizer.adjust_for_ambient_noise(src, duration=0.4)
                     audio = self.recognizer.listen(src, timeout=5, phrase_time_limit=12)
-                    text = self.recognizer.recognize_google(audio)
+                    text = stt.transcribe(self.recognizer, audio, hints=self._speech_hints)
                     self._notify_js(f'handleVoiceResult("{esc(text)}")')
             except sr.WaitTimeoutError:
                 self._notify_js('handleVoiceError("No speech detected")')
             except sr.UnknownValueError:
                 self._notify_js('handleVoiceError("Could not understand")')
+            except stt.LocalUnavailable:
+                self._notify_js(f'handleVoiceError("{esc(stt.UNAVAILABLE_MESSAGE)}")')
             except Exception as e:
                 self._notify_js(f'handleVoiceError("{esc(str(e))}")')
             finally:

@@ -40,6 +40,9 @@ desktop.ini
 .claude/settings.local.json
 CLAUDE.local.md
 
+# The on-PC speech model (148 MB; CI downloads it before building)
+MistAI_STTModel/
+
 # Moved out of the repo
 handtracking/
 node_modules/

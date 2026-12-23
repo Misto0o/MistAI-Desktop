@@ -112,6 +112,19 @@ STATUS_URL = "https://mist-ai.fly.dev/api/status"
 TAVILY_URL = "https://mist-ai.fly.dev/tavily"
 MODEL = "gemini"
 
+# The developer's own copy skips the backend's free limits. The secret comes
+# from .env only (never hardcode it) and is sent to our backend and nowhere else.
+OWNER_SECRET_ENV = "MISTAI_OWNER_SECRET"
+
+
+def with_owner(headers, url):
+    """`headers`, plus the owner secret when it is set and `url` is our backend."""
+    secret = os.getenv(OWNER_SECRET_ENV, "").strip()
+    if not secret or not str(url).startswith("https://mist-ai.fly.dev/"):
+        return headers
+    return {**(headers or {}), "X-Mist-Owner": secret}
+
+
 # ── API CONFIGURATION ─────────────────────────────────────────────────────────
 PRIMARY_API = "https://api.mistai.org/api/v1/chat"
 FALLBACK_API = "https://mist-ai.fly.dev/api/v1/chat"

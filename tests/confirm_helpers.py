@@ -14,6 +14,7 @@ def bind_confirmation(api):
                         ("_pending_answer", None), ("_pending_source", None),
                         ("_voice_start", lambda *_a, **_k: None),
                         ("_voice_mark", lambda *_a, **_k: None),
+                        ("_speech_unavailable", lambda: False),     # the engine can hear
                         ("CONFIRM_LISTEN_TIMEOUT", 10), ("CONFIRM_TEXT_TIMEOUT", 0)):
         if not hasattr(api, name):
             setattr(api, name, value)

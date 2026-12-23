@@ -74,6 +74,7 @@ from . import planner, live_state as events
 from .floating_orb import signal_scope, orb_signal, task_finished
 from .tts import call_speech
 from .config import (
+    with_owner,
     clear_untrusted,
     describe_api_error,
     PROVIDERS,
@@ -283,7 +284,7 @@ def _llm(api, prompt, model, timeout=PLANNING_TIMEOUT, label="Planner", fallback
                     r = requests.post(
                         url,
                         json=payload,
-                        headers=headers,
+                        headers=with_owner(headers, url),
                         timeout=timeout,
                     )
                 except Exception as e:
@@ -1744,7 +1745,7 @@ def tavily_results(query, max_results=5, timeout=TAVILY_TIMEOUT_S, post=None):
     """[{title, url, snippet}] from the backend /tavily route; [] when the
     backend is older (no result list) or the call fails. ``post`` stands in
     for requests.post in tests."""
-    from .config import TAVILY_URL
+    from .config import TAVILY_URL, with_owner
 
     query = " ".join(str(query or "").split())[:400]
     if not query:
@@ -1755,7 +1756,9 @@ def tavily_results(query, max_results=5, timeout=TAVILY_TIMEOUT_S, post=None):
         n = 5
     post = post or requests.post
     try:
-        r = post(TAVILY_URL, json={"query": query, "max_results": n}, timeout=timeout)
+        owner = with_owner({}, TAVILY_URL)
+        r = post(TAVILY_URL, json={"query": query, "max_results": n}, timeout=timeout,
+                 **({"headers": owner} if owner else {}))
         if getattr(r, "status_code", 0) != 200:
             print(f"[Tavily] no results (HTTP {getattr(r, 'status_code', '?')})")
             return []

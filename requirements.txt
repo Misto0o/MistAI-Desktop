@@ -8,6 +8,7 @@ python-dotenv     # loads MISTAI_API_KEY / COHERE_API_KEY from .env
 SpeechRecognition
 pyaudio          # needed by SpeechRecognition for microphone input
 audioop-lts; python_version >= "3.13"   # audioop left the stdlib in 3.13 (mic level, [VoiceDiag])
+faster-whisper==1.2.1   # on-PC speech to text (core/stt.py); its PyAV dependency is never bundled
 
 # TTS
 edge-tts

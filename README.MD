@@ -79,8 +79,9 @@ Read [Limits](#limits) before trusting it with anything important.
 - **Windows only.** It depends on Win32 APIs, UI Automation and pywin32.
 - **Needs the network.** Every model call goes to the MistAI backend
   (`mist-ai.fly.dev` / `api.mistai.org`); screen vision sends screenshots to
-  Cohere; speech recognition uses Google's web API. Offline, it only says it
-  can't reach the server.
+  Cohere. Speech recognition runs on your PC by default (faster-whisper
+  base.en); Google's web API is used only if you pick it in Settings > Speech.
+  Offline, it only says it can't reach the server.
 - **It takes over the desktop while it works.** MistAI minimizes itself and
   types and clicks in the window in front. Don't use the mouse or keyboard
   during a task.
@@ -101,7 +102,8 @@ Read [Limits](#limits) before trusting it with anything important.
   session; logging in once by hand in MistAI's browser window usually
   persists.
 - Push-to-talk (the Talk button, the orb or Alt+M) and "Listen for Welcome
-  home" depend on microphone quality and Google STT. There is no general wake
+  home" depend on microphone quality and the speech engine, which hears
+  English only on your PC and can misspell unusual names. There is no general wake
   word: listening is opt-in, waits only for the Welcome home phrase and
   double claps, and turns itself off after the greeting.
 

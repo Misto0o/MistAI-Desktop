@@ -93,6 +93,7 @@
 #   86. SPEECH VERBOSITY TESTS
 #   87. VOICE PICKER
 #   88. NARRATION STREAM LIFECYCLE TESTS
+#   89. ON-PC SPEECH ENGINE
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -251,7 +252,7 @@ def test_the_wake_loop_counts_before_each_speech_to_text_call():
     import inspect
 
     src = inspect.getsource(Api._google_wake_loop)
-    assert src.index("self._count_wake_clip()") < src.index("rec.recognize_google(audio)")
+    assert src.index("self._count_wake_clip()") < src.index("stt.transcribe(rec, audio)")
     assert "cal.note" in src
 
 
@@ -5753,3 +5754,293 @@ def test_stop_still_ends_a_listen_with_the_fixed_threshold():
 
     rec.listen(Source(), timeout=4, phrase_time_limit=30)
     assert len(reads) == 20 and Source.stream.speech
+
+
+# ============================================================
+# ON-PC SPEECH ENGINE
+# ============================================================
+# core/stt.py: the engine choice, what counts as heard (noise, silence and
+# doubtful results never count as a yes), no audio to Google while the on-PC
+# engine is selected, and name hints built at run time.
+
+from pathlib import Path  # noqa: E402
+
+from core import stt  # noqa: E402
+
+
+# Title: one model segment with its scores
+def _segment(text, lp=-0.3, ns=0.02, cr=1.0):
+    return SimpleNamespace(text=text, avg_logprob=lp, no_speech_prob=ns, compression_ratio=cr)
+
+
+# Title: an on-PC engine with a fake model and detector
+def _fake_engine(monkeypatch, segments, speech_s=1.5):
+    calls = []
+
+    def run(samples, **kw):
+        calls.append(kw)
+        return iter(segments), None
+
+    engine = stt.LocalSpeech()
+    engine._model = SimpleNamespace(transcribe=run)
+    engine.speech_seconds = lambda samples: speech_s
+    monkeypatch.setattr(stt, "ENGINE", engine)
+    monkeypatch.setattr(stt, "_selected", stt.LOCAL)
+    return calls
+
+
+# Title: a recognizer that fails the test if audio would go to Google
+class _NoGoogle:
+    def recognize_google(self, audio):
+        raise AssertionError("audio sent to Google")
+
+
+# Title: a silent clip as SpeechRecognition records it
+def _stt_clip(seconds=1.0):
+    return sr.AudioData(b"\0\0" * int(16000 * seconds), 16000, 2)
+
+
+@pytest.mark.parametrize("segments, speech_s", [
+    ([_segment(" Yes.")], 0.0),                        # no speech detected
+    ([_segment(" Yes.")], 0.2),                        # a blip
+    ([_segment(" you", lp=-0.98, ns=0.61)], 1.5),      # made up from silence
+    ([_segment(" Okay.", lp=-1.49, ns=0.59)], 1.5),    # made up from noise
+    ([_segment(" Yes.", lp=-0.9)], 1.5),               # doubtful words
+    ([_segment(" Yes.", ns=0.5)], 1.5),                # doubtful that it was speech
+    ([_segment(" Yes."), _segment(" wait", lp=-1.2)], 1.5),   # a doubtful part is not dropped
+    ([_segment(" Sure thing", cr=3.0)], 1.5),          # a repeating loop
+    ([], 1.5),
+])
+def test_noise_or_doubt_is_never_an_answer(segments, speech_s):
+    assert stt.judge(segments, speech_s, answer=True)[0] is None
+
+
+def test_clear_answers_are_heard_and_an_unsure_no_still_refuses():
+    assert stt.judge([_segment(" Yes.")], 1.4, answer=True) == ("Yes", None)
+    assert stt.judge([_segment(" Yes, send it.")], 2.5, answer=True) == ("Yes, send it", None)
+    assert stt.judge([_segment(" No.", lp=-1.4, ns=0.7)], 1.0, answer=True) == ("No", None)
+    mixed = [_segment(" Yes.", lp=-0.2), _segment(" No, don't.", lp=-1.3)]
+    text, _ = stt.judge(mixed, 2.0, answer=True)
+    assert config.confirmation_answer(text) == "no"      # never a yes
+
+
+def test_a_command_drops_doubtful_segments_and_the_echoed_hint_line():
+    segs = [_segment(" Open Discord."), _segment(" you", lp=-1.3, ns=0.7)]
+    assert stt.judge(segs, 2.0) == ("Open Discord", None)
+    assert stt.judge([_segment(" Names that may come up: Zed.")], 2.0)[0] is None
+    assert stt.judge([_segment(" ...")], 2.0)[0] is None
+    assert stt.judge([_segment(" What's on my screen?")], 2.0)[0] == "What's on my screen?"
+
+
+def test_a_confirmation_nobody_can_hear_waits_for_a_button(monkeypatch):
+    _broken_engine(monkeypatch)
+    assert not stt.ENGINE.load()
+    api = Api.__new__(Api)
+    api._answer_lock, api._answer_event = threading.Lock(), threading.Event()
+    api._awaiting_text_answer = threading.Event()
+    api._pending_answer = api._pending_source = None
+    api._window = None
+    api._notify_js = lambda js: None
+    api.speak = lambda text: None
+    api.tts = SimpleNamespace(speaking=False)
+    api._voice_start = api._voice_mark = lambda *a, **k: None
+    waits = []
+    api._answer_event.wait = lambda timeout=None: waits.append(timeout)
+    assert api.ask_confirmation("Delete it?", "voice") == (None, "voice")
+    assert waits and waits[0] > Api.CONFIRM_TEXT_TIMEOUT - 5      # not the 10 s listen
+
+
+def test_noise_never_reaches_the_model(monkeypatch):
+    calls = _fake_engine(monkeypatch, [_segment(" Yes.")], speech_s=0.0)
+    with pytest.raises(sr.UnknownValueError):
+        stt.transcribe(_NoGoogle(), _stt_clip(), answer=True)
+    assert calls == []
+
+
+def test_name_hints_go_to_commands_only(monkeypatch):
+    calls = _fake_engine(monkeypatch, [_segment(" Yes.")])
+    hints = lambda: ["Zorblat", "Quillby"]
+    assert stt.transcribe(_NoGoogle(), _stt_clip(), answer=True, hints=hints) == "Yes"
+    assert stt.transcribe(_NoGoogle(), _stt_clip(), hints=hints) == "Yes"
+    assert calls[0]["initial_prompt"] is None
+    # The most useful name goes last (an over-long context is cut at the front).
+    assert calls[1]["initial_prompt"] == "Names that may come up: Quillby, Zorblat."
+
+
+def test_google_is_used_only_when_selected(monkeypatch):
+    monkeypatch.setattr(stt, "_selected", stt.GOOGLE)
+    rec = SimpleNamespace(recognize_google=lambda audio: "from google")
+    assert stt.transcribe(rec, _stt_clip()) == "from google"
+    for value in (None, "", "local", "Whisper", "off"):
+        assert stt.select(value) == stt.LOCAL            # anything unsure stays on the PC
+    assert stt.select("google") == stt.GOOGLE
+
+
+# Title: the on-PC engine selected and unable to load
+def _broken_engine(monkeypatch):
+    engine = stt.LocalSpeech()
+    loads = []
+
+    def create():
+        loads.append(1)
+        raise OSError("no model")
+
+    engine._create = create
+    monkeypatch.setattr(stt, "ENGINE", engine)
+    monkeypatch.setattr(stt, "_selected", stt.LOCAL)
+    return loads
+
+
+def test_a_load_failure_says_so_and_never_falls_back(monkeypatch, capsys):
+    loads = _broken_engine(monkeypatch)
+    for _ in range(2):
+        with pytest.raises(stt.LocalUnavailable):
+            stt.transcribe(_NoGoogle(), _stt_clip())
+    assert loads == [1] and stt.ENGINE.failed                # tried once
+    assert "OSError" in capsys.readouterr().out
+    api = Api.__new__(Api)
+    notes, said = [], []
+    api._notify_js = notes.append
+    api.speak = said.append
+    api._mic_lock = None                                     # the mic must not be touched
+    assert api._listen_once(ptt=True) is None
+    assert api._listen_once(timeout=10) is None
+    assert said == [stt.UNAVAILABLE_MESSAGE] and len(notes) == 1       # told once
+    assert "Switch to Google" in notes[0]
+    api.tts = SimpleNamespace(interrupt=lambda: None)
+    assert api.push_to_talk()["message"] == stt.UNAVAILABLE_MESSAGE
+
+
+def test_the_model_loads_once_for_concurrent_callers():
+    engine = stt.LocalSpeech()
+    loads, gate = [], threading.Event()
+
+    def create():
+        loads.append(1)
+        gate.wait(2)
+        return object()
+
+    engine._create = create
+    engine.preload()                                         # returns at once
+    waiter = threading.Thread(target=engine.load)
+    waiter.start()
+    gate.set()
+    waiter.join(2)
+    assert engine.load() and engine.ready and loads == [1]
+
+
+def test_the_engine_setting_saves_and_refuses_unknown_values(monkeypatch):
+    rows = {}
+    api = Api.__new__(Api)
+    api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d),
+                                 set_profile=rows.__setitem__)
+    started = []
+    api.start_speech_engine = lambda: started.append(stt.selected())
+    assert api._saved_speech_engine() == "local"             # the default
+    assert api.set_speech_engine("google")["engine"] == "google"
+    assert rows == {"speech_engine": "google"}
+    assert not api.set_speech_engine("azure")["success"] and stt.selected() == stt.GOOGLE
+    assert api.set_speech_engine("local")["success"] and started == ["google", "local"]
+    # The listening disclosure follows the engine.
+    api.wake_word_active = False
+    api._welcome_claps_only = lambda settings=None: False
+    assert api.get_wake_word_status()["disclosure"] == Api.LOCAL_WAKE_DISCLOSURE
+    stt.select("google")
+    assert api.get_wake_word_status()["disclosure"] == Api.WAKE_DISCLOSURE
+
+
+def test_name_hints_come_from_this_pcs_apps_and_saved_facts():
+    apps = [("Zorblat Studio", "zorblat.exe"), ("Uninstall Zorblat", "x"),
+            ("Quillby Help", "y"), ("Paint", "Microsoft.Paint_8wekyb!App"),
+            ("Frobnicate", "frob.exe"), ("A" * 60, "z")]
+    names = stt.name_hints(apps, used=["frobnicate"],
+                           fact_texts=["My friend Ysolde's dog is called Barkley.",
+                                       "I always use the dark theme on Monday"])
+    assert names == ["Ysolde", "Barkley", "Frobnicate", "Zorblat Studio", "Paint"]
+    many = [(f"App number {i}", "a") for i in range(400)]
+    assert len(", ".join(stt.name_hints(many))) <= stt.HINT_MAX_CHARS
+    assert stt.hint_prompt([]) is None
+
+
+@pytest.mark.parametrize("own", [None, "1"])
+def test_the_engine_starts_without_mkl_and_leaves_the_environment_alone(monkeypatch, own):
+    names = [name for name, _ in stt.MODEL_START_ENV]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    if own is not None:
+        monkeypatch.setenv("CT2_USE_MKL", own)            # the user's own value wins
+    seen = {}
+
+    def fake_import():
+        seen.update({name: os.environ.get(name) for name in names})   # before ctranslate2 loads
+        raise ImportError("stop here")
+
+    monkeypatch.setattr(stt, "_import_faster_whisper", fake_import)
+    monkeypatch.setattr(stt, "model_dir", lambda: "model")
+    assert not stt.LocalSpeech().load()
+    assert seen == {"OMP_WAIT_POLICY": "PASSIVE", "CT2_USE_MKL": own or "0"}
+    assert [os.environ.get(name) for name in names] == [None, own]     # nothing left behind
+
+
+def test_the_build_leaves_pyav_out():
+    spec = (Path(__file__).resolve().parents[1] / "MistAI.spec").read_text(encoding="utf-8")
+    excludes = spec[spec.index("excludes=["):spec.index("win_no_prefer_redirects")]
+    assert "'av'," in excludes
+
+
+# -- the real base.en model (skipped where it or faster-whisper is missing) ----
+
+# Title: the real engine, loaded once for the noise tests
+@pytest.fixture(scope="module")
+def real_engine():
+    pytest.importorskip("faster_whisper")
+    if stt.model_dir() is None:
+        pytest.skip("speech model not downloaded")
+    engine = stt.LocalSpeech()
+    assert engine.load(), engine.error
+    return engine
+
+
+# Title: generated sounds that hold no speech
+def _noise(kind, seconds, level):
+    import numpy as np
+
+    n = int(16000 * seconds)
+    rng = np.random.default_rng(7)
+    t = np.arange(n) / 16000
+    if kind == "silence":
+        out = np.zeros(n)
+    elif kind == "hiss":
+        out = rng.standard_normal(n) * level
+    elif kind == "rumble":
+        out = np.cumsum(rng.standard_normal(n))
+        out = (out - out.mean()) / np.abs(out).max() * level
+    elif kind == "hum":
+        out = np.sin(2 * np.pi * 120 * t) * level
+    elif kind == "chord":
+        out = sum(np.sin(2 * np.pi * f * t) for f in (220, 277, 330)) / 3 * level
+    else:                                                    # sharp knocks
+        out = np.zeros(n)
+        for k in range(2000, n - 400, 8000):
+            out[k:k + 320] = rng.standard_normal(320) * np.exp(-np.arange(320) / 60) * level
+    return out.astype(np.float32)
+
+
+@pytest.mark.parametrize("kind", ["silence", "hiss", "rumble", "hum", "chord", "knocks"])
+@pytest.mark.parametrize("seconds, level", [(0.5, 0.03), (2.0, 0.3), (6.0, 0.003)])
+def test_real_model_hears_nothing_in_noise(real_engine, kind, seconds, level):
+    for answer in (True, False):
+        with pytest.raises(sr.UnknownValueError):
+            real_engine.transcribe(_noise(kind, seconds, level), answer=answer,
+                                   prompt=stt.hint_prompt(["Yes", "Proceed"]))
+
+
+def test_real_model_noise_never_confirms(real_engine, monkeypatch):
+    monkeypatch.setattr(stt, "ENGINE", real_engine)
+    monkeypatch.setattr(stt, "_selected", stt.LOCAL)
+    data = (_noise("hiss", 3.0, 0.2) * 32767).astype("<i2").tobytes()
+    try:
+        heard = stt.transcribe(_NoGoogle(), sr.AudioData(data, 16000, 2), answer=True)
+    except sr.UnknownValueError:
+        heard = None
+    assert config.strict_confirmation(heard) != "yes"

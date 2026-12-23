@@ -4397,6 +4397,41 @@ def test_a_timeout_is_logged_with_its_route_and_stays_the_network_sentence(monke
     assert "[AgentLoop] Nova timed out" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("nova, expected", [
+    (["timeout"], ["Nova", "Flux"]),                        # no retry, no fallback URL
+    ([503, "timeout"], ["Nova", "Nova", "Flux"]),           # timed out on the retry
+    ([502], ["Nova", "Nova", "Nova fallback", "Flux"]),     # other 5xx: unchanged
+])
+def test_a_model_timeout_goes_straight_to_flux(monkeypatch, nova, expected):
+    names = {(_PH_PRIMARY, "gemini"): "Nova", (_PH_FALLBACK, "gemini"): "Nova fallback",
+             (_PH_PRIMARY, "mistral"): "Flux"}
+    api = _FakeApi()
+    api.api_manager = SimpleNamespace(get_headers=lambda: {},
+                                      get_api_url=lambda: _PH_PRIMARY,
+                                      get_fallback_url=lambda: _PH_FALLBACK)
+    calls = []
+
+    def post(url, json=None, **_k):
+        name = names[(url, json["model"])]
+        calls.append(name)
+        if name == "Flux":
+            return _Response(_PH_DONE)
+        item = nova.pop(0) if len(nova) > 1 else nova[0]
+        if item != "timeout":
+            return _Response("", status_code=item)
+        r = _Response("", status_code=502)
+        r.json = lambda: {"code": "provider_timeout"}
+        return r
+
+    monkeypatch.setattr("core.agent.requests.post", post)
+    monkeypatch.setattr("core.agent.time.sleep", lambda _s: None)
+    bind_confirmation(api)
+    loop = AgentLoop(api, None)
+    monkeypatch.setattr(loop, "_get_screen_context", lambda: "test screen")
+    assert loop._loop("do a test task", "gemini", "none", "text", None)["success"]
+    assert calls == expected
+
+
 def test_planner_llm_skips_a_benched_route_and_retries_a_5xx(monkeypatch, capsys):
     from core import planner as _p
 

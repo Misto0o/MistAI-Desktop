@@ -83,6 +83,9 @@ def main():
     # open_app's Start-apps list (Get-StartApps, ~3 s): read in the
     # background so startup does not wait and lookups take milliseconds.
     api.start_apps.preload()
+    # Settings > Speech "Speech engine": the on-PC model loads in the
+    # background, once (nothing to do when Google is chosen).
+    api.start_speech_engine()
     # Settings "Start Mist's browser early" (default off): MistAI's Firefox
     # starts in the background once the app has been idle a little while.
     api.prestart_browser_when_idle()

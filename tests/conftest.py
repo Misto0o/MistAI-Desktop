@@ -82,6 +82,22 @@ API_ORIGINALS = {}
 
 
 # ============================================================
+# SPEECH ENGINE ISOLATION
+# ============================================================
+# The voice tests fake recognize_google on their recognizers, so they run with
+# Google selected; the on-PC engine's tests select it themselves (and never
+# share a loaded or failed engine).
+
+# Title: each test starts on the Google engine with a fresh on-PC engine
+@pytest.fixture(autouse=True)
+def _speech_engine_isolated(monkeypatch):
+    from core import stt
+
+    monkeypatch.setattr(stt, "_selected", stt.GOOGLE)
+    monkeypatch.setattr(stt, "ENGINE", stt.LocalSpeech())
+
+
+# ============================================================
 # PROVIDER HEALTH ISOLATION
 # ============================================================
 # config.PROVIDERS remembers, for the session, which model routes rejected

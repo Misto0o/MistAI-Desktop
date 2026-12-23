@@ -1206,6 +1206,7 @@ SETTING_CONTROL_IDS = frozenset((
     "btn-wh-add-ok", "btn-wh-add-site", "btn-wh-add-vscode", "btn-wh-clear",
     "chk-wh-recap-notes", "chk-wh-recap-reminders", "chk-wh-recap-unfinished",
     "rng-voice-pitch", "rng-voice-rate", "sel-gender", "sel-signins-browser", "sel-speech",
+    "sel-stt",
     "sel-wh-open-apps", "sel-wh-preset", "sel-wh-sens", "sw-briefing", "sw-cap", "sw-orb",
     "sw-orb_panels", "sw-prestart", "sw-runlog", "sw-send", "sw-signins", "sw-typed-speech",
     "sw-wake", "sw-wh", "sw-wh-clap", "sw-wh-combo", "sw-wh-details", "sw-wh-launch",
@@ -1340,7 +1341,7 @@ SETTING_CATEGORY_OF = {
     "general": ("sel-gender", "btn-talk-change", "btn-talk-reset", "btn-talk-off", "sw-briefing",
                 "sw-send", "btn-forget-approvals"),
     "speech": ("sel-speech", "sw-typed-speech", "voice-search", "rng-voice-rate",
-               "rng-voice-pitch", "btn-voice-preview", "btn-voice-reset"),
+               "rng-voice-pitch", "btn-voice-preview", "btn-voice-reset", "sel-stt"),
     "screen": ("sw-orb", "sw-orb_panels", "sw-cap"),
     "memory": ("btn-add-facts", "btn-routines-clear", "btn-unfinished-forget", "btn-job-cancel",
                "btn-manage-facts", "btn-manage-reminders"),          # UI stage 3
@@ -1400,8 +1401,8 @@ def test_every_settings_row_has_a_short_label_and_a_one_line_hint():
     for hint in re.findall(r'<span class="set-hint"[^>]*>([^<]*)<', modal):
         assert len(hint) <= 80, hint
     # The privacy disclosure stays visible text, not a tooltip.
-    assert ('<span class="set-disclosure" id="wake-note">While listening, loud sounds are sent '
-            'to the speech service to detect the phrase.</span>') in modal
+    assert ('<span class="set-disclosure" id="wake-note">While listening, loud sounds are turned '
+            'into text on this PC to detect the phrase.</span>') in modal
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
@@ -2673,8 +2674,9 @@ def test_settings_page_has_the_welcome_home_controls():
 
 def test_wake_switch_has_the_privacy_disclosure_under_it():
     side = HTML[HTML.index('data-label="Listen for Welcome home'):HTML.index('id="sw-wake"')]
-    assert "While listening, loud sounds are sent to the speech service to detect the phrase." in side
-    assert Api.WAKE_DISCLOSURE in side
+    assert "While listening, loud sounds are turned into text on this PC to detect the phrase." in side
+    assert Api.LOCAL_WAKE_DISCLOSURE in side
+    assert "sent to the speech service" in Api.WAKE_DISCLOSURE
     assert "nothing is sent to the speech service" in Api.CLAP_ONLY_DISCLOSURE
 
 
