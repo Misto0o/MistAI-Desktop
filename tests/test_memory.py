@@ -2301,6 +2301,73 @@ def test_run_bounded_really_starts_in_the_given_folder(tmp_path):
     assert os.path.normcase(got.stdout.strip()) == os.path.normcase(str(tmp_path))
 
 
+@pytest.fixture
+def _rc_spare(monkeypatch):
+    """run_bounded with its own SpareShell, closed afterwards."""
+    spare = _rc_api.SpareShell()
+    monkeypatch.setattr(_rc_api, "spare_shell", spare)
+    yield spare
+    spare.close()
+
+
+def _rc_ps(command):
+    return _rc_api.POWERSHELL_ARGS + [command]
+
+
+@pytest.mark.parametrize("command,code,out", [
+    ("(Get-Location).Path; [Environment]::CurrentDirectory", 0, None),
+    ("Get-Item nope_xyz -ErrorAction SilentlyContinue", 1, ""),
+    ("'a'; exit 3", 3, "a"),
+    ("'one' # a comment at the end", 0, "one"),
+    ("if (", 1, ""),
+])
+def test_the_spare_shell_answers_like_a_new_one(_rc_spare, tmp_path, command, code, out):
+    _rc_spare.start()
+    waiting = _rc_spare._proc
+    got = _rc_api.run_bounded(_rc_ps(command), 30, cwd=str(tmp_path))
+    assert waiting.poll() == code == got.returncode       # the spare ran it
+    if out is None:
+        assert got.stdout.split() == [str(tmp_path)] * 2
+    else:
+        assert got.stdout.strip() == out
+
+
+def test_a_spare_runs_one_command_only_and_is_replaced(_rc_spare):
+    _rc_spare.start()
+    first = _rc_spare._proc
+    _rc_api.run_bounded(_rc_ps("$carried = 5"), 30)
+    second = _rc_spare._proc
+    assert second is not None and second.pid != first.pid
+    assert _rc_api.run_bounded(_rc_ps("\"[$carried]\""), 30).stdout.strip() == "[]"
+
+
+def test_an_unfinished_message_runs_nothing(_rc_spare, tmp_path):
+    marker = tmp_path / "ran.txt"
+    for message in ("", f"{tmp_path}\0New-Item '{marker}'"):       # no closing NUL
+        _rc_spare.start()
+        proc = _rc_spare._proc
+        proc.stdin.write(message.encode("utf-8"))
+        proc.stdin.close()
+        assert proc.wait(timeout=30) == 1
+    assert not marker.exists()
+
+
+def test_a_dead_spare_falls_back_to_a_normal_start(_rc_spare):
+    _rc_spare.start()
+    _rc_spare._proc.kill()
+    _rc_spare._proc.wait(timeout=10)
+    assert _rc_api.run_bounded(_rc_ps("'ok'"), 30).stdout.strip() == "ok"
+
+
+def test_the_spare_keeps_the_timeout_and_close_stops_the_unused_one(_rc_spare):
+    _rc_spare.start()
+    with pytest.raises(subprocess.TimeoutExpired):
+        _rc_api.run_bounded(_rc_ps("Start-Sleep 60"), 2)
+    left = _rc_spare._proc
+    _rc_spare.close()
+    assert left.poll() is not None and _rc_spare._proc is None
+
+
 def test_long_timeout_asks_first_and_the_card_states_it(tmp_path):
     reg = _rc_tools.ToolRegistry(":memory:")
     assert not reg.requires_confirmation("run_command", "Get-ChildItem")

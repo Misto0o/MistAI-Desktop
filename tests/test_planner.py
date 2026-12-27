@@ -2492,7 +2492,8 @@ def test_the_router_fixed_text_does_not_grow():
 
 
 def test_the_agents_fixed_system_prompt_keeps_its_length():
-    # The agent's empty system prompt is pinned at 16,538 (facts never enter
+    # The agent's empty system prompt is pinned at 16,566 (16,538 before
+    # rule 1 said to make text files with write_file; facts never enter
     # it: OWNERSHIP is dynamic and empty for this "none" task; 16,540 before
     # safety batch 2b1 named [in=folder] in run_command's menu line).
     api = SimpleNamespace(workspace=SimpleNamespace(context_block=lambda: ""),
@@ -2500,7 +2501,7 @@ def test_the_agents_fixed_system_prompt_keeps_its_length():
     text = AgentLoop(api, None)._build_system("none", {"open_apps": []}, "", "", [])
     text = re.sub(r"CURRENT DATE/TIME: [^\n]*",
                   "CURRENT DATE/TIME: Wednesday, September 30, 2026 at 12:00 PM", text)
-    assert len(text) == 16_538, len(text)
+    assert len(text) == 16_566, len(text)
 
 
 def test_the_local_fallback_keeps_its_fixed_reply_for_an_about_me_question(monkeypatch, capsys):
@@ -2516,3 +2517,86 @@ def test_the_local_fallback_keeps_its_fixed_reply_for_an_about_me_question(monke
                                             "Please say that again in a moment.")
     assert len(calls) == 2 and "green" not in reply
     assert "route=chat in 13.00s (local: conversation)" in capsys.readouterr().out
+
+
+# ============================================================
+# SHARED BACKEND CONNECTION (config)
+# ============================================================
+
+class _KeepAliveServer:
+    """A local HTTP/1.1 server that counts connections and sets a cookie."""
+
+    def __enter__(self):
+        import http.server
+        import threading
+
+        seen = self.seen = {"connections": 0, "cookies": []}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                seen["connections"] += 1
+                super().setup()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                seen["cookies"].append(self.headers.get("Cookie"))
+                self.send_response(200)
+                self.send_header("Set-Cookie", "a=b")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *_a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}/"
+        return self
+
+    def __exit__(self, *_a):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_backend_calls_share_one_connection_and_keep_no_cookies(monkeypatch):
+    import requests
+
+    from core import config
+
+    monkeypatch.setitem(config._SESSION, "session", None)
+    with _KeepAliveServer() as srv:
+        for _ in range(3):
+            assert config.backend_post(requests, srv.url, json={}, timeout=5).ok
+        assert srv.seen["connections"] == 1
+        assert srv.seen["cookies"] == [None, None, None]
+
+
+def test_an_idle_backend_connection_is_replaced(monkeypatch):
+    import requests
+
+    from core import config
+
+    monkeypatch.setitem(config._SESSION, "session", None)
+    with _KeepAliveServer() as srv:
+        config.backend_post(requests, srv.url, json={}, timeout=5)
+        config._SESSION["used"] -= config.SESSION_IDLE_S + 1
+        config.backend_post(requests, srv.url, json={}, timeout=5)
+        assert srv.seen["connections"] == 2
+
+
+def test_backend_post_uses_a_replaced_requests_post():
+    from types import SimpleNamespace
+
+    from core import config
+
+    fake = SimpleNamespace(post=lambda url, **kw: (url, kw))
+    assert config.backend_post(fake, "u", timeout=1) == ("u", {"timeout": 1})
+
+
+def test_the_shared_connection_keeps_tls_verification_on():
+    from core import config
+
+    assert config._backend_session().verify is True

@@ -766,7 +766,7 @@ def test_push_to_talk_button_and_states():
     assert "const r=await pywebview.api.push_to_talk();" in click
     assert "try{" in click and "}catch(e){" in click
     assert "showPttNote((r&&r.message)||" in click
-    assert "setMistStatus('listening','Waiting for mic...')" in js
+    assert "setMistStatus('notice','Waiting for mic...')" in js
     assert "setMistStatus('listening','Listening...')" in js
     assert "const PTT_NOTE_MS=3000,PTT_SAFETY_MS=45000;" in js
     # Notes go through setMistStatus, which writes textContent, never HTML.
@@ -810,8 +810,8 @@ def test_a_press_shows_waiting_then_listening_then_returns(tmp_path):
     # The click alone changes nothing: Python drives the states. (The fake DOM
     # does not parse the HTML, so the untouched status text reads "".)
     assert a[0]["calls"] == 1 and a[0]["text"] == "" and a[0]["ptt"] == []
-    assert _status(a[1]) == {"text": "Waiting for mic...", "cls": "mist-status listening",
-                             "ptt": ["active"], "orb": "listening"}
+    assert _status(a[1]) == {"text": "Waiting for mic...", "cls": "mist-status notice",
+                             "ptt": ["active"], "orb": "idle"}    # not listening yet
     assert _status(a[2]) == {"text": "Listening...", "cls": "mist-status listening",
                              "ptt": ["active"], "orb": "listening"}
     assert _status(a[3]) == READY

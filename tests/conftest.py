@@ -95,6 +95,20 @@ def _speech_engine_isolated(monkeypatch):
 
     monkeypatch.setattr(stt, "_selected", stt.GOOGLE)
     monkeypatch.setattr(stt, "ENGINE", stt.LocalSpeech())
+    monkeypatch.setattr(stt, "VOICE", stt.VoiceFinder())     # not loaded: loudness decides
+
+
+# ============================================================
+# NO SPARE POWERSHELL
+# ============================================================
+# A task keeps one PowerShell ready (core.api spare_shell). Tests start none;
+# its own tests make their own SpareShell.
+
+@pytest.fixture(autouse=True)
+def _no_spare_shell(monkeypatch):
+    api_mod = sys.modules.get("core.api")
+    if api_mod is not None:
+        monkeypatch.setattr(api_mod.spare_shell, "enabled", False)
 
 
 # ============================================================

@@ -78,6 +78,7 @@
 #   69. TESSERACT SETUP
 #   70. BACKEND SELECTION
 #   71. API ERROR REDACTION
+#   71b. SHARED BACKEND CONNECTION
 #   72. API ERROR WORDING
 #   73. BACKEND URL AND KEY
 #   74. CRASH LOG
@@ -100,6 +101,9 @@ import unicodedata
 import urllib.parse
 import json
 import time
+from http.cookiejar import DefaultCookiePolicy
+
+import requests
 
 
 # ============================================================
@@ -306,11 +310,30 @@ def chat_timeout():
 
 # Push-to-talk listening (Api._listen_once(ptt=True)), on its own recognizer;
 # every other listen keeps the shared recognizer's 1.0s pause and 15s limit.
-# A press may pause longer mid-sentence and talk longer. The noise threshold
-# measured on a press is reused for later presses until it is this old.
+# A press may pause longer mid-sentence and talk longer. MISTAI_CONFIRM_LISTEN's
+# "ptt" and "lead" may reuse a press's noise threshold until it is this old.
 PTT_PAUSE_THRESHOLD = 2.0
 PTT_PHRASE_TIME_LIMIT = 30
 PTT_THRESHOLD_MAX_AGE = 600
+
+# How a press tells speech from the room (core/stt.py PressRecognizer): the voice
+# detector looks at the last PTT_VOICE_WINDOW_S every PTT_VOICE_EVERY_S.
+PTT_VOICE_WINDOW_S = 2.5
+PTT_VOICE_EVERY_S = 0.25
+# Until the detector is loaded, loudness decides, from the recording itself: the level the quietest PTT_ROOM_SHARE of the last
+# PTT_ROOM_WINDOW_S stays under is the room (music included; speech has gaps), and
+# speech is PTT_SPEECH_RATIO times louder. A low share: over uneven music a clip
+# may run on (a second press ends it), but words are not cut off. Never under PTT_SPEECH_MIN. The first
+# PTT_SETTLE_S (a mic fading in) never counts as the room.
+PTT_ROOM_WINDOW_S = 4.0
+PTT_ROOM_SHARE = 0.05
+PTT_SPEECH_RATIO = 1.6
+PTT_SPEECH_MIN = 200
+PTT_SETTLE_S = 0.5
+# A microphone that has just opened may send nothing (Bluetooth: up to 2 s) and
+# then digital silence. It counts as live at its first sound, or after this
+# much digital silence (a muted microphone).
+PTT_LIVE_SILENCE_S = 0.5
 
 # Every listen (Api keep_whole_speech): a sound this long counts as speech.
 # The library's 0.3s drops short words such as "no".
@@ -1870,6 +1893,28 @@ def clear_untrusted(api):
         pass
 
 
+# Outside text carried over from earlier turns (Api._carried_outside, set when
+# a task starts): 2 = a recent answer came from a task that read outside text,
+# 1 = from an answer built on such a one, 0 = none. Used only for file writes
+# and opening local pages; it never flags the task, so commands and the rest
+# of the gate are judged as before.
+
+# Title: whether a file written now may hold outside text
+def write_untrusted(api):
+    """True when the current task has read outside text, or the recent
+    conversation the model sees holds an answer that came from it."""
+    try:
+        carried = int(getattr(api, "_carried_outside", 0) or 0)
+    except (TypeError, ValueError):
+        carried = 0
+    return task_untrusted(api) or carried > 0
+
+
+# Title: the outside level of an answer given now (2 read it, 1 built on it)
+def answer_outside_level(flagged, carried):
+    return 2 if flagged else 1 if carried >= 2 else 0
+
+
 def scrub_outbound_enabled():
     """MISTAI_SCRUB_OUTBOUND (default on), read at call time."""
     return env_flag("MISTAI_SCRUB_OUTBOUND", True)
@@ -2368,6 +2413,45 @@ def describe_api_error(response):
     if status == 429:
         return f"The service is busy right now ({reason}). Try again in a moment."
     return f"The service request failed ({reason})."
+
+
+# ============================================================
+# SHARED BACKEND CONNECTION
+# ============================================================
+# Router, planner and agent calls reuse one kept-open HTTPS connection instead
+# of a new TCP + TLS handshake per call (measured 2026-12-24: 106 -> 24 ms on
+# /api/status). TLS verification is requests' default, as before; no cookies
+# are kept. After SESSION_IDLE_S without a call the next one starts a new
+# connection, so a call never lands on one the server has just closed.
+SESSION_IDLE_S = 30.0
+_REAL_POST = requests.post
+_SESSION_LOCK = threading.Lock()
+_SESSION = {"session": None, "used": 0.0}
+
+
+def _backend_session(now=None):
+    now = time.monotonic() if now is None else now
+    with _SESSION_LOCK:
+        s = _SESSION["session"]
+        if s is None or now - _SESSION["used"] > SESSION_IDLE_S:
+            # The old one is dropped, not closed: another thread may be mid-call.
+            s = _SESSION["session"] = requests.Session()
+            s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+        _SESSION["used"] = now
+        return s
+
+
+# Title: POST to the backend on the shared connection
+def backend_post(caller, url, **kwargs):
+    """``caller`` is the calling module's ``requests``: when its post was
+    replaced (tests, the --stub fence) that one is used."""
+    if caller.post is not _REAL_POST:
+        return caller.post(url, **kwargs)
+    try:
+        return _backend_session().post(url, **kwargs)
+    finally:
+        with _SESSION_LOCK:
+            _SESSION["used"] = time.monotonic()     # idle time counts from the reply
 
 
 # ============================================================

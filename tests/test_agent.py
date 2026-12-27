@@ -2936,14 +2936,15 @@ STATES = {
 # routine menu line naming where steps come from (batch 1 follow-up, 3 chars shorter),
 # then for one remind_me <when|text> line replacing remind_me + schedule_reminder
 # (reminders fix, 8 chars shorter), then for run_command's menu line naming the
-# [in=folder] prefix (safety batch 2b1, 2 chars shorter).
+# [in=folder] prefix (safety batch 2b1, 2 chars shorter), then for open_url's menu
+# line naming local .html files (same length; its Firefox note is in the full entry).
 PROMPT_HASHES = {
-    "plain": "37486dbbcdc159d83f876766215cb627febc01237d8fa6ad65301c33f4208180",
-    "project": "a3a130a38d6080cada9329ada8f5912741e6b8ebe94bceaa03b3e93ac133ccc5",
-    "long-screen": "108a49b5f1e450cf2db3cbf125a93abe7cd752bd92fb5946b4f1331a4e72ec66",
-    "hints-and-conversation": "96af64ce4ee006da8dbde643e3ed67b6abf8313de5ae67acd817ce6df40d4e20",
+    "plain": "39a098a29790d37acaa1a5f9f2de86be583d3d551a740fba5c7c55ac82dfb54a",
+    "project": "b608089d17607cab0079a167b1c90e127d6f891316802e3a6079ceb77fae6cd1",
+    "long-screen": "87982099f0a4c04b6363f0d31e78a4ba7ae552bc91644e6e5eebbb2d9d0a8cd0",
+    "hints-and-conversation": "168c2809aa337140516ff6b0cffef28087718ab711050994957be2b18cb2f67f",
 }
-PLAIN_LENGTH = 16525            # 16,527 before run_command's [in=folder] menu line; 16,535 before remind_me <when|text> replaced remind_me + schedule_reminder; 16,538 before the routine line rewording; 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16553            # 16,525 before 'make text files with write_file'; 16,527 before run_command's [in=folder] menu line; 16,535 before remind_me <when|text> replaced remind_me + schedule_reminder; 16,538 before the routine line rewording; 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================

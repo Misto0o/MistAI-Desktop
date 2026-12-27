@@ -36,6 +36,7 @@ import hmac
 import json
 import math
 import os
+import pathlib
 import re
 import secrets
 import shutil
@@ -44,7 +45,9 @@ import sys
 import threading
 import time
 import urllib.parse
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from html import unescape as html_unescape
 from typing import Optional
 
 import psutil
@@ -99,6 +102,7 @@ from .config import (
     orb_panels_enabled,
     orb_pointer_enabled,
     PTT_PAUSE_THRESHOLD,
+    PTT_LIVE_SILENCE_S,
     PTT_PHRASE_TIME_LIMIT,
     SPEECH_PHRASE_THRESHOLD,
     CONFIRM_LEAD_IN_SECONDS,
@@ -154,6 +158,7 @@ from .memory import (Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_
                      FACT_MAX_CHARS, FACTS_PER_SAVE_MAX, _normalize_fact)
 from .screen import WindowWatch, CohereVision
 from .tools import (ToolRegistry, command_timeout, command_start_folder,
+                    is_active_page, local_file_path, local_page_problem,
                     RUN_COMMAND_MAX_TIMEOUT_S)
 from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
 from .tts import NeuralTTS, VoiceCatalog, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
@@ -279,21 +284,29 @@ class _StoppableStream:
     against the recognizer's current energy_threshold. close() passes
     through, so Microphone.__exit__ closes the real stream. on_level
     (optional) gets each chunk's normalized level (mic_level) and 0.0 when
-    the stream closes; it is never asked to do anything else."""
+    the stream closes; it is never asked to do anything else. on_live
+    (optional) is called once, when the microphone really delivers: at its
+    first sound, or after `silence_bytes` of digital silence. `stopped`: the
+    stop ended a read."""
 
-    def __init__(self, stream, stop, rec, sample_width, on_level=None):
+    def __init__(self, stream, stop, rec, sample_width, on_level=None,
+                 on_live=None, silence_bytes=0):
         import audioop
 
         self._stream, self._stop, self._rec = stream, stop, rec
         self._width, self._rms = sample_width, audioop.rms
         self._on_level = on_level
+        self._on_live, self._silence_left = on_live, silence_bytes
         self.speech = False
+        self.stopped = False
 
     def read(self, size):
         if self._stop.is_set():
+            self.stopped = True
             return b""
         buf = self._stream.read(size)
-        if buf and (not self.speech or self._on_level is not None):
+        if buf and (not self.speech or self._on_level is not None
+                    or self._on_live is not None):
             try:
                 rms = self._rms(buf, self._width)
             except Exception:
@@ -305,7 +318,17 @@ class _StoppableStream:
                     except Exception:
                         pass
                 self._report(mic_level(rms, self._width))
+            self._check_live(rms, len(buf))
         return buf
+
+    def _check_live(self, rms, size):
+        if self._on_live is None:
+            return
+        self._silence_left -= size
+        if rms == 0 and self._silence_left > 0:
+            return
+        on_live, self._on_live = self._on_live, None
+        on_live()
 
     def _report(self, level):
         if self._on_level is not None:
@@ -317,6 +340,46 @@ class _StoppableStream:
     def close(self):
         self._report(0.0)
         return self._stream.close()
+
+
+# ============================================================
+# MICROPHONE HANDOVER
+# ============================================================
+
+class _MicHandover:
+    """The Welcome home loop's open microphone, offered to a push-to-talk
+    press: closing it and opening it again would lose the first words. The
+    loop keeps _mic_lock (and closes the microphone) for the press."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._closed = False
+        self.wanted, self._answered, self._done = (threading.Event() for _ in range(3))
+        self._src = None
+
+    def take(self):
+        """The press: the open microphone, or None when the loop is already
+        done with it (then it is opened as usual). give_back() after use."""
+        with self._lock:
+            if self._closed:
+                return None
+            self.wanted.set()
+        self._answered.wait()
+        return self._src
+
+    def give_back(self):
+        self._done.set()
+
+    def finish(self, src=None):
+        """The loop, when it stops reading: hand ``src`` to a press that wants
+        it and wait until the press is done. No ``src``: nothing to hand over."""
+        with self._lock:
+            self._closed = True
+            wanted = self.wanted.is_set()
+        self._src = src if wanted else None
+        self._answered.set()
+        if self._src is not None:
+            self._done.wait()
 
 
 # ============================================================
@@ -412,14 +475,106 @@ def kill_process_tree(pid):
         return True
 
 
+# --- One PowerShell started ahead of time (speed only) ---
+# Starting powershell.exe costs about 0.9 s per run_command. While a task runs,
+# one spare is kept ready: it does nothing until a folder and a command are
+# written to its stdin, runs that one command and exits, like `powershell
+# -Command`, so nothing carries over between commands. Every gate has judged
+# the command before run_bounded is called; the text sent is unchanged. The
+# message ends with a NUL: without it (MistAI died, a cut write) the spare
+# exits and runs nothing. No spare ready, or a failed write = the normal start.
+
+POWERSHELL_ARGS = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+_SPARE_SCRIPT = (
+    "$__m=(New-Object IO.StreamReader([Console]::OpenStandardInput(),"
+    "(New-Object Text.UTF8Encoding $false))).ReadToEnd().Split([char]0);"
+    "if($__m.Length -ne 3 -or $__m[2] -ne ''){exit 1};"
+    "Set-Location -LiteralPath $__m[0];[Environment]::CurrentDirectory=$__m[0];"
+    ". ([scriptblock]::Create($__m[1]+[char]10+';exit [int](-not $?)'))"
+)
+
+
+class SpareShell:
+    """Holds at most one waiting PowerShell; every method is safe to call from
+    any thread and never raises."""
+
+    def __init__(self):
+        self.enabled = True
+        self._lock = threading.Lock()
+        self._proc = None
+        self._wanted = False
+
+    def start(self):
+        """A task began: keep one spare ready until close()."""
+        with self._lock:
+            self._wanted = self.enabled
+            self._fill()
+
+    def _fill(self):
+        if not self._wanted or (self._proc is not None and self._proc.poll() is None):
+            return
+        try:
+            self._proc = subprocess.Popen(
+                POWERSHELL_ARGS + [_SPARE_SCRIPT], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=os.path.expanduser("~"), creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception:
+            self._proc = None
+
+    def run(self, args, cwd):
+        """The process now running ``args``, or None (start it normally)."""
+        if list(args[:-1]) != POWERSHELL_ARGS or "\0" in args[-1]:
+            return None
+        with self._lock:
+            proc, self._proc = self._proc, None
+        if proc is None:
+            return None
+        try:
+            if proc.poll() is not None:
+                raise OSError("the spare has ended")
+            message = f"{cwd or os.getcwd()}\0{args[-1]}\0".encode("utf-8")
+            proc.stdin.write(message)
+            proc.stdin.close()
+        except Exception:
+            self._discard(proc)         # nothing ran: the message was not complete
+            return None
+        with self._lock:
+            self._fill()
+        return proc
+
+    @staticmethod
+    def _discard(proc):
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def close(self):
+        """The task ended: stop the unused spare (never a command)."""
+        with self._lock:
+            self._wanted = False
+            proc, self._proc = self._proc, None
+        if proc is not None:
+            self._discard(proc)
+
+
+spare_shell = SpareShell()
+
+
 def run_bounded(args, timeout, stop_event=None, cwd=None):
     """Run args (no stdin) for at most ``timeout`` seconds; see the section
     comment. Polls ``stop_event`` every COMMAND_POLL_S. ``cwd`` is the
     folder the process starts in (None = this process's own folder)."""
     import locale
 
-    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, cwd=cwd)
+    proc = spare_shell.run(args, cwd) or subprocess.Popen(
+        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
     chunks = {"out": [], "err": []}
 
     def _reader(stream, key):
@@ -2307,7 +2462,7 @@ class WelcomeHomeActionsMixin:
             return None
         hit = None
         try:
-            with self.microphone as src:
+            with self._wake_microphone() as src:
                 tap = self._clap_tap(src, detector, meter)
                 if tap is None:
                     return None
@@ -3336,11 +3491,12 @@ class InitiativeActionsMixin:
         typed requests on) speak the reply; the chat shape."""
         try:
             self.memory.add_conversation("user", message)
-            self.memory.add_conversation("assistant", reply)
+            self._add_answer(reply, 2)           # read from the screen
         except Exception:
             pass
         try:
             self._note_last_result(reply)
+            self._last_answer_outside = 2
         except Exception:
             pass
         if answer_speaks(self, input_mode):
@@ -4050,9 +4206,9 @@ class InitiativeActionsMixin:
         answer = str(context.get("answer") or "")
         items = [str(i) for i in (context.get("items") or [])]
         self._note_last_result(answer, items=items, untrusted=True)
+        self._last_answer_outside = 2
         try:
-            self.memory.add_conversation(
-                "assistant", RESEARCH_TURN_LABEL + config.redact_sites(answer)[:1500])
+            self._add_answer(RESEARCH_TURN_LABEL + config.redact_sites(answer)[:1500], 2)
         except Exception as e:
             print(f"[Research] result turn not saved ({type(e).__name__})")
 
@@ -4148,6 +4304,8 @@ def start_menu_name_problem(name):
         return "switch"
     if any(c in START_MENU_UNSAFE_CHARS for c in text):
         return "command-like"
+    if is_active_page(text):
+        return "page file"          # opened by open_url, which has the rules for it
     return ""
 
 
@@ -4313,6 +4471,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self._ptt_waiting = threading.Event()
         # Set by a second press during a push-to-talk listen: ends it early.
         self._ptt_stop = threading.Event()
+        # The press's mic really delivers sound (False while it still starts).
+        self._ptt_mic_live = False
         self._window = None
         stats = self.memory.get_stats()
         print(
@@ -5042,8 +5202,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
     # Title: load the on-PC model in the background
     def start_speech_engine(self):
-        """main(), and when the user picks the on-PC engine. Nothing to load
-        for Google."""
+        """main(), and when the user picks an engine. Google needs only the
+        voice detector, which presses use with both engines."""
+        stt.VOICE.preload()
         if stt.selected() == stt.LOCAL:
             stt.ENGINE.preload(on_failed=self._note_speech_unavailable)
 
@@ -5205,8 +5366,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     continue
                 try:
                     if self._wake_enabled.is_set():
-                        with self.microphone as src:
+                        before = rec.energy_threshold
+                        with self._wake_microphone() as src:
+                            talk = self._yield_to_talk(src, rec)
                             rec.adjust_for_ambient_noise(src, duration=1.0)
+                        if talk is not None and talk.stopped:
+                            rec.energy_threshold = before     # cut short: measure later
+                            continue
                         measured = rec.energy_threshold
                         rec.energy_threshold = cal.calibrated(measured, time.monotonic())
                         clamped = (f" (measured {measured:.0f}, clamped to band)"
@@ -5234,10 +5400,11 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 time.sleep(0.2)   # a conversation/ask_user listen owns the mic
                 continue
 
-            audio = tap = None
+            audio = tap = talk = None
             try:
                 if self._wake_enabled.is_set():
-                    with self.microphone as src:
+                    with self._wake_microphone() as src:
+                        talk = self._yield_to_talk(src, rec)
                         if detector is not None:
                             tap = self._clap_tap(src, detector, claps["meter"])
                         audio = rec.listen(src, timeout=2, phrase_time_limit=6)
@@ -5253,6 +5420,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             if tap is not None and tap.fired:
                 self._on_clap(tap.fired)
                 continue
+            if talk is not None and talk.stopped:
+                continue                # a press took the mic: the clip is dropped
             if tap is not None and audio is not None and tap.only_claps():
                 print("[Clap] clip not sent (clap-like sounds only)")
                 continue
@@ -5307,6 +5476,58 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 self._welcome_trigger("wake", welcome, heard_at=clip_end)
                 continue
             self._log_mic_compete(compete, text, "dropped (not the phrase)")
+
+    @contextmanager
+    def _wake_microphone(self):
+        """The microphone for the Welcome home loop (which holds _mic_lock). A
+        press that comes meanwhile gets it still open (_MicHandover)."""
+        offer = self._mic_handover = _MicHandover()
+        try:
+            with self.microphone as src:
+                stream = getattr(src, "stream", None)
+                yield src
+                if stream is not None and self._ptt_wants_mic():
+                    offer.wanted.wait(0.5)      # the press is just about to ask
+                    src.stream = stream         # without the loop's own wrappers
+                    offer.finish(src)
+        finally:
+            self._mic_handover = None
+            offer.finish()
+
+    @contextmanager
+    def _listen_microphone(self, ptt, diag=None):
+        """The microphone for one _listen_once: the Welcome home loop's open
+        one for a press, else opened under _mic_lock."""
+        offer = getattr(self, "_mic_handover", None) if ptt else None
+        src = offer.take() if offer is not None else None
+
+        def acquired():
+            self._voice_mark("mic_acquired")
+            if diag is not None:
+                diag["mic_wait"] = time.monotonic() - diag["t0"]
+
+        if src is not None:
+            acquired()
+            try:
+                yield src
+            finally:
+                offer.give_back()
+            return
+        with self._mic_lock:
+            acquired()
+            with self.microphone as src:
+                yield src
+
+    def _yield_to_talk(self, src, rec):
+        """Wrap the wake loop's open microphone so a push-to-talk press ends
+        its read within one chunk (it could hold the mic for 8 s while the
+        user already talked). The wrapper, or None without a stream."""
+        waiting, stream = getattr(self, "_ptt_waiting", None), getattr(src, "stream", None)
+        if waiting is None or stream is None:
+            return None
+        talk = src.stream = _StoppableStream(stream, waiting, rec,
+                                             getattr(src, "SAMPLE_WIDTH", 2))
+        return talk
 
     def _voice_start(self, label, t0=None):
         timer = getattr(self, "voice_timer", None)
@@ -5473,7 +5694,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                      profile=None):
         # Set before waiting for the mic, so the wake loop can log a clip it
         # transcribes meanwhile ([MicCompete]). on_listening (optional) is
-        # called once the mic is open, right before listening starts.
+        # called once the mic is open, right before listening starts; for
+        # push-to-talk, once the mic really delivers sound (a Bluetooth mic can
+        # take 2 s after opening).
         # ptt=True: push-to-talk's own recognizer and settings (see
         # _ptt_listen_setup); every other caller is unchanged.
         # stop_event (optional): once set, the listen ends within one chunk and
@@ -5497,90 +5720,97 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         if diag is not None and profile:
             diag["rec"] = profile
         try:
-            with self._mic_lock:
-                self._voice_mark("mic_acquired")
-                if diag is not None:
-                    diag["mic_wait"] = time.monotonic() - diag["t0"]
-                try:
-                    rec = (self._ptt_recognizer() if ptt
-                           else self._confirm_recognizer() if profile else self.recognizer)
-                    stream = None
-                    with self.microphone as src:
-                        if diag is not None:
-                            diag.update(since_tts=self._seconds_since_tts(),
-                                        thr0=rec.energy_threshold,
-                                        sr=getattr(src, "SAMPLE_RATE", None))
-                        if ptt:
-                            phrase_limit = self._ptt_listen_setup(rec, src)
-                            # After the adjustment, so a stop never skews the
-                            # stored noise threshold.
-                            if getattr(src, "stream", None) is not None:
-                                stream = src.stream = _StoppableStream(
-                                    src.stream, self._ptt_stop_event(), rec,
-                                    getattr(src, "SAMPLE_WIDTH", 2),
-                                    on_level=self._set_mic_level)
+            try:
+                rec = (self._ptt_recognizer() if ptt
+                       else self._confirm_recognizer() if profile else self.recognizer)
+                stream = None
+
+                def listening():
+                    self._voice_mark("listen_start")
+                    if on_listening is not None:
+                        try:
+                            on_listening()
+                        except Exception as e:
+                            print(f"[ListenOnce] on_listening failed ({type(e).__name__})")
+
+                with self._listen_microphone(ptt, diag) as src:
+                    if diag is not None:
+                        diag.update(since_tts=self._seconds_since_tts(),
+                                    thr0=rec.energy_threshold,
+                                    sr=getattr(src, "SAMPLE_RATE", None))
+                    if ptt:
+                        phrase_limit = self._ptt_listen_setup(rec, src)
+                        if getattr(src, "stream", None) is not None:
+                            width = getattr(src, "SAMPLE_WIDTH", 2)
+                            stream = src.stream = _StoppableStream(
+                                src.stream, self._ptt_stop_event(), rec, width,
+                                on_level=self._set_mic_level,
+                                on_live=self._ptt_live_callback(listening),
+                                silence_bytes=int(PTT_LIVE_SILENCE_S * width
+                                                  * getattr(src, "SAMPLE_RATE", 16000)))
+                    else:
+                        if profile:
+                            phrase_limit = self._confirm_listen_setup(rec, src, profile)
+                            if profile == "ptt":
+                                timeout = 10
                         else:
-                            if profile:
-                                phrase_limit = self._confirm_listen_setup(rec, src, profile)
-                                if profile == "ptt":
-                                    timeout = 10
-                            else:
-                                self.recognizer.pause_threshold = 1.0
-                                self.recognizer.non_speaking_duration = 0.5
-                                self.recognizer.adjust_for_ambient_noise(src, duration=0.3)
-                                phrase_limit = 15
-                            if (stop_event is not None
-                                    and getattr(src, "stream", None) is not None):
-                                src.stream = _StoppableStream(
-                                    src.stream, stop_event, rec,
-                                    getattr(src, "SAMPLE_WIDTH", 2),
-                                    on_level=self._set_mic_level)
+                            self.recognizer.pause_threshold = 1.0
+                            self.recognizer.non_speaking_duration = 0.5
+                            self.recognizer.adjust_for_ambient_noise(src, duration=0.3)
+                            phrase_limit = 15
+                        if (stop_event is not None
+                                and getattr(src, "stream", None) is not None):
+                            src.stream = _StoppableStream(
+                                src.stream, stop_event, rec,
+                                getattr(src, "SAMPLE_WIDTH", 2),
+                                on_level=self._set_mic_level)
+                    if diag is not None:
+                        diag["thr1"] = rec.energy_threshold
+                    if stream is None:      # else at the mic's first sound
+                        listening()
+                    audio = rec.listen(
+                        src, timeout=timeout, phrase_time_limit=phrase_limit
+                    )
+                    self._voice_mark("speech_end")
+                    if ptt:
+                        if not self._ptt_stop_event().is_set():   # measured to the end
+                            self._ptt_calibrated_at = time.monotonic()
                         if diag is not None:
                             diag["thr1"] = rec.energy_threshold
-                        self._voice_mark("listen_start")
-                        if on_listening is not None:
-                            try:
-                                on_listening()
-                            except Exception as e:
-                                print(f"[ListenOnce] on_listening failed ({type(e).__name__})")
-                        audio = rec.listen(
-                            src, timeout=timeout, phrase_time_limit=phrase_limit
-                        )
-                        self._voice_mark("speech_end")
-                        if isinstance(audio, sr.AudioData):
-                            self._note_audio_peak(audio, "clip")
-                        if diag is not None:
-                            diag["audio"] = audio
-                        if (stream is not None and self._ptt_stop_event().is_set()
-                                and not stream.speech):
-                            self._voice_mark("cancelled", end=True)
-                            if diag is not None:
-                                diag["result"] = "cancelled"
-                            return _PTT_CANCELLED
-                        if stop_event is not None and stop_event.is_set():
-                            self._voice_mark("stopped", end=True)
-                            if diag is not None:
-                                diag["result"] = "stopped"
-                            return None
-                        # Every listen but push-to-talk answers a question of
-                        # Mist's, which the on-PC engine judges more strictly.
-                        text = stt.transcribe(rec, audio, answer=not ptt,
-                                              hints=self._speech_hints)
-                        self._voice_mark("stt_done")
-                        if diag is not None:
-                            diag["result"] = "ok"
-                        return text
-                except Exception as e:
+                    if isinstance(audio, sr.AudioData):
+                        self._note_audio_peak(audio, "clip")
                     if diag is not None:
-                        diag["result"] = type(e).__name__
+                        diag["audio"] = audio
+                    if (stream is not None and self._ptt_stop_event().is_set()
+                            and not getattr(rec, "heard_speech", stream.speech)):
+                        self._voice_mark("cancelled", end=True)
+                        if diag is not None:
+                            diag["result"] = "cancelled"
+                        return _PTT_CANCELLED
                     if stop_event is not None and stop_event.is_set():
                         self._voice_mark("stopped", end=True)
+                        if diag is not None:
+                            diag["result"] = "stopped"
                         return None
-                    print(f"[ListenOnce] {log_error(e)}")
-                    self._voice_mark(f"listen_failed ({type(e).__name__})", end=True)
-                    if isinstance(e, stt.LocalUnavailable):
-                        self._note_speech_unavailable()
+                    # Every listen but push-to-talk answers a question of
+                    # Mist's, which the on-PC engine judges more strictly.
+                    text = stt.transcribe(rec, audio, answer=not ptt,
+                                          hints=self._speech_hints)
+                    self._voice_mark("stt_done")
+                    if diag is not None:
+                        diag["result"] = "ok"
+                    return text
+            except Exception as e:
+                if diag is not None:
+                    diag["result"] = type(e).__name__
+                if stop_event is not None and stop_event.is_set():
+                    self._voice_mark("stopped", end=True)
                     return None
+                print(f"[ListenOnce] {log_error(e)}")
+                self._voice_mark(f"listen_failed ({type(e).__name__})", end=True)
+                if isinstance(e, stt.LocalUnavailable):
+                    self._note_speech_unavailable()
+                return None
         finally:
             self._set_mic_level(0.0)          # the listen is over (or failed)
             if waiting is not None:
@@ -5640,10 +5870,11 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
     def _ptt_recognizer(self):
         """Push-to-talk's own recognizer (created on first use), so its
-        settings and noise threshold never touch the shared one."""
+        settings and noise threshold never touch the shared one. It keeps all
+        the audio of a press (stt.PressRecognizer)."""
         rec = getattr(self, "ptt_recognizer", None)
         if rec is None:
-            rec = self.ptt_recognizer = keep_whole_speech(sr.Recognizer())
+            rec = self.ptt_recognizer = keep_whole_speech(stt.PressRecognizer())
         return rec
 
     def _confirm_recognizer(self):
@@ -5688,20 +5919,25 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
     def _ptt_listen_setup(self, rec, src):
         """Settings for a push-to-talk listen, with the mic already open
-        (called under _mic_lock). The 0.3s noise adjustment runs on the first
-        press and again once the measured threshold is PTT_THRESHOLD_MAX_AGE
-        old; in between the threshold is reused. Returns the phrase limit."""
+        (called under _mic_lock). No noise adjustment: it would throw away
+        what is said meanwhile (stt.PressRecognizer judges the room from the
+        recording). Returns the phrase limit."""
         self._voice_mark("mic_open")          # mic_acquired -> mic_open: opening
         rec.pause_threshold = PTT_PAUSE_THRESHOLD
         rec.non_speaking_duration = 0.5
-        at = getattr(self, "_ptt_calibrated_at", None)
-        now = time.monotonic()
-        if at is not None and now - at < PTT_THRESHOLD_MAX_AGE:
-            print(f"[PushToTalk] Noise threshold reused ({now - at:.0f}s old)")
-        else:
-            rec.adjust_for_ambient_noise(src, duration=0.3)
-            self._ptt_calibrated_at = time.monotonic()
         return PTT_PHRASE_TIME_LIMIT
+
+    def _ptt_live_callback(self, listening):
+        """What the press's stream calls at the mic's first sound; a slow start
+        (a Bluetooth headset) is logged in seconds."""
+        opened = time.monotonic()
+
+        def live():
+            waited = time.monotonic() - opened
+            if waited >= 1.0:
+                print(f"[PushToTalk] The microphone took {waited:.1f}s to start")
+            listening()
+        return live
 
     def _voice_ask(self, cmd, gender):
         """One voice command through the normal flow (push-to-talk and the
@@ -5781,12 +6017,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         stop = self._ptt_stop_event()
         try:
             stop.clear()                          # a press never leaks into this turn
+            self._ptt_mic_live = False
             self._voice_start("ptt", t0=self.__dict__.pop("_ptt_press_t", None))
             self._voice_mark("turn_thread")
             self._ptt_waiting.set()               # the wake loop leaves the mic alone
             self._notify_js('handleListenState("waiting","")')
             self._voice_mark("page_waiting")
             def listening():
+                self._ptt_mic_live = True         # the orbs show listening now
                 self._notify_js('handleListenState("listening","")')
 
             heard = self._listen_once(timeout=6, on_listening=listening, ptt=True)
@@ -7000,8 +7238,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     return self.start_research(topic, message, input_mode=input_mode)
                 if reply:
                     self.memory.add_conversation("user", message)
-                    self.memory.add_conversation("assistant", reply)
+                    level = config.answer_outside_level(False, self._recent_outside())
+                    self._add_answer(reply, level)
                     self._note_last_result(reply)
+                    self._last_answer_outside = level
                     if answer_speaks(self, input_mode):
                         self.speak_answer(reply)
                     return {
@@ -7027,6 +7267,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     self._agent_generation += 1
                     my_gen = self._agent_generation
                     self._agent_task = message
+                    self._start_user_words(original_goal, said, resume_rec, continued)
                     self._agent_started_at = time.time()
                     self._reset_narration()
                     # "continue" keeps the original goal; any other task
@@ -7100,12 +7341,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 )
 
             def _on_done(result):
+                spare_shell.close()
                 result_holder.update(result)
                 _release()
                 self._restore_after_task(my_gen)
                 done_event.set()
 
             def _on_error(err):
+                spare_shell.close()
                 result_holder["success"] = False
                 result_holder["error"] = err
                 _release()
@@ -7116,6 +7359,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
             if input_mode == "voice":
                 heartbeat = self._start_heartbeat(my_gen)
+            spare_shell.start()
             if resume_rec:
                 self.agent.resume_project(
                     resume_rec,
@@ -7157,9 +7401,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 }
 
             speech = result_holder.get("speech", "")
+            level = config.answer_outside_level(
+                self.__dict__.pop("_task_was_outside", False),
+                getattr(self, "_carried_outside", 0))
             if speech:
-                self.memory.add_conversation("assistant", speech)
+                self._add_answer(speech, level)
             self._note_last_result(speech)
+            self._last_answer_outside = level
             if result_holder.get("success"):
                 self._forget_unfinished()                  # nothing left to continue
             # A confirmation answer that was a new request: it runs now, as
@@ -7332,6 +7580,42 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     # ------------------------------------------------------------
     # CONTEXT STORE: THE LAST ANSWER
     # ------------------------------------------------------------
+
+    # Title: store an answer with its outside level (config write_untrusted)
+    def _add_answer(self, text, level=0):
+        if level:
+            self.memory.add_conversation("assistant", text, outside=level)
+        else:
+            self.memory.add_conversation("assistant", text)
+
+    # Title: the highest outside level among the answers the model will see
+    def _recent_outside(self):
+        """The turns AgentLoop._recent_conversation_block may show (30 min)
+        and the context store's kept items; unreadable = 2 (it asks)."""
+        level = 0
+        store = self.__dict__.get("last_result")
+        if isinstance(store, LastResult) and store.items():
+            level = int(self.__dict__.get("_last_answer_outside", 0) or 0)
+        get = getattr(getattr(self, "memory", None), "recent_outside_level", None)
+        if callable(get):
+            try:
+                since = (datetime.now() - timedelta(minutes=30)).isoformat()
+                level = max(level, int(get(limit=6, since=since)))
+            except Exception:
+                return 2
+        return level
+
+    # Title: a task starts: the user's own words, and outside text carried in
+    def _start_user_words(self, goal, said, resume_rec=None, continued=None):
+        """_user_words is what the gate reads as "the user asked": the request
+        (a routine's own steps, a continued or resumed task's original goal)
+        and later ask_user answers. A continued or resumed task carries text
+        from its earlier run, so it counts as outside."""
+        words = [goal, said, getattr(resume_rec, "goal", "") if resume_rec else ""]
+        self._user_words = [w for w in dict.fromkeys(str(x or "").strip() for x in words) if w]
+        self._asked_file = None
+        self._task_was_outside = False
+        self._carried_outside = 2 if (resume_rec or continued) else self._recent_outside()
 
     def _note_last_result(self, answer, items=None, untrusted=False):
         """Keep the answer (and its items) in the shared context store
@@ -7691,6 +7975,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         win32gui.EnumWindows(callback, None)
         return matches
 
+    FOCUS_POLL_S = 0.01
+    FOCUS_STABLE = 10            # 0.1 s in front, so the keys that follow land there
+
     def _focus_hwnd(self, hwnd):
         """Bring a window to the front. Returns (ok, reason); reason says why
         Windows refused. pywin32's SetForegroundWindow RAISES when Windows
@@ -7704,8 +7991,21 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             except Exception:
                 return False
 
+        def wait_front(limit):
+            """Look every FOCUS_POLL_S, at most ``limit`` seconds; in front on
+            FOCUS_STABLE looks in a row counts (Windows can take it back)."""
+            seen = 0
+            for _ in range(round(limit / self.FOCUS_POLL_S)):
+                time.sleep(self.FOCUS_POLL_S)
+                seen = seen + 1 if in_front() else 0
+                if seen >= self.FOCUS_STABLE:
+                    return True
+            return in_front()
+
+        restored = False
         try:
             if win32gui.IsIconic(hwnd):
+                restored = True
                 win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE, only if minimized
         except Exception:
             pass
@@ -7713,14 +8013,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             win32gui.SetForegroundWindow(hwnd)
         except Exception:
             pass
-        time.sleep(0.6)
-        if in_front():
+        if restored:
+            time.sleep(0.6)             # the restore animation: the full wait
+        if in_front() if restored else wait_front(0.6):
             return True, ""
         # Share the foreground thread's input state, which Windows accepts
         # as permission to change the foreground.
         self._attach_and_focus(hwnd)
-        time.sleep(0.3)
-        if in_front():
+        if wait_front(0.3):
             return True, ""
         # A synthetic key press also grants the permission; retry once.
         try:
@@ -7728,8 +8028,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             win32gui.SetForegroundWindow(hwnd)
         except Exception:
             pass
-        time.sleep(0.4)
-        if in_front():
+        if wait_front(0.4):
             return True, ""
         return False, self._focus_refusal_reason()
 
@@ -8041,7 +8340,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self.last_result_text = (
                 "NOT OPENED: no app by that name was found (no window, App Paths or Start-apps "
                 "match), and the name looks like a command or path (it has one of \\ / : ; | "
-                "& > < \" or starts with -), so it was not typed into the Start menu. Use the "
+                "& > < \" or starts with -, or is a web page file: open_url), so it was not typed into the Start menu. Use the "
                 "app's name as Start lists it; use run_command for commands.")
             return False
         if not exe_path and not self._wait_for_app_window(app_lower, timeout=1.5):
@@ -8731,7 +9030,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 self.last_result_text = "patch_json needs format: path|||json object patch"
                 return False
             raw_path, raw_patch = param.split("|||", 1)
-            path = self._resolve_path_placeholders(raw_path)
+            path = self._write_file_path(raw_path)
             if not os.path.isfile(path):
                 self.last_result_text = f"patch_json requires an existing JSON file: {path}"
                 return False
@@ -8782,7 +9081,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 )
                 return False
             raw_path, find_text, replacement = pieces
-            path = self._resolve_path_placeholders(raw_path)
+            path = self._write_file_path(raw_path)
             if not os.path.isfile(path):
                 self.last_result_text = f"patch_file requires an existing file: {path}"
                 return False
@@ -8818,14 +9117,22 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self.last_result_text = f"patch_file failed: {e}"
             return False
 
+    # Title: the path a write lands on, read exactly as the write rules read it
+    def _write_file_path(self, raw):
+        """Placeholders, ~ and %VARS% expanded (tools.write_verdict judges the
+        same form, so the file judged is the file written)."""
+        return os.path.expandvars(os.path.expanduser(
+            self._resolve_path_placeholders(raw)))
+
     def _act_write_file(self, param):
         try:
             if "|||" not in param:
                 self.last_result_text = "write_file needs format: path|||content"
                 return False
             path, content = param.split("|||", 1)
-            path = self._resolve_path_placeholders(path)
-            if os.path.isfile(path) and not self.workspace.has_fresh_file_snapshot(path):
+            path = self._write_file_path(path)
+            exists = os.path.isfile(path)
+            if exists and not self.workspace.has_fresh_file_snapshot(path):
                 self.last_result_text = (
                     f"REFUSED: {path} already exists. Run inspect_file on it first; "
                     "a full write replaces all existing content. Use patch_json for "
@@ -8838,10 +9145,22 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             if "\\n" in content and "\n" not in content:
                 content = content.replace("\\n", "\n")
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
+            try:
+                # A new file is created exclusively: one that appeared since
+                # the check (or the user's question) is never replaced.
+                with open(path, "w" if exists else "x", encoding="utf-8") as f:
+                    f.write(content)
+            except FileExistsError:
+                self.last_result_text = (
+                    f"REFUSED: {path} appeared just now; nothing was replaced. Run inspect_file "
+                    "on it, or use another name.")
+                return False
             self.workspace.inspect_file(path)
-            self.last_result_text = f"Wrote {len(content)} chars to {path}"
+            self._note_page_written(path)
+            lines = len(content.splitlines())
+            self.last_result_text = (
+                f"Wrote {len(content)} chars, {lines} line{'' if lines == 1 else 's'}, "
+                f"{os.path.getsize(path)} bytes to {path}")
             return True
         except Exception as e:
             self.last_result_text = f"write_file failed: {e}"
@@ -9089,10 +9408,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
             time.sleep(0.2)
             if replace:
+                # No extra waits between these keys: an app reads them in the
+                # order sent, and pyautogui already pauses after each one.
                 pyautogui.hotkey("ctrl", "a")
-                time.sleep(0.05)
                 pyautogui.press("delete")
-                time.sleep(0.2)
             if by_keys:
                 if not clip.send_unicode(param):
                     self.last_result_text = "Keyboard fallback failed; text may be incomplete."
@@ -9127,7 +9446,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
     # -- Type check (click_handler TYPE CHECK) ---------------------------------
     TYPE_CHECK_WAIT_S = 1.5         # a big paste can take a moment to show up
-    TYPE_CHECK_POLL_S = 0.2
+    TYPE_CHECK_POLL_S = 0.05
 
     def _read_focused_text(self):
         """click_handler.read_focused_text, or None when there is no reader
@@ -10080,6 +10399,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     # function (handleListenState, ...), never arguments.
 
     NOTIFY_WAIT_S = 0.25        # the caller's wait for one page update
+    # Never waited for: the user may already be talking to the microphone.
+    NOTIFY_NO_WAIT = ('handleListenState("waiting"', 'handleListenState("listening"')
     NOTIFY_SLOW_S = 0.5         # a page update that took this long is logged
     NOTIFY_LOG_GAP_S = 10.0     # "page busy" lines at most this often
 
@@ -10090,6 +10411,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         try:
             self._js_sender().put((js, done))
         except Exception:
+            return
+        if js.startswith(self.NOTIFY_NO_WAIT):
             return
         if not done.wait(self.NOTIFY_WAIT_S):
             now = time.monotonic()
@@ -10214,13 +10537,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return []
         return found
 
-    def _confirm_url_shown(self, url, before):
+    def _confirm_url_shown(self, url, before, hints=None):
         """(state, hwnd, title): state 'front' (the window in front shows the
         page), 'raised' (found behind others and brought forward), 'behind'
         (found, could not be raised) or 'unconfirmed'. `before` is the
         (hwnd, title) in front before the launch; a title that did not
         change never counts, so a tab that was already showing does not."""
-        hints = self._url_title_hints(url)
+        hints = hints or self._url_title_hints(url)
         if not hints:
             return "unconfirmed", 0, ""
         before_titles = {t for _, t in self._titled_windows()}
@@ -10257,26 +10580,101 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             print(f"[URL] page list not added ({type(e).__name__})")
             return ""
 
+    # ------------------------------------------------------------
+    # LOCAL PAGES (tools LOCAL PAGES)
+    # ------------------------------------------------------------
+    # Content hashes of the web pages Mist wrote from the user's request alone
+    # (a task with no outside text, no such answer in the conversation), kept
+    # in user_profile "clean_pages". Any other page asks before it is opened.
+    CLEAN_PAGES_MAX = 100
+
+    def _clean_page_hashes(self):
+        try:
+            got = json.loads(self.memory.get_profile("clean_pages") or "[]")
+            return [str(h) for h in got] if isinstance(got, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _file_hash(path):
+        try:
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return ""
+
+    def _page_is_clean(self, path):
+        """True when the file's exact content was written by Mist from the
+        user's request alone (any later change makes it unknown)."""
+        digest = self._file_hash(path)
+        return bool(digest) and digest in self._clean_page_hashes()
+
+    def _note_page_written(self, path, was_clean=True):
+        """Remember a page just written, only when nothing in it can come
+        from outside. Never raises."""
+        try:
+            if not is_active_page(path) or not was_clean or config.write_untrusted(self):
+                return
+            digest = self._file_hash(path)
+            if digest:
+                kept = [h for h in self._clean_page_hashes() if h != digest] + [digest]
+                self.memory.set_profile("clean_pages", json.dumps(kept[-self.CLEAN_PAGES_MAX:]))
+        except Exception as e:
+            print(f"[LocalPage] not remembered ({type(e).__name__})")
+
+    def _local_page_problem(self, path):
+        return local_page_problem(path, self._work_folders())
+
+    @staticmethod
+    def _local_page_hints(path):
+        """What a window showing this file is titled: its <title>, its name."""
+        hints = [os.path.basename(path).lower()]
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                m = re.search(r"<title[^>]*>(.*?)</title>", f.read(65536), re.I | re.S)
+            title = " ".join(html_unescape(m.group(1)).lower().split())[:30] if m else ""
+            if len(title) >= 3:
+                hints.insert(0, title)
+        except OSError:
+            pass
+        return hints
+
     def open_url(self, url):
         url = str(url or "").strip()
         if not url:
             self.last_open_check = (None, "no url")
             self.last_result_text = "open_url needs a URL."
             return False
-        if not url.startswith("http"):
+        local = local_file_path(url, self._resolve_path_placeholders)
+        hints = None
+        if local:
+            problem = self._local_page_problem(local)
+            if problem:
+                print("[URL] local file not opened")
+                self.last_open_check = (None, "local file refused")
+                self.last_result_text = f"NOT OPENED: {local}: {problem}. Nothing was opened."
+                return False
+            local = os.path.realpath(local)
+            url = pathlib.Path(local).as_uri()
+            hints = self._local_page_hints(local)
+        elif not url.startswith("http"):
             url = "https://" + url
         try:
             fg, fg_title, _own = clip.foreground_for_reading()
         except Exception:
             fg, fg_title = 0, ""
         try:
-            subprocess.Popen(["explorer.exe", url])
+            if local:
+                os.startfile(local)          # the .html association: the user's browser
+            else:
+                subprocess.Popen(["explorer.exe", url])
         except Exception as e:
             print(f"[URL] Error: {e if verbose_logs() else type(e).__name__}")
             self.last_open_check = (None, "launch failed")
             return False
         try:
-            state, _hwnd, title = self._confirm_url_shown(url, (fg, fg_title))
+            state, _hwnd, title = self._confirm_url_shown(url, (fg, fg_title),
+                                                            **({"hints": hints} if hints else {}))
         except Exception as e:
             print(f"[URL] shown check failed: {type(e).__name__}")
             state, _hwnd, title = "unconfirmed", 0, ""

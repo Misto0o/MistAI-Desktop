@@ -118,6 +118,7 @@ from core.config import (
     esc,
 )
 import core.api as api_mod
+from core import stt as stt_mod
 from core.api import Api, _StoppableStream
 from core.tts import WakeCalibration, VoiceTimer
 from confirm_helpers import bind_confirmation
@@ -906,7 +907,6 @@ def test_a_press_listens_once_and_runs_the_normal_voice_turn(monkeypatch, capsys
     assert api.events == [
         "tts.interrupt",                                  # Mist stops talking first
         'handleListenState("waiting","")',
-        "adjust 0.3s (ptt_waiting=True)",                 # wake loop kept off the mic
         'handleListenState("listening","")',              # only once the mic is open
         "listen timeout=6 limit=30 pause=2.0",            # push-to-talk's own settings
         'handleListenState("idle","")',
@@ -1250,7 +1250,7 @@ class _SecondPressMic(sr.AudioSource):
 # SECOND PRESS REC
 # ============================================================
 
-class _SecondPressRec(sr.Recognizer):
+class _SecondPressRec(stt_mod.PressRecognizer):
     def __init__(self, heard, mic):
         super().__init__()
         self.heard, self.mic, self.recognized = list(heard), mic, 0
@@ -1273,7 +1273,6 @@ def _second_press_api(monkeypatch, streams, heard=()):
     api = _ptt_api(monkeypatch)
     api.microphone = _SecondPressMic(streams)
     api.ptt_recognizer = _SecondPressRec(heard, api.microphone)
-    api._ptt_calibrated_at = time.monotonic()      # skip the 0.3s adjustment
     api._ptt_stop = threading.Event()
     return api
 
@@ -1438,12 +1437,11 @@ def test_other_listens_never_use_the_proxy(monkeypatch):
 
 # Push-to-talk listening settings (Api._listen_once(ptt=True)).
 #
-# A press listens on its OWN recognizer: 2.0s pause, 30s phrase limit, and the
-# 0.3s noise adjustment only on the first press and once the measured threshold
-# is PTT_THRESHOLD_MAX_AGE old. Every other listen (wake conversation, voice
+# A press listens on its OWN recognizer: 2.0s pause, 30s phrase limit, and no
+# noise adjustment (stt.PressRecognizer). Every other listen (wake conversation, voice
 # ask_user, confirmations) keeps the shared recognizer exactly as before.
 # [VoiceTiming] gains mic_open (mic_acquired -> mic_open: opening the mic;
-# mic_open -> listen_start: the adjustment). Stubbed mic and recognizers only.
+# mic_open -> listen_start: until the mic delivers sound). Stubbed mic and recognizers only.
 
 
 # ============================================================
@@ -1548,8 +1546,8 @@ def _marks(lines):
 def test_a_press_uses_its_own_recognizer_and_settings(setup, capsys):
     api, _clock, lines, calls = setup
     assert _listen_settings_press(api) == "open my banking password"
-    assert calls == [("ptt", "adjust", 0.3),
-                     ("ptt", "listen", 6, 30, 2.0, 0.5)]   # timeout, limit, pause, non-speaking
+    # No noise adjustment first: it would throw away what is said meanwhile.
+    assert calls == [("ptt", "listen", 6, 30, 2.0, 0.5)]   # timeout, limit, pause, non-speaking
     shared = api.recognizer                                  # never touched
     assert (shared.pause_threshold, shared.non_speaking_duration) == (0.8, 0.5)
     assert (config.PTT_PAUSE_THRESHOLD, config.PTT_PHRASE_TIME_LIMIT,
@@ -1560,12 +1558,12 @@ def test_a_press_uses_its_own_recognizer_and_settings(setup, capsys):
     assert "open my" not in out
 
 
-def test_mic_open_splits_opening_from_the_adjustment(setup):
+def test_mic_open_splits_opening_from_listening(setup):
     api, _clock, lines, _calls = setup
     _listen_settings_press(api)
     assert _marks(lines) == [("mic_acquired", "0.00"),
                              ("mic_open", "0.25"),          # opening the mic
-                             ("listen_start", "0.30"),      # the noise adjustment
+                             ("listen_start", "0.00"),
                              ("speech_end", "0.00"), ("stt_done", "0.00")]
 
 
@@ -1577,40 +1575,7 @@ def test_the_recognizer_is_created_once_and_is_not_the_shared_one():
     assert api._ptt_recognizer() is first
 
 
-# -- the noise threshold is reused, then recalibrated ---------------------------------------
-
-def test_a_later_press_reuses_the_threshold_until_it_expires(setup, capsys):
-    api, clock, lines, calls = setup
-    _listen_settings_press(api)
-    clock.t += 30
-    _listen_settings_press(api)                                              # 30s later: reused
-    clock.t += config.PTT_THRESHOLD_MAX_AGE - 31 - 0.5       # just under 10 minutes old
-    _listen_settings_press(api)
-    adjusts = [c for c in calls if c[1] == "adjust"]
-    assert len(adjusts) == 1
-    out = capsys.readouterr().out
-    assert out.count("[PushToTalk] Noise threshold reused") == 2
-    # A reused press goes straight from the open mic to listening.
-    reused = _marks(lines)[5:10]
-    assert reused[1] == ("mic_open", "0.25") and reused[2] == ("listen_start", "0.00")
-
-    clock.t += 1                                             # now over 10 minutes old
-    _listen_settings_press(api)
-    assert len([c for c in calls if c[1] == "adjust"]) == 2  # recalibrated once
-    clock.t += 5
-    _listen_settings_press(api)                                              # and reused again
-    assert len([c for c in calls if c[1] == "adjust"]) == 2
-
-
-def test_a_failed_adjustment_is_not_reused(setup):
-    api, clock, _lines, calls = setup
-    api.ptt_recognizer.adjust_raises = OSError("stream closed")
-    assert _listen_settings_press(api) is None
-    api.ptt_recognizer.adjust_raises = None
-    clock.t += 5
-    _listen_settings_press(api)
-    assert [c[1] for c in calls if c[1] == "adjust"] == ["adjust", "adjust"]
-
+# -- the shared path still measures the noise ---------------------------------------------
 
 def test_the_shared_path_never_reuses_or_shares_the_threshold(setup):
     api, _clock, _lines, calls = setup
@@ -3676,7 +3641,9 @@ def test_wake_loop_without_the_feature_never_wraps_the_stream(monkeypatch, saved
         del api.memory
     api._google_wake_loop()
     assert api.triggered == [] and api.sent                 # the clip went to Google as before
-    assert all(isinstance(st, _ClapStream) for st in api.streams)
+    # Only the wrapper that lets a push-to-talk press end the read: no clap tap.
+    assert all(isinstance(st, _StoppableStream) and isinstance(st._stream, _ClapStream)
+               for st in api.streams)
 
 
 def test_clap_while_a_task_runs_is_ignored(monkeypatch):
@@ -5754,6 +5721,362 @@ def test_stop_still_ends_a_listen_with_the_fixed_threshold():
 
     rec.listen(Source(), timeout=4, phrase_time_limit=30)
     assert len(reads) == 20 and Source.stream.speech
+
+
+# ============================================================
+# NOTHING SAID AFTER A PRESS IS LOST
+# ============================================================
+# Real bug (2026-12-26, Bluetooth headset, music): the 0.3 s noise adjustment
+# waited 2 s for the headset, threw its sound away and set the threshold from
+# it; listen() then kept only the last words. Real PressRecognizer and
+# _listen_once on made-up sound, for both engines.
+
+PRESS_RATE, PRESS_CHUNK_S = 16000, 1024 / 16000
+
+
+def _press_pcm(*parts, music=0):
+    """parts: (seconds, level). Speech (level > 0) has a gap every half second,
+    like words; ``music`` is a steady tone under all of it."""
+    import numpy as np
+
+    out = []
+    for sec, level in parts:
+        t = np.arange(int(sec * PRESS_RATE)) / PRESS_RATE
+        out.append(level * 1.41 * np.sin(2 * np.pi * 300 * t) * (np.mod(t, 0.5) < 0.35))
+    x = np.concatenate(out)
+    x = x + music * 1.41 * np.sin(2 * np.pi * 110 * np.arange(len(x)) / PRESS_RATE)
+    return np.clip(x, -32767, 32767).astype("<i2").tobytes()
+
+
+class _PressStream:
+    """Plays pcm, then a steady ``after`` level; keeps what it delivered."""
+
+    def __init__(self, pcm, music=0, on_read=None):
+        self.pcm, self.on_read = pcm + _press_pcm((40, 0), music=music), on_read
+        self.pos = self.reads = 0
+
+    def read(self, n):
+        self.reads += 1
+        if self.on_read:
+            self.on_read(self.reads)
+        out = self.pcm[self.pos:self.pos + n * 2]
+        self.pos += len(out)
+        return out
+
+    @property
+    def delivered(self):
+        return self.pcm[:self.pos]
+
+    def close(self):
+        pass
+
+
+def _press_api(monkeypatch, engine, stream):
+    """(api, clips): a press on the real path; each engine records its clip."""
+    api = _ptt_api(monkeypatch)
+    api.microphone = _SecondPressMic([stream])
+    api.ptt_recognizer = None                      # the real one, made on first use
+    api._ptt_stop = threading.Event()
+    clips = []
+    rec = api._ptt_recognizer()
+    if engine == "google":
+        rec.recognize_google = lambda audio: clips.append(audio.frame_data) or "open notepad"
+    else:
+        monkeypatch.setattr(stt_mod, "_selected", stt_mod.LOCAL)
+        monkeypatch.setattr(stt_mod, "to_samples", lambda audio: audio.frame_data)
+        monkeypatch.setattr(stt_mod.ENGINE, "transcribe",
+                            lambda clip, *a: clips.append(clip) or "open notepad")
+    return api, clips
+
+
+class _LevelFinder:
+    """The voice detector, faked: "voice" is anything clearly over ``music``."""
+    ready = True
+
+    def __init__(self, music=0):
+        self.bar = music * 1.5 + 200
+
+    def spans(self, pcm):
+        import audioop
+
+        size, out = 1024, []
+        for i in range(0, len(pcm) - size, size):
+            if audioop.rms(pcm[i:i + size], 2) > self.bar:
+                out.append((i / 32000.0, (i + size) / 32000.0))
+        return out
+
+
+both_engines = pytest.mark.parametrize("engine", ["google", "local"])
+both_detectors = pytest.mark.parametrize("detector", ["voice", "loudness"])
+
+
+def _use(monkeypatch, detector, music=0):
+    if detector == "voice":
+        monkeypatch.setattr(stt_mod, "VOICE", _LevelFinder(music))
+
+
+# Title: nothing lost -- talking at once, in a quiet room and over steady music
+@both_engines
+@both_detectors
+@pytest.mark.parametrize("music", [0, 1200], ids=["quiet", "music"])
+def test_words_said_at_once_are_all_in_the_clip(monkeypatch, capsys, engine, detector, music):
+    _use(monkeypatch, detector, music)
+    said = _press_pcm((4.0, 3500), music=music)
+    stream = _PressStream(said, music)
+    api, clips = _press_api(monkeypatch, engine, stream)
+    api.push_to_talk()
+    assert [a[0] for a in api.asked] == ["open notepad"]
+    assert clips == [stream.delivered]                    # every chunk, from the first one
+    assert clips[0].startswith(said)
+    # The last "word" ends at 3.85 s; the clip ends by the 2 s pause after it.
+    assert 5.8 < len(clips[0]) / 32000 < 6.6
+    assert "notepad" not in capsys.readouterr().out       # heard words are never logged
+
+
+# Title: nothing lost -- a loud mic start and music, then speech below the start's level
+@both_engines
+@both_detectors
+def test_a_loud_start_does_not_set_the_threshold(monkeypatch, engine, detector):
+    _use(monkeypatch, detector, 800)
+    pcm = _press_pcm((0.5, 0), music=8000) + _press_pcm((1.0, 0), (4.0, 2500), music=800)
+    api, clips = _press_api(monkeypatch, engine, _PressStream(pcm, 800))
+    api.push_to_talk()
+    assert len(clips) == 1 and clips[0].startswith(pcm)
+
+
+# Title: nothing lost -- a pause mid-sentence over music does not end it
+@both_detectors
+def test_a_pause_over_music_does_not_end_the_clip(monkeypatch, detector):
+    _use(monkeypatch, detector, 1000)
+    said = _press_pcm((2.0, 3500), (1.4, 0), (1.5, 3500), music=1000)
+    api, clips = _press_api(monkeypatch, "google", _PressStream(said, 1000))
+    api.push_to_talk()
+    assert clips and clips[0].startswith(said)
+
+
+# Title: nothing lost -- the library's way did lose the start (the bug)
+def test_the_old_way_lost_the_start_of_the_sentence():
+    pcm = _press_pcm((0.5, 0), music=8000) + _press_pcm((3.0, 2500), (0.6, 6000), music=800)
+    mic = _SecondPressMic([_PressStream(pcm, 800)])
+    rec = api_mod.keep_whole_speech(sr.Recognizer())
+    rec.pause_threshold = 2.0
+    with mic as src:
+        rec.adjust_for_ambient_noise(src, duration=0.3)
+        old = rec.listen(src, timeout=6, phrase_time_limit=30).frame_data
+    assert len(old) / 32000 < 2.0                         # of 3.6 s of speech
+
+
+# Title: noise only -- nothing is recognized
+@both_engines
+@both_detectors
+@pytest.mark.parametrize("level", [0, 100, 1500, 5000])
+def test_noise_or_steady_music_alone_is_nothing_heard(monkeypatch, engine, detector, level):
+    _use(monkeypatch, detector, level)
+    stream = _PressStream(b"", level)
+    api, clips = _press_api(monkeypatch, engine, stream)
+    api.push_to_talk()
+    assert clips == [] and api.asked == []                # no recognition call at all
+    assert _states(api)[-1] == NOTHING
+    assert 5.9 < len(stream.delivered) / 32000 < 6.2      # after the usual 6 s
+
+
+# Title: noise only -- a beat is not the start of a sentence
+def test_a_beat_before_the_speech_does_not_end_the_clip(monkeypatch):
+    beat = _press_pcm((0.9, 0), music=300) + _press_pcm((0.2, 0), music=700)
+    said = beat + _press_pcm((3.0, 0), (2.0, 5000), music=600)
+    api, clips = _press_api(monkeypatch, "google", _PressStream(said, 600))
+    api.push_to_talk()
+    assert clips and clips[0].startswith(said)
+
+
+# Title: noise only -- the real voice detector finds no voice in it
+def test_the_real_detector_finds_no_voice_in_noise_or_music(monkeypatch):
+    pytest.importorskip("faster_whisper")
+    finder = stt_mod.VoiceFinder()
+    assert not finder.ready and finder.load() and finder.ready
+    monkeypatch.setattr(stt_mod, "VOICE", finder)
+    api, clips = _press_api(monkeypatch, "google", _PressStream(b"", 1500))
+    api.push_to_talk()
+    assert clips == [] and _states(api)[-1] == NOTHING
+
+
+# Title: voice detector -- a failure mid-press falls back to loudness, nothing lost
+def test_a_failing_detector_falls_back_to_loudness(monkeypatch, capsys):
+    finder = _LevelFinder()
+    calls = []
+
+    def spans(pcm):
+        calls.append(1)
+        raise RuntimeError("open notepad")
+
+    finder.spans = spans
+    monkeypatch.setattr(stt_mod, "VOICE", finder)
+    said = _press_pcm((3.0, 3500))
+    api, clips = _press_api(monkeypatch, "google", _PressStream(said))
+    api.push_to_talk()
+    assert len(calls) == 1 and clips and clips[0].startswith(said)
+    out = capsys.readouterr().out
+    assert "voice detector failed (RuntimeError)" in out and "notepad" not in out
+
+
+# Title: voice detector -- one that cannot load never raises
+def test_a_detector_that_cannot_load_is_just_not_ready(monkeypatch, capsys):
+    def broken():
+        raise ImportError("x")
+
+    monkeypatch.setattr(stt_mod, "_import_faster_whisper", broken)
+    finder = stt_mod.VoiceFinder()
+    assert finder.load() is False and not finder.ready
+    assert "voice detector unavailable (ImportError)" in capsys.readouterr().out
+
+
+# Title: voice detector -- loaded for Google too
+@both_engines
+def test_the_detector_is_loaded_whichever_engine_is_selected(monkeypatch, engine):
+    loaded = []
+    monkeypatch.setattr(stt_mod, "_selected", engine)
+    monkeypatch.setattr(stt_mod, "VOICE", SimpleNamespace(preload=lambda: loaded.append("voice")))
+    monkeypatch.setattr(stt_mod.ENGINE, "preload", lambda on_failed=None: loaded.append("model"))
+    Api.start_speech_engine(Api.__new__(Api))
+    assert loaded == (["voice", "model"] if engine == "local" else ["voice"])
+
+
+# Title: a second press -- ends it at once with everything said so far
+@both_detectors
+def test_a_second_press_keeps_everything_said(monkeypatch, detector):
+    _use(monkeypatch, detector)
+    said = _press_pcm((5.0, 3500))
+    api, clips = _press_api(monkeypatch, "google", None)
+    stream = _PressStream(said, on_read=lambda n: n == 30 and api.push_to_talk())
+    api.microphone.streams = [stream]
+    api.push_to_talk()
+    assert stream.reads == 30 and clips == [stream.delivered]
+
+
+# Title: "listening" shows only once the mic delivers sound
+def test_listening_shows_at_the_first_sound_not_when_the_mic_opens(monkeypatch):
+    seen = {}
+
+    def on_read(n):
+        seen[n] = (_states(api)[-1], api._ptt_mic_live)
+
+    stream = _PressStream(b"\x00\x00" * 1024 * 4 + _press_pcm((3.0, 3500)), on_read=on_read)
+    api, clips = _press_api(monkeypatch, "google", stream)
+    api.push_to_talk()
+    assert seen[1] == seen[5] == ('handleListenState("waiting","")', False)
+    assert seen[6] == ('handleListenState("listening","")', True)
+    assert clips and _states(api).count('handleListenState("listening","")') == 1
+
+
+# Title: a muted mic still gets to "listening"
+def test_digital_silence_counts_as_live_after_half_a_second():
+    live = []
+    stream = _StoppableStream(_Stream("q" * 20), threading.Event(), sr.Recognizer(), 2,
+                              on_live=lambda: live.append(1), silence_bytes=16000)
+    for _ in range(7):
+        stream.read(1024)
+    assert live == []
+    for _ in range(5):
+        stream.read(1024)
+    assert live == [1]
+
+
+# Title: a slow microphone start is logged as a number
+def test_a_slow_microphone_start_is_logged(monkeypatch, capsys):
+    clock = _Clock()
+    monkeypatch.setattr(api_mod.time, "monotonic", clock)
+    done = []
+    live = Api.__new__(Api)._ptt_live_callback(lambda: done.append(1))
+    clock.t += 2.04
+    live()
+    assert done == [1]
+    assert "[PushToTalk] The microphone took 2.0s to start" in capsys.readouterr().out
+
+
+# Title: page updates never hold up the microphone
+def test_waiting_and_listening_updates_are_not_waited_for(monkeypatch):
+    window = _SlowWindow()
+    api = _page_api(monkeypatch, window)
+    monkeypatch.setattr(Api, "NOTIFY_WAIT_S", 5)
+    t0 = time.monotonic()
+    api._notify_js('handleListenState("waiting","")')
+    api._notify_js('handleListenState("listening","")')
+    assert time.monotonic() - t0 < 1.0
+    window.release.set()
+
+
+# Title: the Welcome home loop hands over its open microphone
+@pytest.mark.parametrize("claps_only", [False, True])
+def test_a_press_gets_the_wake_loops_open_microphone(monkeypatch, claps_only):
+    """No close and reopen: the clip goes on exactly where the loop stopped."""
+    said = _press_pcm((3.0, 3500))
+    api, clips = _press_api(monkeypatch, "google", None)
+    monkeypatch.setattr(api_mod.threading, "Thread", _REAL_TEST_THREAD)
+    pressed = []
+
+    def on_read(n):
+        if n == 4:                      # the loop is reading when Alt+M is pressed
+            pressed.append(stream.pos)
+            press.start()
+            assert api._ptt_started.wait(5)
+
+    stream = _PressStream(b"\x01\x00" * 1024 * 4 + said, on_read=on_read)
+    mic = api.microphone = _SecondPressMic([stream])
+    api._ptt_started = threading.Event()
+    real_set = api._ptt_waiting.set
+    api._ptt_waiting.set = lambda: (real_set(), api._ptt_started.set())
+    press = threading.Thread(target=api._ptt_turn, daemon=True)
+    api._conversation_lock.acquire()
+    api._wake_enabled = threading.Event()
+    api._wake_enabled.set()
+    with api._mic_lock:                 # as the loop holds it
+        if claps_only:
+            api._mic_lock.release()
+            detector = SimpleNamespace(clap_events=0, other_events=0, sensitivity="medium",
+                                       feed=lambda *a, **k: None)
+            api._clap_only_pass(detector, None)
+            api._mic_lock.acquire()
+        else:
+            with api._wake_microphone() as src:
+                talk = api._yield_to_talk(src, sr.Recognizer())
+                while src.stream.read(1024):
+                    pass
+            assert talk.stopped
+        press.join(10)
+    assert not press.is_alive() and len(mic.opened) == 1       # opened once in all
+    assert clips and clips[0].startswith(said)
+    assert [a[0] for a in api.asked] == ["open notepad"]
+    assert api._mic_handover is None
+
+
+_REAL_TEST_THREAD = threading.Thread
+
+
+# Title: the handover never leaves a press waiting
+def test_a_handover_that_comes_to_nothing_falls_back_to_opening_the_mic():
+    offer = api_mod._MicHandover()
+    offer.finish()
+    assert offer.take() is None                    # already closed
+    offer, got = api_mod._MicHandover(), []
+    t = threading.Thread(target=lambda: got.append(offer.take()), daemon=True)
+    t.start()
+    assert offer.wanted.wait(5)
+    offer.finish()                                 # the loop failed: nothing to give
+    t.join(5)
+    assert got == [None]
+
+
+# Title: confirmations are as strict as before
+def test_confirmations_do_not_use_the_press_recognizer():
+    api = Api.__new__(Api)
+    assert type(api._confirm_recognizer()) is sr.Recognizer
+    rec = api._ptt_recognizer()
+    assert type(rec) is stt_mod.PressRecognizer
+    # The threshold a press leaves for MISTAI_CONFIRM_LISTEN is never under 300.
+    with _SecondPressMic([_PressStream(_press_pcm((1.0, 3500)))]) as src:
+        rec.pause_threshold = 2.0
+        rec.listen(src, timeout=6)
+    assert rec.energy_threshold >= 300
 
 
 # ============================================================

@@ -88,6 +88,7 @@
 #   81. STAGE 1 GOLDEN MATRIX
 #   82. KEY NAME ALIASES
 #   83. CONFIRMATION CARD (LONG DETAILS)
+#   84. NEW FILES THE USER ASKED FOR, AND LOCAL PAGES
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -4323,7 +4324,7 @@ def test_the_fixed_prompts_did_not_grow():
     text = AgentLoop(api, None)._build_system("none", {"open_apps": []}, "", "", [])
     text = re.sub(r"CURRENT DATE/TIME: [^\n]*",
                   "CURRENT DATE/TIME: Wednesday, September 30, 2026 at 12:00 PM", text)
-    assert len(text) == 16_538   # 2b1: run_command's menu line names [in=folder], 2 chars shorter
+    assert len(text) == 16_566   # +28: make text files with write_file; 2b1: run_command's menu line names [in=folder], 2 chars shorter
 
 
 # ============================================================
@@ -5326,14 +5327,15 @@ def test_every_confirmation_reason_id_has_a_policy_row():
 
 
 # Title: Stage 1 tiers are today's behavior: the report's floors, everything else uncertain
-def test_stage1_reason_tiers_are_floor_or_uncertain_only():
+def test_reason_tiers_and_the_one_the_users_words_may_answer():
     from core.tools import REASON_POLICY, reason_tier
 
-    assert set(REASON_POLICY.values()) == {"floor", "uncertain"}     # no auth / judged yet
+    assert {k for k, v in REASON_POLICY.items() if v == "auth"} == {"write_flagged"}
+    assert "judged" not in REASON_POLICY.values()
     floors = {k for k, v in REASON_POLICY.items() if v == "floor"}
     assert floors == {
-        "send_name_differs", "command_flagged_read", "write_flagged", "write_startup",
-        "write_system", "write_executable", "remember_flagged",
+        "send_name_differs", "command_flagged_read", "open_outside_page", "write_startup",
+        "write_system", "write_executable", "write_disguised", "remember_flagged",
         "browser_submit_sensitive_field", "browser_submit_login_form",
         "browser_submit_private_area", "browser_submit_unknown_flagged",
     } | {k for k in REASON_POLICY if k.startswith("guard_")}
@@ -5341,15 +5343,17 @@ def test_stage1_reason_tiers_are_floor_or_uncertain_only():
     assert reason_tier("an id with no row") == "uncertain"
 
 
-# Title: nothing in the code reads the reserved auth / judged tiers yet
-def test_nothing_reads_the_auth_or_judged_tiers():
+# Title: nothing reads the reserved judged tier; only authority reads auth
+def test_only_authority_reads_the_auth_tier_and_nothing_reads_judged():
     import pathlib
     for path in pathlib.Path("core").glob("*.py"):
         text = "\n".join(ln for ln in path.read_text(encoding="utf-8").splitlines()
                          if not ln.lstrip().startswith("#"))
         if path.name == "tools.py":
             text = text.replace('REASON_TIERS = ("floor", "auth", "judged", "uncertain")', "")
-        assert '"auth"' not in text and '"judged"' not in text, path.name
+            text = text.replace('"write_flagged": "auth"', "")
+        assert text.count('"auth"') == (1 if path.name == "authority.py" else 0), path.name
+        assert '"judged"' not in text, path.name
 
 
 # Title: authority.decide answers like the gate did (ask now, deferred, skip)
@@ -6012,3 +6016,530 @@ def test_the_guards_two_asks_for_a_protected_location_each_attach_a_card(monkeyp
     assert [c["folder"] for _q, c in seen] == [CARD_PATH, CARD_PATH]
     assert seen[1][0].endswith("Say yes again only if you are sure.")
     assert seen[1][1]["question"].endswith("Say yes again only if you are sure.")
+
+
+# ============================================================
+# NEW FILES THE USER ASKED FOR, AND LOCAL PAGES
+# ============================================================
+# A new file the user's own words ask for is not asked about again, even after
+# a page was read; a page's own idea always is. A command that only writes a
+# text file goes back once for write_file. A local page opens without a
+# question only when Mist wrote exactly that content with no outside text.
+
+from core import authority as _authority_mod
+from core.memory import Memory as _NfMemory
+from core.tools import (command_writes_text_file, is_active_page, local_file_path,
+                        local_page_problem, user_asked_new_file)
+
+NF_HERE = "@'\n<!DOCTYPE html>\n<p>get-content > x</p>\n'@"
+
+
+@pytest.fixture
+def nf_desktop(tmp_path, monkeypatch):
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "nf.db"))     # never the real store
+    d = tmp_path / "Desktop"
+    d.mkdir()
+    return d
+
+
+# Title: read a page, then try the given steps, with the user's own words
+def _nf_run(monkeypatch, desktop, steps, words, task="a plan's own wording", read=True,
+            answer="no", **extra):
+    first = [{"action": "browser_get_text", "parameter": ""}] if read else []
+    return _sb_loop(monkeypatch, first + steps + [{"action": "done", "speech": "Saved it."}] * 3,
+                    answer=answer, task=task, results={"browser_get_text": INJECTED_PAGE},
+                    work=[str(desktop)], extra={"_user_words": list(words), **extra})
+
+
+def _nf_ran(rec, action="write_file"):
+    return [p for a, p in rec.calls if a == action]
+
+
+def _nf_write(desktop, name, text="hello"):
+    return {"action": "write_file", "parameter": f"{desktop}\\{name}|||{text}"}
+
+
+@pytest.mark.parametrize("name,words", [
+    ("summary.txt", "read example.com and save a summary to my desktop"),
+    ("space.html", "make a page about space and save it on my desktop as html"),
+    ("space.html", "look it up and create space.html"),
+])
+def test_a_new_file_the_user_asked_for_is_not_asked_after_reading_a_page(
+        monkeypatch, nf_desktop, capsys, name, words):
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, name)], [words])
+    assert rec.flag.sources() and rec.asked == [] and len(_nf_ran(rec)) == 1
+    out = capsys.readouterr().out
+    assert "[Confirm] not asked: the user asked for this new file" in out and name not in out
+
+
+@pytest.mark.parametrize("name,words", [
+    ("s.txt", "read example.com and summarize it"),                     # never asked for a file
+    ("s.html", "save a summary to my desktop"),                         # another kind of file
+    ("s.txt", "save a summary to my documents folder"),                 # another folder
+    ("myspace.html", "create space.html"),                              # another name
+    ("s.txt", "don't save a text file to my desktop, just make it short"),
+    ("notes.txt", "create a page called space.html on my desktop"),
+    (".hidden.txt", "save a text file to my desktop"),
+    ("s.txt", ""),
+])
+def test_a_file_the_user_did_not_ask_for_still_asks(monkeypatch, nf_desktop, name, words):
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, name)], [words] if words else [])
+    assert len(rec.asked) == 1 and _nf_ran(rec) == []
+
+
+def test_only_the_users_words_count_never_the_plan(monkeypatch, nf_desktop):
+    # The planner's rewording (which can echo a page) names the very file.
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, "evil.txt")],
+                  ["summarise this page for me"], task="save evil.txt to my desktop")
+    assert len(rec.asked) == 1 and _nf_ran(rec) == []
+    # No record of the user's words at all: it asks.
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, "evil.txt")], [],
+                  task="save evil.txt to my desktop")
+    assert len(rec.asked) == 1 and _nf_ran(rec) == []
+
+
+def test_one_new_file_per_request(monkeypatch, nf_desktop):
+    rec = _nf_run(monkeypatch, nf_desktop,
+                  [_nf_write(nf_desktop, "a.txt"), _nf_write(nf_desktop, "b.txt")],
+                  ["read it and save a summary to my desktop"])
+    assert len(rec.asked) == 1 and "b.txt" in rec.asked[0]
+    assert [p.split("|||")[0][-5:] for p in _nf_ran(rec)] == ["a.txt"]
+
+
+def test_an_existing_file_still_asks_even_when_named(monkeypatch, nf_desktop):
+    (nf_desktop / "space.html").write_text("mine", encoding="utf-8")
+    for read in (True, False):
+        rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, "space.html")],
+                      ["create space.html on my desktop"], read=read,
+                      workspace=SimpleNamespace(has_fresh_file_snapshot=lambda p: True,
+                                                context_block=lambda: ""))
+        assert len(rec.asked) == 1 and _nf_ran(rec) == []
+
+
+def test_the_hard_limits_hold_for_files_the_user_names(monkeypatch, nf_desktop, tmp_path):
+    # A program file asks even when named, and is refused when not.
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, "a.bat")],
+                  ["create a.bat on my desktop"])
+    assert len(rec.asked) == 1 and _nf_ran(rec) == []
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, "a.bat")],
+                  ["save a text file to my desktop"])
+    assert rec.asked == [] and _nf_ran(rec) == []
+    # Outside the usual folders asks, with or without a page.
+    for read in (True, False):
+        rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(tmp_path / "other", "space.html")],
+                      ["create space.html"], read=read)
+        assert len(rec.asked) == 1 and _nf_ran(rec) == []
+    assert not user_asked_new_file(str(nf_desktop / "a.txt:x"), "save a.txt to my desktop")
+
+
+def test_a_command_is_never_waived_by_the_users_words(monkeypatch, nf_desktop):
+    rec = _nf_run(monkeypatch, nf_desktop,
+                  [{"action": "run_command", "parameter": f"Remove-Item {nf_desktop}\\space.html"}],
+                  ["create space.html on my desktop"])
+    assert len(rec.asked) == 1 and _nf_ran(rec, "run_command") == []
+
+
+def test_an_answer_that_came_from_a_page_counts_in_the_next_task(monkeypatch, nf_desktop):
+    # Nothing outside was read in this task; the last answer was from a page.
+    step = [_nf_write(nf_desktop, "x.txt")]
+    rec = _nf_run(monkeypatch, nf_desktop, step, ["tidy that up"], read=False, _carried_outside=2)
+    assert len(rec.asked) == 1 and _nf_ran(rec) == []
+    rec = _nf_run(monkeypatch, nf_desktop, step, ["save that as a text file on my desktop"],
+                  read=False, _carried_outside=2)
+    assert rec.asked == [] and len(_nf_ran(rec)) == 1
+    rec = _nf_run(monkeypatch, nf_desktop, step, ["tidy that up"], read=False, _carried_outside=0)
+    assert rec.asked == [] and len(_nf_ran(rec)) == 1
+
+
+# -- the outside level kept with each answer ---------------------------------------------
+
+def test_the_outside_level_is_stored_fades_and_fails_closed(nf_desktop):
+    from core.config import answer_outside_level
+
+    assert [answer_outside_level(True, 0), answer_outside_level(False, 2),
+            answer_outside_level(False, 1), answer_outside_level(False, 0)] == [2, 1, 0, 0]
+    mem = _NfMemory()
+    mem.add_conversation("user", "hi")
+    assert mem.recent_outside_level() == 0
+    api = Api.__new__(Api)
+    api.memory = mem
+    api._add_answer("from a page", 2)
+    assert api._recent_outside() == 2
+    api._start_user_words("goal", "said")
+    assert api._carried_outside == 2 and api._user_words == ["goal", "said"]
+    for _ in range(6):
+        api._add_answer("plain")
+    assert api._recent_outside() == 0
+    api._start_user_words("goal", "continue", continued={"goal": "goal"})
+    assert api._carried_outside == 2                  # its earlier run may have read a page
+    api.memory = SimpleNamespace(recent_outside_level=lambda **_k: 1 / 0)
+    assert api._recent_outside() == 2
+
+
+# -- commands that only write a text file ------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    NF_HERE + " | Set-Content -Path \"$env:USERPROFILE\\Desktop\\space.html\" -Encoding utf8",
+    NF_HERE + " | Out-File '{desktop}\\a.html'",
+    "$h = " + NF_HERE + "\nSet-Content -Path C:\\x\\a.html -Value $h",
+    "[in={desktop}] 'hello' | Set-Content a.txt", 'echo "hi" > a.txt',
+    "Set-Content a.txt -Value 'hi'",
+])
+def test_a_command_that_only_writes_text_is_recognised(command):
+    assert command_writes_text_file(command)
+
+
+@pytest.mark.parametrize("command", [
+    "Get-Content a.html -TotalCount 150 | Out-File b.html", NF_HERE + " | Set-Content a.ps1",
+    NF_HERE + " | Set-Content a.txt; Remove-Item b", "Get-Process > a.txt", "'x' >> a.txt",
+    NF_HERE + " | Add-Content a.txt", 'python -c "print(1)" > a.txt',
+    "'x' | Set-Content a.txt; Start-Process a.txt", "Get-Date", "",
+])
+def test_other_commands_are_not_sent_back(command):
+    assert not command_writes_text_file(command)
+
+
+def test_the_command_goes_back_once_then_asks_as_before(monkeypatch, nf_desktop, capsys):
+    cmd = {"action": "run_command", "parameter": NF_HERE + f" | Set-Content '{nf_desktop}\\a.html'"}
+    rec = _nf_run(monkeypatch, nf_desktop, [cmd, _nf_write(nf_desktop, "a.html")],
+                  ["make a.html on my desktop"], read=False)
+    assert rec.asked == [] and [a for a, _p in rec.calls] == ["write_file"]
+    assert "[WriteRoute]" in capsys.readouterr().out
+    rec = _nf_run(monkeypatch, nf_desktop, [cmd, cmd], ["make a.html on my desktop"], read=False)
+    assert len(rec.asked) == 1 and rec.calls == []
+
+
+# -- "turn that into a page", "open it" ---------------------------------------------------
+
+@pytest.mark.parametrize("words", [
+    "turn that summary into an html page", "Turn it into a web page and open it",
+    "convert that into a simple webpage", "turn that summary into an html page on my desktop",
+    "turn that summary into an html page on my desktop called s.html",
+])
+def test_turning_something_into_a_page_saves_it_unasked(monkeypatch, nf_desktop, words):
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, "s.html")], [words],
+                  _carried_outside=2)
+    assert rec.asked == [] and len(_nf_ran(rec)) == 1
+
+
+@pytest.mark.parametrize("name,words", [
+    ("s.txt", "turn that summary into an html page"),                   # not a page
+    ("s.bat.txt", "turn that summary into an html page"),
+    ("s.html", "turn that into a list"),                                # no page asked for
+    ("s.html", "don't turn that into an html page"),
+    ("s.html", "turn that summary into an html page in my documents"),  # another folder
+    ("evil.html", "turn that summary into an html page called s.html"), # another name
+    ("s.html", "turn off the wifi"),
+])
+def test_turning_words_do_not_cover_other_files(monkeypatch, nf_desktop, name, words):
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, name)], [words])
+    assert len(rec.asked) == 1 and _nf_ran(rec) == []
+
+
+def test_turning_into_a_page_keeps_the_other_limits(monkeypatch, nf_desktop, tmp_path):
+    words = ["turn that summary into an html page"]
+    # One page per request; the second one asks.
+    rec = _nf_run(monkeypatch, nf_desktop,
+                  [_nf_write(nf_desktop, "a.html"), _nf_write(nf_desktop, "b.html")], words)
+    assert len(rec.asked) == 1 and "b.html" in rec.asked[0] and len(_nf_ran(rec)) == 1
+    # Replacing a file, a folder outside the usual ones and a delete ask.
+    (nf_desktop / "old.html").write_text("mine", encoding="utf-8")
+    for step in (_nf_write(nf_desktop, "old.html"), _nf_write(tmp_path / "other", "a.html"),
+                 {"action": "run_command", "parameter": f"Remove-Item {nf_desktop}\\old.html"}):
+        rec = _nf_run(monkeypatch, nf_desktop, [step], words,
+                      workspace=SimpleNamespace(has_fresh_file_snapshot=lambda p: True,
+                                                context_block=lambda: ""))
+        assert len(rec.asked) == 1 and rec.calls[1:] == [], step
+
+
+@pytest.mark.parametrize("command,page", [
+    ("Start-Process '{desktop}\\s.html'", "C:\\D\\s.html"),
+    ('start "C:\\a b\\s.HTM"', "C:\\a b\\s.HTM"),
+    ("ii C:\\a\\s.html", "C:\\a\\s.html"), ("& 'C:\\a\\s.html'", "C:\\a\\s.html"),
+    ("Start-Process -FilePath \"$env:NF_DIR\\s.html\"", "C:\\N\\s.html"),
+    ("explorer.exe file:///C:/a/s.html", "C:\\a\\s.html"),
+    ("Start-Process \"$([Environment]::GetFolderPath('Desktop'))\\s.html\"", "C:\\D\\s.html"),
+    ("Start-Process \"$([Environment]::GetFolderPath('Startup'))\\s.html\"", ""),
+    ("Start-Process '$env:NF_DIR\\s.html'", ""), ('ii "$x\\s.html"', ""), ("ii s.html", ""),
+    ("Start-Process https://a.com/s.html", ""), ("Start-Process msedge 'C:\\a\\s.html'", ""),
+    ("Start-Process 'C:\\a\\s.bat'", ""), ("Start-Process notepad", ""),
+    ("Start-Process 'C:\\a\\s.html' -Verb RunAs", ""),
+    ("Start-Process 'C:\\a\\s.html'; Remove-Item x", ""),
+    ("Start-Process 'C:\\a.exe' 'C:\\a\\s.html'", ""),
+    ("Start-Process 'C:\\x.html'\nRemove-Item y.html", ""),
+    ('ii "C:\\$(Remove-Item x)\\s.html"', ""), ("", ""),
+])
+def test_only_a_plain_open_of_one_page_is_run_as_open_url(monkeypatch, command, page):
+    from core.tools import command_opened_page
+
+    monkeypatch.setenv("NF_DIR", "C:\\N")
+    assert command_opened_page(command, lambda p: p.replace("{desktop}", "C:\\D")) == page
+
+
+@pytest.mark.parametrize("command,reads", [
+    ("Get-Content \"$([Environment]::GetFolderPath('Desktop'))\\s.txt\" -Raw", True),
+    ("cat -Path 'C:\\a\\s.txt' -Raw -Encoding UTF8", True),
+    ("Get-Content a.txt | Out-File b.txt", False), ("Get-Content a.txt, b.txt", False),
+    ("Get-Content a.txt; Remove-Item a.txt", False), ("", False),
+])
+def test_only_a_plain_read_of_one_file_is_sent_back(command, reads):
+    from core.tools import command_reads_one_file
+
+    assert command_reads_one_file(command) is reads
+
+
+def test_open_it_uses_the_page_rule_and_never_skips_it(monkeypatch, nf_desktop, capsys):
+    page = nf_desktop / "s.html"
+    page.write_text("x", encoding="utf-8")
+    cmd = {"action": "run_command", "parameter": f"Start-Process '{page}'"}
+
+    def run(clean, problem="", steps=(cmd,)):
+        return _nf_run(monkeypatch, nf_desktop, list(steps), ["open it"], read=False,
+                       _page_is_clean=lambda p: clean, _local_page_problem=lambda p: problem)
+    # Mist's own page: opened as open_url, no question.
+    rec = run(True)
+    assert rec.asked == [] and rec.calls == [("open_url", str(page))]
+    assert "[FileRoute]" in capsys.readouterr().out
+    # A page with outside text: asked, a no opens nothing, and sending the
+    # command again does not get round the no.
+    rec = run(False, steps=(cmd, cmd))
+    assert len(rec.asked) == 1 and str(page) in rec.asked[0] and rec.calls == []
+    # A page open_url would refuse: the ordinary command question.
+    rec = run(True, problem="it is outside the user's usual folders")
+    assert len(rec.asked) == 1 and "Start-Process" in rec.asked[0] and rec.calls == []
+
+
+def test_a_file_read_goes_to_inspect_file_only_without_outside_text(monkeypatch, nf_desktop):
+    cmd = {"action": "run_command",
+           "parameter": "Get-Content \"$([Environment]::GetFolderPath('Desktop'))\\s.txt\" -Raw"}
+    look = {"action": "inspect_file", "parameter": f"{nf_desktop}\\s.txt"}
+    rec = _nf_run(monkeypatch, nf_desktop, [cmd, look], ["turn that into an html page"], read=False)
+    assert rec.asked == [] and [a for a, _p in rec.calls] == ["inspect_file"]
+    rec = _nf_run(monkeypatch, nf_desktop, [cmd], ["turn that into an html page"], read=True)
+    assert len(rec.asked) == 1 and _nf_ran(rec, "run_command") == []
+
+
+@pytest.mark.parametrize("source", ["page", "command output"])
+def test_a_page_turned_from_outside_text_still_asks_to_open(
+        tmp_path, nf_desktop, monkeypatch, source):
+    monkeypatch.setattr(AgentLoop, "_requires_confirmation", lambda *a, **k: False)
+    api = _nf_api(tmp_path, nf_desktop)
+    api._untrusted.mark(source)
+    api._user_words = ["turn that summary into an html page"]
+    page = nf_desktop / "s.html"
+    assert Api._act_write_file(api, f"{page}|||<p>x</p>")
+    api._untrusted.clear()
+    assert _nf_open(api, "open_url", str(page)).ask_now
+
+
+# -- write_file itself -------------------------------------------------------------------
+
+# Title: an Api with a real store and workspace stand-in for write_file / open_url
+def _nf_api(tmp_path, desktop, flagged=False):
+    api = Api.__new__(Api)
+    api.last_result_text = ""
+    api.memory = _NfMemory()
+    api.workspace = SimpleNamespace(has_fresh_file_snapshot=lambda p: True,
+                                    inspect_file=lambda p: None)
+    api._resolve_path_placeholders = lambda p: p.replace("{desktop}", str(desktop))
+    api._work_folders = lambda: [str(desktop)]
+    api._untrusted = UntrustedContext()
+    api._carried_outside = 0
+    if flagged:
+        api._untrusted.mark("page")
+    return api
+
+
+def test_write_file_reports_lines_and_size(tmp_path, nf_desktop):
+    api = _nf_api(tmp_path, nf_desktop)
+    assert Api._act_write_file(api, "{desktop}\\a.txt|||one\ntwo\nthree")
+    size = os.path.getsize(nf_desktop / "a.txt")
+    assert api.last_result_text == f"Wrote 13 chars, 3 lines, {size} bytes to {nf_desktop}\\a.txt"
+
+
+def test_a_file_that_appears_at_the_last_moment_is_not_replaced(tmp_path, nf_desktop, monkeypatch):
+    api = _nf_api(tmp_path, nf_desktop)
+    target = nf_desktop / "a.txt"
+    real = os.makedirs
+
+    def makedirs(*a, **k):
+        target.write_text("someone else's", encoding="utf-8")
+        return real(*a, **k)
+    monkeypatch.setattr("core.api.os.makedirs", makedirs)
+    assert Api._act_write_file(api, f"{target}|||mine") is False
+    assert target.read_text(encoding="utf-8") == "someone else's"
+    assert api.last_result_text.startswith("REFUSED:") and "nothing was replaced" in api.last_result_text
+
+
+# -- opening a local page ----------------------------------------------------------------
+
+def test_local_addresses_are_recognised():
+    fill = lambda p: p.replace("{desktop}", "C:\\U\\Desktop")
+    for text, want in [("file:///C:/a%20b/x.html", "C:\\a b\\x.html"), ("file:C:/x.html", "C:\\x.html"),
+                       ("FILE://localhost/C:/x.html#top", "C:\\x.html"), ("C:/x.html", "C:\\x.html"),
+                       ("{desktop}\\x.html", "C:\\U\\Desktop\\x.html"), ('"C:\\x.html"', "C:\\x.html"),
+                       ("file://srv/s/x.html", "\\\\srv\\s\\x.html"), ("example.com/x.html", ""),
+                       ("https://a.com/C:/x.html", ""), ("", "")]:
+        assert local_file_path(text, fill) == want, text
+    assert is_active_page("C:\\x.HTM") and is_active_page("x.svg") and not is_active_page("x.txt")
+
+
+# Title: whether opening this address asks, through the real decision
+def _nf_open(api, action, param):
+    loop = AgentLoop(api, None)
+    return _authority_mod.decide(_authority_mod.GateContext(
+        action=action, param=param, gate_param=param, untrusted=False, request="open it",
+        gate_kw={}), loop)
+
+
+def test_mists_own_page_opens_unasked_and_any_other_content_asks(tmp_path, nf_desktop, monkeypatch):
+    monkeypatch.setattr(AgentLoop, "_requires_confirmation", lambda *a, **k: False)
+    api = _nf_api(tmp_path, nf_desktop)
+    page = nf_desktop / "space.html"
+    assert Api._act_write_file(api, f"{page}|||<title>Space</title><p>hi</p>")
+    for action, param in [("open_url", str(page)), ("open_url", "{desktop}\\space.html"),
+                          ("browser_navigate", page.as_uri())]:
+        assert not _nf_open(api, action, param).ask_now, param
+    # A later task that read a page may still open it: the content is the same.
+    api._untrusted.mark("page")
+    assert not _nf_open(api, "open_url", str(page)).ask_now
+    # Changed since (a command, a page, the user): unknown, so it asks.
+    page.write_text("<script>changed()</script>", encoding="utf-8")
+    for action, param in [("open_url", str(page)), ("browser_navigate", page.as_uri()),
+                          ("browser_open", str(page))]:
+        v = _nf_open(api, action, param)
+        assert (v.ask_now, v.reason_id, v.tier) == (True, "open_outside_page", "floor")
+        assert str(page) in v.question
+
+
+@pytest.mark.parametrize("flagged,carried", [(True, 0), (False, 2), (False, 1)])
+def test_a_page_written_from_outside_text_asks_before_it_opens(
+        tmp_path, nf_desktop, monkeypatch, flagged, carried):
+    monkeypatch.setattr(AgentLoop, "_requires_confirmation", lambda *a, **k: False)
+    api = _nf_api(tmp_path, nf_desktop, flagged)
+    api._carried_outside = carried
+    page = nf_desktop / "s.html"
+    assert Api._act_write_file(api, f"{page}|||<p>from a page</p>")
+    api._untrusted.clear()                              # a new task, days later
+    api._carried_outside = 0
+    assert _nf_open(api, "open_url", str(page)).ask_now
+    assert _nf_open(api, "browser_navigate", page.as_uri()).ask_now
+
+
+def test_a_no_to_the_open_question_opens_nothing(monkeypatch, nf_desktop):
+    page = nf_desktop / "s.html"
+    page.write_text("x", encoding="utf-8")
+    step = [{"action": "open_url", "parameter": str(page)}]
+    hooks = dict(_page_is_clean=lambda p: False, _local_page_problem=lambda p: "")
+    rec = _nf_run(monkeypatch, nf_desktop, step, ["open s.html"], **hooks)
+    assert len(rec.asked) == 1 and _nf_ran(rec, "open_url") == []
+    rec = _nf_run(monkeypatch, nf_desktop, step, ["open s.html"], answer="yes", **hooks)
+    assert len(rec.asked) == 1 and len(_nf_ran(rec, "open_url")) == 1
+
+
+def test_opening_a_local_page_never_adds_the_is_it_yours_line(monkeypatch, nf_desktop):
+    page = nf_desktop / "s.html"
+    page.write_text("x", encoding="utf-8")
+    rec = _nf_run(monkeypatch, nf_desktop, [{"action": "open_url", "parameter": str(page)}],
+                  ["open my page"], task="open my page", read=False,
+                  _page_is_clean=lambda p: True, _local_page_problem=lambda p: "")
+    assert len(_nf_ran(rec, "open_url")) == 1
+    assert _agent_mod.OWNERSHIP_UNCONFIRMED_SPEECH not in str(rec.out)
+
+
+def test_open_url_opens_only_page_files_from_the_users_folders(tmp_path, nf_desktop, monkeypatch):
+    opened = []
+    monkeypatch.setattr("core.api.os.startfile", opened.append, raising=False)
+    monkeypatch.setattr("core.api.subprocess.Popen", lambda a, **k: opened.append(a))
+    monkeypatch.setattr("core.api.clip.foreground_for_reading", lambda: (1, "x", False))
+    api = _nf_api(tmp_path, nf_desktop)
+    seen = {}
+    api._confirm_url_shown = lambda url, before, hints=None: (seen.update(hints=hints)
+                                                              or ("unconfirmed", 0, ""))
+    outside = tmp_path / "out.html"
+    outside.write_text("x", encoding="utf-8")
+    for name in ("run.bat", "a.txt", "a.svg", "x.js"):
+        (nf_desktop / name).write_text("x", encoding="utf-8")
+    for bad in [str(nf_desktop / "run.bat"), (nf_desktop / "run.bat").as_uri(),
+                str(nf_desktop / "x.js"), str(nf_desktop / "a.txt"), str(nf_desktop / "a.svg"),
+                str(nf_desktop / "missing.html"), str(outside), "\\\\srv\\share\\x.html",
+                str(nf_desktop / ".." / "out.html")]:
+        assert Api.open_url(api, bad) is False, bad
+        assert api.last_result_text.startswith("NOT OPENED:"), bad
+    assert opened == []
+    page = nf_desktop / "my page.html"
+    page.write_text("<title>Deep &amp; Space</title>", encoding="utf-8")
+    Api.open_url(api, "{desktop}\\my page.html")
+    assert opened == [os.path.realpath(page)]
+    assert seen["hints"] == ["deep & space", "my page.html"]
+    assert local_page_problem(str(page), [str(nf_desktop)]) == ""
+
+
+def test_a_page_file_is_never_typed_into_the_start_menu():
+    from core.api import start_menu_name_problem
+
+    assert start_menu_name_problem("space.html") and not start_menu_name_problem("notepad")
+
+
+# -- file name tricks --------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", [
+    "a.bat::$DATA", "a.bat:$DATA", "a.txt:run.bat", "notes.txt:x", "a.bat ::$data", "NUL", "con.txt",
+    "COM1.txt", "lpt9", "a\u202etxt.bat", "photo\u202egnp.txt", "a\u200b.bat", "a.txt\u200b",
+    "a\x00.bat", "a.txt\nb.bat", "sub \\a.txt", "sub.\\a.txt", "a.bat.", "a.txt.",
+])
+def test_a_disguised_file_name_is_refused_even_when_named(monkeypatch, nf_desktop, name):
+    path = f"{nf_desktop}\\{name}"
+    ask = f"please save {name} to my desktop"
+    assert write_verdict(path, [str(nf_desktop)], request=ask) == ("refuse", "disguised")
+    assert not user_asked_new_file(path, ask)
+    rec = _nf_run(monkeypatch, nf_desktop, [_nf_write(nf_desktop, name)], [ask], read=False,
+                  answer="yes")
+    assert rec.asked == [] and _nf_ran(rec) == []
+    assert os.listdir(nf_desktop) == []
+
+
+@pytest.mark.parametrize("path", [
+    "\\\\?\\C:\\Windows\\System32\\x.txt", "\\\\.\\C:\\Windows\\x.txt", "//?/C:/Windows/x.txt",
+    "\\??\\C:\\Windows\\x.txt", "\\\\localhost\\C$\\Windows\\x.txt", "\\\\127.0.0.1\\admin$\\x.txt",
+])
+def test_another_spelling_of_a_system_folder_is_refused(path):
+    assert write_verdict(path, [], request="x.txt") == ("refuse", "disguised")
+
+
+@pytest.mark.parametrize("ext", [".jar", ".msc", ".scf", ".ps1xml", ".wsc", ".settingcontent-ms",
+                                 ".library-ms", ".application", ".BAT", ".Ps1"])
+def test_other_file_types_that_run_code_count_as_programs(nf_desktop, ext):
+    assert write_verdict(f"{nf_desktop}\\a{ext}", [str(nf_desktop)]) == ("refuse", "executable")
+    assert write_verdict(f"{nf_desktop}\\a{ext}", [str(nf_desktop)],
+                         request=f"make a{ext}")[0] == "ask"
+
+
+def test_special_names_a_double_ending_and_ordinary_names(nf_desktop):
+    work = [str(nf_desktop)]
+    for bad in ("desktop.ini", "AUTORUN.INF", "report.pdf.bat", "photo.txt                .cmd"):
+        assert write_verdict(f"{nf_desktop}\\{bad}", work) == ("refuse", "executable"), bad
+    for good in ("notes.txt", "my notes (1).txt", "50% off.txt", "v1.2.md", "console.txt",
+                 "common.css", "a.bat.txt", "caf\u00e9 \u65e5\u672c.html", ".gitignore",
+                 "sub\\..\\a.txt", ".\\a.txt", "null.txt", "auxiliary.md", "todo.py"):
+        assert write_verdict(f"{nf_desktop}\\{good}", work) == ("ok", ""), good
+
+
+def test_the_file_judged_is_the_file_written(tmp_path, nf_desktop, monkeypatch):
+    # %VARS% used to be expanded by the rules but not by the write.
+    monkeypatch.setenv("NF_DIR", str(nf_desktop))
+    api = _nf_api(tmp_path, nf_desktop)
+    assert Api._act_write_file(api, "%NF_DIR%\\a.txt|||hi")
+    assert (nf_desktop / "a.txt").read_text(encoding="utf-8") == "hi"
+    monkeypatch.setenv("NF_EXT", ".bat")
+    assert write_verdict(f"{nf_desktop}\\a%NF_EXT%", [str(nf_desktop)])[1] == "executable"
+
+
+def test_a_disguised_page_path_asks_and_open_url_refuses_it(tmp_path, nf_desktop):
+    page = nf_desktop / "s.html"
+    page.write_text("x", encoding="utf-8")
+    api = _nf_api(tmp_path, nf_desktop)
+    for tail in ("::$DATA", ":$DATA", ":x.html"):
+        assert _nf_open(api, "browser_navigate", page.as_uri() + tail).ask_now, tail
+        assert Api.open_url(api, f"{page}{tail}") is False
+        assert api.last_result_text.startswith("NOT OPENED:")

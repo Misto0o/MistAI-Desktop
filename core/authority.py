@@ -13,15 +13,16 @@
 # here from agent.py (_requires_confirmation's registry call, the routine
 # and [in=] exceptions, _confirm_reason, _gate_label, _send_gate,
 # _send_name_state and the guard-wording merge). Tiers come from
-# tools.REASON_POLICY ("floor" | "uncertain"; "auth" and "judged" are not
-# read anywhere yet). Logs carry fixed labels and ids only.
+# tools.REASON_POLICY ("floor" | "uncertain" | "auth": the user's own words
+# may answer it; "judged" is not read anywhere yet). Logs carry fixed labels and ids only.
 #
 # SECTION INDEX
 #   1. GATE CONTEXT AND VERDICT
 #   2. REGISTRY CALLS (STAND-IN COMPATIBLE)
 #   3. GATE LABEL
 #   4. QUICK MESSAGE SEND HOOKS
-#   5. DECIDE
+#   5. LOCAL PAGES
+#   6. DECIDE
 # ============================================================
 
 import inspect
@@ -30,8 +31,9 @@ from dataclasses import dataclass, field
 
 from . import guard
 from .config import send_is_grounded, set_confirm_card
-from .tools import (FILE_WRITE_ACTIONS, command_is_mutating, command_start_folder,
-                    command_timeout, is_send_chord, reason_id, reason_tier, write_verdict)
+from .tools import (FILE_WRITE_ACTIONS, OPEN_PAGE_ACTIONS, command_is_mutating,
+                    command_start_folder, command_timeout, is_active_page, is_send_chord,
+                    local_file_path, reason_id, reason_tier, write_verdict)
 
 
 # ============================================================
@@ -240,6 +242,31 @@ def send_name_state(host, parameter, input_mode, on_step, step):
 
 
 # ============================================================
+# LOCAL PAGES
+# ============================================================
+
+# Title: the local page a step opens whose text may come from outside, or ""
+def outside_page(host, action, param):
+    """The path when open_url / browser_navigate opens a local page file that
+    is not known to hold only what Mist wrote itself (Api._page_is_clean);
+    fails closed. A file open_url will refuse anyway is not asked about."""
+    if action not in OPEN_PAGE_ACTIONS:
+        return ""
+    api = host.api
+    path = local_file_path(param, getattr(api, "_resolve_path_placeholders", None))
+    if not path or not (is_active_page(path) or is_active_page(os.path.realpath(path))):
+        return ""
+    problem = getattr(api, "_local_page_problem", None)
+    if action == "open_url" and callable(problem) and problem(path):
+        return ""
+    clean = getattr(api, "_page_is_clean", None)
+    try:
+        return "" if callable(clean) and clean(path) is True else path
+    except Exception:
+        return path
+
+
+# ============================================================
 # DECIDE
 # ============================================================
 
@@ -252,6 +279,10 @@ def decide(ctx, host):
     if action in ("done", "ask_user"):
         return Verdict()
     api = host.api
+    page = outside_page(host, action, param)
+    if page:
+        return Verdict(tier=reason_tier("open_outside_page"), reason_id="open_outside_page",
+                       ask_now=True, question=host._open_page_question(page))
     needs = host._requires_confirmation(action, gate_param, **ctx.gate_kw)
     if needs and action == "routine" and not host._routine_preview(param):
         # A save the action itself would refuse (format, clash...): nothing
@@ -264,6 +295,11 @@ def decide(ctx, host):
         needs = False
     label = host._gate_label(action, param, ctx.untrusted, ctx.request) if needs else ""
     reason = host._confirm_reason(action, gate_param, ctx.submit_label, ctx.gate_kw) if needs else ""
+    if needs and reason_tier(reason) == "auth" and host._user_asked_for_file(action, param):
+        # The user's own words ask for this very new file, so outside text in
+        # the task does not make it a page's idea.
+        print("  [Confirm] not asked: the user asked for this new file")
+        needs, label, reason = False, "", ""
     if label:
         print(f"  [Confirm] asking ({label})")
     # quick_message only: the ask-before-sending setting may skip the

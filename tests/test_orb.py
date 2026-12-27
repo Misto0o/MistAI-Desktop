@@ -3090,7 +3090,7 @@ def test_orb_state_priorities():
         ({"ptt": "idle", "speaking": False, "busy": True}, "thinking"),
         ({"ptt": "idle", "speaking": True, "busy": False}, "speaking"),
         ({"ptt": "idle", "speaking": True, "busy": True}, "speaking"),
-        ({"ptt": "waiting", "speaking": False, "busy": False}, "listening"),
+        ({"ptt": "waiting", "speaking": False, "busy": False}, "idle"),
         ({"ptt": "listening", "speaking": True, "busy": True}, "listening"),
         ({"ptt": "bogus", "speaking": False, "busy": False}, "idle"),
     ]
@@ -3145,7 +3145,7 @@ def test_the_page_drives_the_orb_from_its_existing_signals(tmp_path):
     res = json.loads(out.stdout)
     assert res["errors"] == []
     assert res["out"] == [
-        ["ptt waiting", "listening"], ["ptt listening", "listening"],
+        ["ptt waiting", "idle"], ["ptt listening", "listening"],
         ["ptt idle with a note", "idle"], ["task", "thinking"],
         ["task + voice", "speaking"], ["mic wins", "listening"],
         ["voice after the task", "speaking"], ["back to idle", "idle"],
@@ -3287,6 +3287,14 @@ def test_signals_map_to_states(feed, want):
         else:
             fo.orb_signal(api, kind, value)
     assert fo.orb_state(api, model) == want
+
+
+def test_the_orb_shows_listening_only_once_the_mic_delivers():
+    api = _sig_api(ptt=True, busy=False)
+    api._ptt_mic_live = False                      # the press waits for the mic
+    assert fo.orb_state(api, _signals(api)) == "idle"
+    api._ptt_mic_live = True
+    assert fo.orb_state(api, _signals(api)) == "listening"
 
 
 def test_state_priorities_over_the_signals():

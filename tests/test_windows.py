@@ -624,6 +624,30 @@ def test_focus_succeeds_first_try_without_attach_or_alt(desk):
     assert not _calls(state, "ShowWindow")      # not minimized: never restored
 
 
+def test_focus_returns_as_soon_as_the_window_stays_in_front(desk, monkeypatch):
+    api, _ = desk()
+    slept = []
+    monkeypatch.setattr(api_mod.time, "sleep", slept.append)
+    assert api._focus_hwnd(13) == (True, "")
+    assert sum(slept) == pytest.approx(api.FOCUS_POLL_S * api.FOCUS_STABLE)
+
+
+def test_a_refused_focus_still_waits_the_full_time(desk, monkeypatch):
+    api, _ = desk(refuse_focus=True)
+    slept = []
+    monkeypatch.setattr(api_mod.time, "sleep", slept.append)
+    assert api._focus_hwnd(10)[0] is False
+    assert sum(slept) == pytest.approx(0.6 + 0.3 + 0.4)
+
+
+def test_a_restored_window_keeps_the_full_wait(desk, monkeypatch):
+    api, _ = desk(iconic={13})
+    slept = []
+    monkeypatch.setattr(api_mod.time, "sleep", slept.append)
+    assert api._focus_hwnd(13)[0] is True
+    assert slept == [0.6]
+
+
 def test_minimized_window_is_restored_first(desk):
     api, state = desk(iconic={13})
     assert api._focus_hwnd(13)[0] is True

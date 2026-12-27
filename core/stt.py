@@ -16,6 +16,7 @@ is stubbed out and never bundled. Logs carry counts and labels only, never
 what was said or the name hints.
 """
 
+import math
 import os
 import re
 import sys
@@ -25,7 +26,10 @@ import types
 
 import speech_recognition as sr
 
-from .config import confirmation_answer
+from .config import (
+    PTT_ROOM_SHARE, PTT_ROOM_WINDOW_S, PTT_SETTLE_S, PTT_SPEECH_MIN, PTT_SPEECH_RATIO,
+    PTT_VOICE_EVERY_S, PTT_VOICE_WINDOW_S, confirmation_answer,
+)
 
 # ============================================================
 # ENGINE CHOICE
@@ -96,6 +100,249 @@ def _import_faster_whisper():
         if stubbed:
             sys.modules.pop("av", None)
     return WhisperModel, VadOptions, get_speech_timestamps
+
+
+# ============================================================
+# RECORDING A PUSH-TO-TALK PRESS
+# ============================================================
+# The library's listen() needs the noise measured first (those words are thrown
+# away) and keeps only 0.5 s from before the first sound over the threshold, so
+# talking at once, or over music, lost the start of a sentence. A press keeps
+# everything the microphone delivers; the voice detector (or loudness, until it
+# is loaded) only decides when it ends and whether anything was said.
+
+# Title: how loud speech must be in this room
+def speech_bar(levels, chunk_s, final=False):
+    """The level speech must pass, from the chunk levels (RMS) so far; None
+    while there is too little to tell. ``final``: the recording is over, so
+    decide anyway (under about 1 s: the library's plain default, 300)."""
+    settle = math.ceil(PTT_SETTLE_S / chunk_s)
+    room = levels[settle:]
+    if len(room) < settle:
+        return 300.0 if final else None
+    room = sorted(room[-math.ceil(PTT_ROOM_WINDOW_S / chunk_s):])
+    return max(float(PTT_SPEECH_MIN), room[int(len(room) * PTT_ROOM_SHARE)] * PTT_SPEECH_RATIO)
+
+
+# Title: where sounds long enough to be speech end
+def loud_run_ends(levels, bar, run):
+    """(first, last) index at which ``run`` chunks in a row were over ``bar``,
+    or None. A click or a beat is shorter than a run."""
+    first = last = None
+    count = 0
+    for i, level in enumerate(levels):
+        count = count + 1 if level > bar else 0
+        if count >= run:
+            first, last = (i if first is None else first), i
+    return None if first is None else (first, last)
+
+
+class VoiceFinder:
+    """The bundled Silero voice detector, for every press whichever engine is
+    selected (nothing leaves the PC). It tells a voice from music, which
+    loudness cannot. Loaded in the background; until then, or if it cannot
+    load, presses go by loudness."""
+
+    # Title: nothing is loaded until preload()
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._find = None
+
+    # Title: can it be used now
+    @property
+    def ready(self):
+        return self._find is not None
+
+    # Title: load in the background so nothing waits for it
+    def preload(self):
+        threading.Thread(target=self.load, daemon=True, name="VoiceFinderLoad").start()
+
+    # Title: load the detector once
+    def load(self):
+        """True when ready. Never raises."""
+        with self._lock:
+            if self._find is None:
+                try:
+                    import numpy as np
+
+                    _model, options, find = _import_faster_whisper()
+                    options = options(min_silence_duration_ms=100, speech_pad_ms=0)
+                    find(np.zeros(SAMPLE_RATE, np.float32), options)
+                    self._find = lambda samples: find(samples, options)
+                except Exception as e:
+                    print(f"[STT] voice detector unavailable ({type(e).__name__}); "
+                          "presses go by loudness")
+            return self._find is not None
+
+    # Title: where the voice is in 16 kHz 16-bit sound
+    def spans(self, pcm):
+        """[(start, end)] in seconds."""
+        import numpy as np
+
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        return [(t["start"] / SAMPLE_RATE, t["end"] / SAMPLE_RATE) for t in self._find(samples)]
+
+
+VOICE = VoiceFinder()
+
+
+class _ByVoice:
+    """Speech in one press, from the voice detector: feed() every chunk, then
+    ``started`` (seconds, None before any voice) and ``last`` (its end)."""
+
+    # Title: one press, resampled as it arrives
+    def __init__(self, rate, width):
+        self._rate, self._width, self._state = rate, width, None
+        self._pcm = bytearray()
+        self._looked = 0
+        self.started = self.last = None
+
+    # Title: seconds of sound so far
+    @property
+    def now(self):
+        return len(self._pcm) / (2.0 * SAMPLE_RATE)
+
+    # Title: one more chunk
+    def feed(self, buffer, _level):
+        import audioop
+
+        if self._width != 2:
+            buffer = audioop.lin2lin(buffer, self._width, 2)
+        if self._rate != SAMPLE_RATE:
+            buffer, self._state = audioop.ratecv(buffer, 2, 1, self._rate, SAMPLE_RATE, self._state)
+        self._pcm += buffer
+        if self.now - self._looked >= PTT_VOICE_EVERY_S:
+            self.look()
+
+    # Title: look for a voice in the newest sound
+    def look(self):
+        self._looked = self.now
+        size = int(PTT_VOICE_WINDOW_S * SAMPLE_RATE) * 2
+        begin = max(0, len(self._pcm) - size)
+        spans = VOICE.spans(bytes(self._pcm[begin:]))
+        if self.started is None and sum(b - a for a, b in spans) < MIN_SPEECH_S:
+            return
+        if spans:
+            offset = begin / (2.0 * SAMPLE_RATE)
+            if self.started is None:
+                self.started = offset + spans[0][0]
+            self.last = offset + spans[-1][1]
+
+    # Title: has the speech been over for this long
+    def ended(self, pause):
+        return self.started is not None and self.now - self.last > pause
+
+    # Title: the recording was stopped: was anything said
+    def finish(self):
+        self.look()
+        return self.started is not None
+
+
+class _ByLoudness:
+    """The same from loudness alone (speech_bar), every chunk judged again as
+    the room becomes clearer, so talking at once is found too."""
+
+    # Title: one press
+    def __init__(self, chunk_s, run):
+        self._chunk_s, self._run, self._levels = chunk_s, run, []
+        self.started = self.last = None
+
+    # Title: seconds of sound so far
+    @property
+    def now(self):
+        return len(self._levels) * self._chunk_s
+
+    # Title: one more chunk
+    def feed(self, _buffer, level):
+        self._levels.append(level)
+        self._judge(speech_bar(self._levels, self._chunk_s))
+
+    def _judge(self, bar):
+        found = loud_run_ends(self._levels, bar, self._run) if bar is not None else None
+        if found is not None:
+            if self.started is None:
+                self.started = found[0] * self._chunk_s
+            self.last = (found[1] + 1) * self._chunk_s
+
+    # Title: has the speech been over for this long
+    def ended(self, pause):
+        if self.started is None or self.now - self.started <= pause:
+            return False
+        bar = speech_bar(self._levels, self._chunk_s)
+        recent = self._levels[-(math.ceil(pause / self._chunk_s) + self._run):]
+        if loud_run_ends(recent, bar, self._run) is not None:
+            return False
+        if loud_run_ends(self._levels, bar, self._run) is not None:
+            return True
+        self.started = self.last = None     # only a beat of the music, it turns out
+        return False
+
+    # Title: the recording was stopped: was anything said
+    def finish(self):
+        self._judge(speech_bar(self._levels, self._chunk_s, final=True))
+        return self.started is not None
+
+
+class PressRecognizer(sr.Recognizer):
+    """listen() for one press: the clip is ALL the audio from the first chunk,
+    never trimmed. It ends after pause_threshold without speech, at
+    phrase_time_limit, or when the stream ends (a second press).
+    ``heard_speech`` says whether the last clip had any; with none in
+    ``timeout`` seconds it raises WaitTimeoutError and nothing is recognized."""
+
+    heard_speech = False
+
+    # Title: record one press
+    def listen(self, source, timeout=None, phrase_time_limit=None):
+        import audioop
+
+        rate, width = source.SAMPLE_RATE, source.SAMPLE_WIDTH
+        chunk_s = source.CHUNK / rate
+
+        def by_loudness():
+            return _ByLoudness(chunk_s, max(1, math.ceil(self.phrase_threshold / chunk_s)))
+
+        frames, levels = [], []
+        speech = _ByVoice(rate, width) if VOICE.ready else by_loudness()
+
+        def judged(step):
+            """step(speech); a failing detector is replaced by loudness."""
+            nonlocal speech
+            try:
+                return step(speech)
+            except Exception as e:
+                if not isinstance(speech, _ByVoice):
+                    raise
+                print(f"[STT] voice detector failed ({type(e).__name__}); using loudness")
+                speech = by_loudness()
+                for buffer, level in zip(frames, levels):
+                    speech.feed(buffer, level)
+                return step(speech) if step is finish else None
+
+        def finish(s):
+            return s.finish()
+
+        self.heard_speech = False
+        while True:
+            buffer = source.stream.read(source.CHUNK)
+            if not buffer:              # a second press
+                self.heard_speech = bool(levels) and judged(finish)
+                return sr.AudioData(b"".join(frames), rate, width)
+            frames.append(buffer)
+            levels.append(audioop.rms(buffer, width))
+            judged(lambda s: s.feed(buffer, levels[-1]))
+            if speech.ended(self.pause_threshold):
+                break
+            if speech.started is None:
+                if timeout and speech.now >= timeout:
+                    raise sr.WaitTimeoutError("no speech before the timeout")
+            elif phrase_time_limit and speech.now - speech.started > phrase_time_limit:
+                break
+        self.heard_speech = True
+        # Kept for MISTAI_CONFIRM_LISTEN's "ptt" and "lead", never under the
+        # library's default: a confirmation is not made easier by a quiet press.
+        self.energy_threshold = max(300.0, speech_bar(levels, chunk_s, final=True))
+        return sr.AudioData(b"".join(frames), rate, width)
 
 
 # ============================================================

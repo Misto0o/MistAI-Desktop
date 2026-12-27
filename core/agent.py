@@ -19,6 +19,7 @@ import requests
 
 from . import authority, guard, planner
 from .config import (
+    backend_post,
     with_owner,
     NEVER_READ_RESULT,
     never_read,
@@ -60,6 +61,7 @@ from .config import (
     injection_flags,
     mark_untrusted,
     task_untrusted,
+    write_untrusted,
     scrub_outbound,
     scrub_outbound_enabled,
     lazy_vision_mode,
@@ -78,7 +80,9 @@ from . import live_state as window_events
 from .tools import (CLICK_FAMILY, FILE_WRITE_ACTIONS, READ_RESULT_CHARS, RUN_COMMAND_TIMEOUT_S,
                     SPECS, WRITE_PROBLEM_TEXT, action_entry, action_menu, arg_problem,
                     command_is_mutating, command_opens_something, command_read_only_tier,
-                    command_timeout, describe_command, is_send_chord,
+                    command_needs_question, command_opened_page, command_reads_one_file,
+                    command_writes_text_file, user_asked_new_file,
+                    command_timeout, describe_command, is_send_chord, local_file_path,
                     normalize_chord, reason_id, reason_tier,
                     write_target, write_verdict)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
@@ -660,6 +664,23 @@ def _is_reset_or_refused(exc):
 AGENT_CALL_TIMEOUT = 65
 
 
+# The observation for a run_command that only writes a text file (tools
+# COMMANDS THAT ONLY WRITE A TEXT FILE), given once per phase.
+WRITE_ROUTE_NOTE = (
+    "NOT RUN: this command only writes a text file. Use write_file with "
+    "path|||complete content instead (a placeholder such as {desktop}\\page.html works); "
+    "it creates the folder and reports the lines and size. If write_file cannot do it, send "
+    "the same command again.")
+
+
+# Likewise for one that only reads one file (tools COMMANDS THAT ONLY OPEN A
+# PAGE OR READ A FILE), once per phase.
+READ_ROUTE_NOTE = (
+    "NOT RUN: this command only reads one file. Use inspect_file with its full path instead "
+    "(a placeholder such as {desktop}\\notes.txt works). If inspect_file cannot do it, send "
+    "the same command again.")
+
+
 def _provider_timed_out(r):
     """The backend gave up waiting for the model: asking the same one again
     would most likely wait just as long."""
@@ -672,14 +693,14 @@ def _provider_timed_out(r):
 
 
 def _post(url, **kwargs):
-    """requests.post with ONE immediate retry on a connection reset/refused."""
+    """backend_post with ONE immediate retry on a connection reset/refused."""
     try:
-        return requests.post(url, **kwargs)
+        return backend_post(requests, url, **kwargs)
     except Exception as e:
         if not _is_reset_or_refused(e):
             raise
         print(f"[AgentLoop] {type(e).__name__} (connection reset/refused); retrying once")
-        return requests.post(url, **kwargs)
+        return backend_post(requests, url, **kwargs)
 
 # A confirmation answer that is neither yes nor no: asked once more (voice
 # and typed); still unclear -> the phase ends (fails closed): the user hears
@@ -2413,7 +2434,8 @@ class AgentLoop:
         if not path:
             return ""
         try:
-            return self.api._resolve_path_placeholders(path)
+            return os.path.expandvars(os.path.expanduser(
+                self.api._resolve_path_placeholders(path)))
         except Exception:
             return path
 
@@ -2430,10 +2452,58 @@ class AgentLoop:
         verdict, problem = write_verdict(path, (), False, False, request)
         if verdict != "refuse":
             return None
+        if problem == "disguised":
+            return problem, (
+                f"BLOCKED: {action}: this path is written so that Windows would save a different "
+                "file than it shows (a ':' stream, a device name, a \\\\?\\ prefix, hidden "
+                "characters or a trailing dot or space); nothing was written. Use a plain full "
+                "path and an ordinary file name.")
         return problem, (
             f"BLOCKED: {action} to {WRITE_PROBLEM_TEXT.get(problem, problem)} is not allowed "
             "unless the user's own request names that exact file; nothing was written. Do not "
             "try another name or route to the same place; tell the user (or ask_user).")
+
+    # Title: the user's own words for this task (never a plan's or a page's)
+    def _user_request(self, task):
+        """Api._user_words (the request and the user's ask_user answers);
+        ``task`` when there are none (stand-ins)."""
+        words = getattr(self.api, "_user_words", None)
+        return "\n".join(str(w) for w in words) if words else str(task or "")
+
+    # Title: whether the user's own words ask for this new file (one per request)
+    def _user_asked_for_file(self, action, param):
+        """tools.user_asked_new_file for a new, ordinary file in the user's
+        work folders; the first path it allows is the only one."""
+        if action not in ("write_file", "save_file_as"):
+            return False
+        words = getattr(self.api, "_user_words", None)
+        path = self._write_path(action, param)
+        if not words or not path or os.path.lexists(path):
+            return False
+        if write_verdict(path, self._work_dirs() or (), False, False)[0] != "ok":
+            return False
+        if not any(user_asked_new_file(path, w) for w in words):
+            return False
+        key = os.path.normcase(os.path.abspath(path))
+        if getattr(self.api, "_asked_file", None) not in (None, key):
+            return False
+        self.api._asked_file = key
+        return True
+
+    # Title: the page a run_command only opens, when open_url would open it
+    def _page_opened_by(self, action, param):
+        """"" for any other command, and for a page open_url refuses (it is
+        missing or outside the user's folders): that asks as a command."""
+        problem = getattr(self.api, "_local_page_problem", None)
+        if action != "run_command" or not callable(problem):
+            return ""
+        page = command_opened_page(param, getattr(self.api, "_resolve_path_placeholders", None))
+        return page if page and not problem(page) else ""
+
+    # Title: the question before opening a local page that may hold outside text
+    def _open_page_question(self, path):
+        return (f"Open '{path}'? Its content may have come from a web page or a command "
+                "rather than from you, and opening it runs what's inside. Proceed?")
 
     # Title: Api.routine_save_preview for a routine save, or None
     def _routine_preview(self, param):
@@ -2470,7 +2540,8 @@ class AgentLoop:
         """The same branches as _confirmation_question, as separate parts with
         the whole command, path or message (never cut). A command always has
         one (its folder gets its own line). Shown only; never spoken or logged."""
-        untrusted = task_untrusted(self.api)
+        untrusted = (write_untrusted(self.api) if action in FILE_WRITE_ACTIONS
+                     else task_untrusted(self.api))
         outside_note = (" This task has read text from outside (a web page, the screen or a "
                         "file), so I'm checking first.") if untrusted else ""
         undo = "This can't easily be undone."
@@ -2550,7 +2621,8 @@ class AgentLoop:
 
     def _confirmation_question(self, action, parameter, request=""):
         # Spoken and shown only (speak, caption, the typed prompt); never logged.
-        untrusted = task_untrusted(self.api)
+        untrusted = (write_untrusted(self.api) if action in FILE_WRITE_ACTIONS
+                     else task_untrusted(self.api))
         outside_note = (" This task has read text from outside (a web page, the screen or a "
                         "file), so I'm checking first.")
         if action in FILE_WRITE_ACTIONS:
@@ -2899,6 +2971,8 @@ class AgentLoop:
         vision_reads = 0       # vision screen reads in a row with no action between
         declined_signatures = set()
         declined_questions = []   # ask_user questions the user said no to
+        write_route_noted = False  # WRITE_ROUTE_NOTE given once
+        read_route_noted = False   # READ_ROUTE_NOTE given once
         url_warned = set()        # URL CHECK: unverified addresses already flagged once
         cycle_guard = CycleGuard()
         scrub_cache = {}  # text -> scrubbed text, so each text is scanned and logged once
@@ -3294,6 +3368,14 @@ class AgentLoop:
                 )
                 continue
 
+            page = self._page_opened_by(action, param)
+            if page:
+                # The same effect under the page rule (authority.outside_page):
+                # Mist's own page opens, any other asks.
+                print("  [FileRoute] a command that only opens a page -- run as open_url")
+                action, param = "open_url", page
+                cmd = {**cmd, "action": action, "parameter": param}
+
             # Project mutations need an evidence-backed root. This leaves
             # read-only inspection and ask_user available, but refuses the
             # blank-template path when VS Code/project state is unknown.
@@ -3493,7 +3575,8 @@ class AgentLoop:
             # FILE WRITE TARGETS: the Startup folder, system folders and
             # program/script files are refused unless the user's own request
             # names the file (then the question below asks).
-            write_block = self._write_refusal(action, param, task)
+            user_request = self._user_request(task)
+            write_block = self._write_refusal(action, param, user_request)
             if write_block:
                 print(f"  [WriteCheck] refused ({write_block[0]})")
                 if on_step:
@@ -3501,7 +3584,29 @@ class AgentLoop:
                 history.append({"role": "assistant", "content": json.dumps(cmd)})
                 history.append({"role": "user", "content": f"[OBSERVATION] {write_block[1]}"})
                 continue
-            untrusted_now = task_untrusted(self.api)
+            if (action == "run_command" and not write_route_noted
+                    and command_writes_text_file(param)):
+                # write_file has the rules for new and existing files; once per
+                # phase, so the command still runs (and asks) if sent again.
+                write_route_noted = True
+                print("  [WriteRoute] a command that only writes a text file -- "
+                      "sent back once for write_file")
+                history.append({"role": "assistant", "content": json.dumps(cmd)})
+                history.append({"role": "user", "content": f"[OBSERVATION] {WRITE_ROUTE_NOTE}"})
+                continue
+            if (action == "run_command" and not read_route_noted
+                    and command_reads_one_file(param)
+                    and not task_untrusted(self.api) and command_needs_question(param)):
+                # It asks only for how it is written; in a task that took in
+                # outside text a read keeps its question. Sent again, it asks.
+                read_route_noted = True
+                print("  [FileRoute] a command that only reads a file -- "
+                      "sent back once for inspect_file")
+                history.append({"role": "assistant", "content": json.dumps(cmd)})
+                history.append({"role": "user", "content": f"[OBSERVATION] {READ_ROUTE_NOTE}"})
+                continue
+            untrusted_now = (write_untrusted(self.api) if action in FILE_WRITE_ACTIONS
+                             else task_untrusted(self.api))
             submit_kind, submit_label = self._browser_submit(action, param)
             gate_kw = {} if action in ("done", "ask_user") else dict(
                 resolve_path=self.api._resolve_path_placeholders,
@@ -3509,14 +3614,14 @@ class AgentLoop:
                 dialog_key_safe=self._own_dialog_key(action, param, own_dialog),
                 untrusted=untrusted_now,
                 work_dirs=self._work_dirs(),
-                request=task,
+                request=user_request,
                 browser_submit=submit_kind,
             )
             # The one gate decision (core/authority.py): whether to ask, why,
             # now or deferred into the action, and the question.
             gate = authority.decide(authority.GateContext(
                 action=action, param=param, gate_param=gate_param, untrusted=untrusted_now,
-                request=task, submit_kind=submit_kind, submit_label=submit_label,
+                request=user_request, submit_kind=submit_kind, submit_label=submit_label,
                 gate_kw=gate_kw, input_mode=input_mode, on_step=on_step, step=steps_taken,
             ), self)
             needs_confirm, confirm_reason = gate.ask_now, gate.reason_id
@@ -3787,6 +3892,8 @@ class AgentLoop:
                     }
 
                 print(f"  [AskUser] answered ({len(str(answer).split())} words)")
+                if getattr(self.api, "_user_words", None):
+                    self.api._user_words.append(str(answer))
                 acted = True   # the user's answer may itself settle the task
                 # A user can supply the missing project path in response to
                 # this question.  Re-run only the evidence-based discovery
@@ -4178,7 +4285,9 @@ class AgentLoop:
             elif success and (executed_action in OBSERVE_ACTIONS or (
                     unobserved_command == "open" and executed_action in OPEN_OBSERVE_ACTIONS)):
                 unobserved_command = False
-            if ownership is not None:
+            local_page = executed_action in WEB_OPEN_ACTIONS and bool(local_file_path(
+                executed_param, getattr(self.api, "_resolve_path_placeholders", None)))
+            if ownership is not None and not local_page:   # a file here has no owner to prove
                 page_url = (str(executed_param or "") if executed_action == "open_url" else
                             str(getattr(getattr(self.api, "browser", None), "last_url", "") or ""))
                 ownership.observe(executed_action, executed_param, success, result_text,
@@ -4717,7 +4826,7 @@ class AgentLoop:
 CURRENT DATE/TIME: {now_str}
 
 TOOL PRIORITY -- try tools in this order (cheapest and most reliable first):
-1. run_command (PowerShell) -- your DEFAULT for ANY operation or fact on this computer (dates, disk space, processes, files); if a one-liner can do it, do NOT click UI. Live or changing information from the internet comes from browser_search / browser_navigate + browser_get_text, not from web APIs called with run_command.
+1. run_command (PowerShell) -- your DEFAULT for ANY operation or fact on this PC (dates, disk space, processes, files); make text files with write_file. If a one-liner can do it, do NOT click UI. Live or changing information from the internet comes from browser_search / browser_navigate + browser_get_text, not from web APIs called with run_command.
 2. Check "Open apps" before open_app: if the app is listed, use switch_app (its real process identity), never a guessed window title.
 3. INSIDE A BROWSER PAGE use the browser_* actions: they use the page's real structure (DOM) and either find the element or say they couldn't. NEVER use click_on_text, uia_click or read_screen_text inside a browser page (except the user's own Firefox, see BROWSER).
 4. In a focused NATIVE Windows app: enter text and keys with type_text / press_key / hotkey before any clicking. open_app, switch_app and ui_elements give a numbered control list: act by number (uia_click 8), prefer a shortcut key it shows, and read the result text (it says what changed) instead of re-reading the screen; click_on_text or vision only when the list is empty, says LOW INFORMATION or the control is unnamed. Unlabeled input boxes (control type "Edit"): focus them with uia_find_input, not a guessed name.

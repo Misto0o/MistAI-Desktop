@@ -662,13 +662,21 @@ WRITE_EXEC_EXTS = frozenset({
     ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".lnk", ".dll",
     # the same kind of file under another name
     ".com", ".scr", ".pif", ".cpl", ".msi", ".hta", ".vbe", ".jse", ".wsf", ".wsh",
-    ".psm1", ".psd1", ".reg", ".url",
+    ".psm1", ".psd1", ".reg", ".url", ".ps1xml", ".psc1", ".cdxml", ".ws", ".wsc", ".sct",
+    ".msc", ".msp", ".mst", ".jar", ".jnlp", ".inf", ".scf", ".chm", ".sys", ".ocx", ".drv",
+    ".xll", ".application", ".appref-ms", ".appinstaller", ".appx", ".msix", ".gadget",
+    ".settingcontent-ms", ".library-ms", ".search-ms", ".searchconnector-ms", ".diagcab",
 })
+# Files Windows reads by name to style or start a folder or drive.
+_SPECIAL_FILE_NAMES = frozenset({"desktop.ini", "autorun.inf"})
+_DEVICE_NAME_RX = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])"
+                             r"\s*(?:\.|$)", re.I)
 _STARTUP_RX = re.compile(r"[\\/]start menu[\\/]programs[\\/]startup(?:[\\/]|$)", re.I)
 WRITE_PROBLEM_TEXT = {
     "startup": "the Startup folder (files there run when Windows starts)",
     "system": "a Windows system folder",
     "executable": "a program or script file",
+    "disguised": "a file name that hides what the file really is",
 }
 
 
@@ -705,15 +713,41 @@ def system_folders():
     return out
 
 
+# Title: whether a path is written so that Windows reads it differently
+def disguised_path(path):
+    """True for the tricks that make a path look like something else: a
+    stream ("a.bat::$DATA" writes a.bat), a \\\\?\\ or \\\\.\\ prefix (skips the
+    normal clean-up), an admin share (\\\\pc\\c$\\Windows), a device name
+    (NUL.txt), invisible or text-reversing characters, and a folder or name
+    ending in a dot or space (Windows drops it)."""
+    import unicodedata
+
+    text = os.path.expandvars(os.path.expanduser(str(path or "").strip().strip('"')))
+    text = text.replace("/", "\\")
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in text):
+        return True
+    if re.match(r"\\\\[?.]\\|\\\?\?\\|\\\\[^\\]+\\[^\\]*\$(?:\\|$)", text):
+        return True
+    rest = re.sub(r"^[A-Za-z]:", "", text)
+    if ":" in rest:
+        return True
+    return any(_DEVICE_NAME_RX.match(part) or (part.strip(".") and part != part.rstrip(". "))
+               for part in rest.split("\\") if part)
+
+
 # Title: why a write target is never written without the user naming it
 def write_target_problem(path):
-    """"startup", "system", "executable" or "" for a file path."""
+    """"disguised", "startup", "system", "executable" or "" for a file path."""
+    if disguised_path(path):
+        return "disguised"
     p = _norm_path(path)
     if _STARTUP_RX.search(p):
         return "startup"
     if any(path_within(p, f) for f in system_folders()):
         return "system"
-    if os.path.splitext(p)[1].lower() in WRITE_EXEC_EXTS:
+    name = os.path.basename(p).lower()
+    if (os.path.splitext(name)[1] in WRITE_EXEC_EXTS or name in _SPECIAL_FILE_NAMES
+            or name in WRITE_EXEC_EXTS):
         return "executable"
     return ""
 
@@ -724,6 +758,59 @@ def user_named_file(path, request):
     its extension), compared without case."""
     name = os.path.basename(str(path or "").strip().strip('"').rstrip("\\/"))
     return bool(name) and "." in name and name.lower() in str(request or "").lower()
+
+
+# What the user calls a file, by extension (user_asked_new_file).
+_FILE_KIND_WORDS = {
+    ".html": r"html|web ?page|web ?site", ".htm": r"html|web ?page|web ?site",
+    ".txt": r"text|txt|notes?|list|summary|report|story|essay|poem|letter|recipe|file|document",
+    ".md": r"markdown|md|notes?|list|summary|report|story|essay|poem|letter|recipe|file|document",
+    ".csv": r"csv|spreadsheet|table", ".json": r"json", ".css": r"css|style ?sheet",
+}
+_CREATE_VERB = (r"(?:make|create|write|save|put|store|export|generate|build|draft|"
+                r"produce|type up|jot down)")
+_NEGATED_CREATE_RX = re.compile(r"\b(?:don'?t|do not|never|without)\s+(?:\w+\s+){0,2}?"
+                                r"(?:mak|creat|writ|sav|put|stor|export|generat|build|"
+                                r"turn|convert|transform)", re.I)
+# "turn that summary into an html page": asks for one new page, wherever in the
+# user's folders it goes. Pages only: "turn that into a list" may mean the chat.
+_CONVERT_VERB = r"(?:turn|convert|transform|make)"
+_TO_PAGE_RX = re.compile(
+    rf"\b{_CONVERT_VERB}\s+(?:this|that|it|the|my|your)\b[^.?!]{{0,80}}?\binto\s+"
+    rf"(?:(?:an?|the|one|my)\s+)?(?:\w+\s+){{0,2}}?(?:{_FILE_KIND_WORDS['.html']})\b", re.I)
+_USER_FOLDER_WORDS = ("desktop", "documents", "downloads")
+
+
+# Title: whether the user's own words ask for this new file
+def user_asked_new_file(path, request):
+    """True when the user's own request asks to create a file and matches this
+    one: the folder it names (if any) holds it, and it names the file or, with
+    the folder named, its kind ("a summary to my desktop"), or asks to turn
+    something into a page (a page file, no folder needed). Judged from the
+    user's words only, never a plan or a page. Doubt = False (it asks)."""
+    text = " ".join(str(request or "").lower().split())
+    name = os.path.basename(str(path or "").strip().strip('"'))
+    ext = os.path.splitext(name)[1].lower()
+    if (not text or not ext or name.startswith(".") or ":" in name
+            or write_target_problem(path)):
+        return False
+    to_page = ext in LOCAL_PAGE_EXTS and bool(_TO_PAGE_RX.search(text))
+    if _NEGATED_CREATE_RX.search(text) or not (
+            to_page or re.search(rf"\b{_CREATE_VERB}\b", text)):
+        return False
+    folders = [w for w in _USER_FOLDER_WORDS
+               if re.search(rf"\b(?:to|on|in|into|onto|under|my|the)\s+(?:my\s+|the\s+)?{w}\b", text)]
+    parts = os.path.dirname(_norm_path(path)).lower().replace("/", "\\").split("\\")
+    if folders and not any(w in parts for w in folders):
+        return False
+    if re.search(r"(?<![\w.\-])" + re.escape(name.lower()) + r"(?![\w\-])", text):
+        return True
+    if to_page:
+        # A request that names a page file means that one, not another.
+        return not re.search(r"[\w\-]\.html?\b", text)
+    kinds = _FILE_KIND_WORDS.get(ext)
+    return bool(folders and kinds
+                and re.search(rf"\b{_CREATE_VERB}\b.{{0,80}}?\b(?:{kinds})\b", text))
 
 
 # Title: the path a file-write action's parameter names
@@ -741,6 +828,8 @@ def write_verdict(path, work_dirs=(), untrusted=False, exists=False, request="")
     "startup"/"system"/"executable" (named by the user), "overwrite",
     "untrusted", "outside"."""
     problem = write_target_problem(path)
+    if problem == "disguised":
+        return "refuse", problem         # even when named: no ordinary request needs one
     if problem:
         return ("ask", problem) if user_named_file(path, request) else ("refuse", problem)
     if exists:
@@ -750,6 +839,137 @@ def write_verdict(path, work_dirs=(), untrusted=False, exists=False, request="")
     if not any(path_within(path, d) for d in (work_dirs or ()) if d):
         return "ask", "outside"
     return "ok", ""
+
+
+# ============================================================
+# COMMANDS THAT ONLY WRITE A TEXT FILE
+# ============================================================
+# A run_command whose one effect is writing text it carries itself: write_file
+# does that with the file rules above, so the loop sends it back once.
+_HERE_STRING_RX = re.compile(r"@(['\"])[ \t]*\r?\n.*?\r?\n\1@", re.S)
+_TEXT_WRITER_RX = re.compile(
+    r"\b(?:set-content|out-file)\b|\[(?:system\.)?io\.file\]::writealltext\s*\(|(?<![\d&>])>(?!>)", re.I)
+_LITERAL_TO_FILE_RX = re.compile(
+    r"(?:^|[;\n=(])\s*(?:(?:echo|write-output)\s+)?(['\"])(?:(?!\1).)*\1\s*(?:\|\s*(?:set-content|out-file)\b|>)"
+    r"|\bset-content\b[^|;\n]*\s-value\s+['\"]", re.I | re.S)
+_READS_ELSEWHERE_RX = re.compile(
+    r"\b(?:get-content|gc|cat|type|import-\w+|invoke-\w+|iwr|irm|curl|wget|get-clipboard|"
+    r"start-process|-append)\b|\s-append\b", re.I)
+
+
+# Title: whether a command does nothing but write its own text to a file
+def command_writes_text_file(param):
+    """True only when the text is inside the command, one writer saves it and
+    nothing else in it changes anything or reads a source. A program or
+    script target is left to the ordinary question."""
+    command = command_timeout(param)[1]
+    body, n = _HERE_STRING_RX.subn("''", str(command or ""))
+    if not n and not _LITERAL_TO_FILE_RX.search(body):
+        return False
+    code = _outside_quotes(body)
+    if not _TEXT_WRITER_RX.search(code) or _READS_ELSEWHERE_RX.search(code):
+        return False
+    if any(re.search(re.escape(x) + r"(?![\w.])", body, re.I) for x in WRITE_EXEC_EXTS):
+        return False
+    return not command_is_mutating(_TEXT_WRITER_RX.sub(" ", code))
+
+
+# ============================================================
+# COMMANDS THAT ONLY OPEN A PAGE OR READ A FILE
+# ============================================================
+# A run_command that is nothing but one open verb and one local page, or one
+# file read. The loop runs the first as open_url (same effect; its rule asks
+# for a page with outside text) and sends the second back once for
+# inspect_file. One statement, one path; anything more asks as a command.
+_ONE_PATH = r"""(?:'(?P<a>[^'\r\n]+)'|"(?P<b>[^"\r\n]+)"|(?P<c>[^\s'"|;&<>(),]+))"""
+_OPENS_PAGE_RX = re.compile(
+    r"\s*(?:(?:start-process|start|saps|invoke-item|ii|explorer(?:\.exe)?)\s+"
+    r"(?:-(?:filepath|path|literalpath)\s+)?|&\s*)" + _ONE_PATH + r"\s*;?\s*", re.I)
+_READS_FILE_RX = re.compile(
+    r"\s*(?:get-content|gc|cat|type)\s+(?:-(?:path|literalpath)\s+)?" + _ONE_PATH
+    + r"(?:\s+-raw|\s+-encoding\s+\w+)*\s*;?\s*", re.I)
+
+
+# Title: the one local page a command does nothing but open, or ""
+def command_opened_page(param, resolve=None):
+    """The full path of an .html/.htm file; $env:NAME, $HOME and
+    {placeholders} filled in, any other variable or a relative path = ""."""
+    m = _OPENS_PAGE_RX.fullmatch(str(command_timeout(param)[1] or ""))
+    if not m:
+        return ""
+    path = m["a"] or m["b"] or m["c"]
+    if m["a"] is None:                  # PowerShell fills these in outside '...'
+        path = re.sub(r"\$env:(\w+)", lambda v: os.environ.get(v[1], v[0]), path, flags=re.I)
+        path = re.sub(r"\$home\b", lambda _v: os.path.expanduser("~"), path, flags=re.I)
+        path = re.sub(r"\$\(\[(?:system\.)?environment\]::getfolderpath\('(desktop|mydocuments)'\)\)",
+                      lambda v: "{desktop}" if v[1].lower() == "desktop" else "{documents}",
+                      path, flags=re.I)
+        if "$" in path or "`" in path:
+            return ""
+    if callable(resolve):
+        path = resolve(path)
+    path = local_file_path(path)
+    return path if path.lower().endswith(LOCAL_PAGE_EXTS) else ""
+
+
+# Title: whether a command does nothing but read one file
+def command_reads_one_file(param):
+    return bool(_READS_FILE_RX.fullmatch(str(command_timeout(param)[1] or "")))
+
+
+# ============================================================
+# LOCAL PAGES
+# ============================================================
+# A web page file on this PC given to open_url / browser_navigate. Opening one
+# runs what is in it, so it asks unless Mist wrote exactly this content in a
+# task with no outside text (Api._page_is_clean, by content hash).
+OPEN_PAGE_ACTIONS = ("open_url", "browser_navigate", "browser_open")
+LOCAL_PAGE_EXTS = (".html", ".htm")
+_ACTIVE_PAGE_EXTS = LOCAL_PAGE_EXTS + (".xhtml", ".xht", ".shtml", ".svg", ".mht", ".mhtml", ".xml")
+
+
+# Title: the local path an address names, or "" for a web address
+def local_file_path(target, resolve=None):
+    """file: URLs, drive paths, UNC paths, ~ and {placeholders}."""
+    from urllib.parse import unquote
+
+    text = str(target or "").strip().strip('"\'').strip()
+    if re.match(r"file:", text, re.I):
+        text = unquote(re.split(r"[?#]", text[5:], maxsplit=1)[0]).replace("/", "\\")
+        m = re.match(r"\\*(?:localhost\\+)?([A-Za-z]:.*)$", text, re.I | re.S)
+        text = m.group(1) if m else "\\\\" + text.lstrip("\\")
+    elif re.match(r"\{\w+\}|~[\\/]", text):
+        try:
+            text = os.path.expanduser(resolve(text) if callable(resolve) else text)
+        except Exception:
+            return ""
+    if not re.match(r"[A-Za-z]:[\\/]|\\\\|//", text):
+        return ""
+    return os.path.normpath(text)
+
+
+# Title: whether a local path is a page that can run code when opened
+def is_active_page(path):
+    """A disguised path ("x.html::$DATA") counts too, so it asks."""
+    return (os.path.splitext(str(path or "").rstrip(". "))[1].lower() in _ACTIVE_PAGE_EXTS
+            or (bool(path) and disguised_path(path)))
+
+
+# Title: why open_url will not open a local file, or ""
+def local_page_problem(path, work_dirs):
+    """Only an existing .html/.htm file in the user's work folders."""
+    if path.startswith(("\\\\", "//")):
+        return "it is on another computer"
+    if disguised_path(path):
+        return "its name is written in a way that hides the real file"
+    real = _norm_path(path)
+    if any(os.path.splitext(p)[1].lower() not in LOCAL_PAGE_EXTS for p in (path, real)):
+        return "it is not a web page file (.html)"
+    if not os.path.isfile(real):
+        return "there is no such file"
+    if not any(path_within(real, d) for d in (work_dirs or ()) if d):
+        return "it is outside the user's usual folders"
+    return ""
 
 
 # ============================================================
@@ -913,8 +1133,9 @@ SPEC_CONFIRM_REASONS = {
 # ============================================================
 # One row per reason id with its tier (core/authority.py reads it):
 # "floor" = code decides, always asks or refuses, nothing waives it;
-# "uncertain" = asks. "auth" and "judged" are reserved for later stages and
-# nothing reads them yet: every row is today's behavior (it asks).
+# "uncertain" = asks. "auth" = asks unless the user's own words ask for this
+# very thing (only a new file so far: user_asked_new_file). "judged" is
+# reserved for a later stage and nothing reads it yet.
 REASON_TIERS = ("floor", "auth", "judged", "uncertain")
 REASON_POLICY = {
     # spec flags (SPEC_CONFIRM_REASONS)
@@ -926,9 +1147,12 @@ REASON_POLICY = {
     "command_mutating": "uncertain", "command_long_timeout": "uncertain",
     "command_not_allowlisted": "uncertain", "command_flagged_read": "floor",
     # file writes (FILE WRITE TARGETS)
-    "write_overwrite": "uncertain", "write_outside": "uncertain", "write_flagged": "floor",
+    "write_overwrite": "uncertain", "write_outside": "uncertain", "write_flagged": "auth",
     "write_startup": "floor", "write_system": "floor", "write_executable": "floor",
+    "write_disguised": "floor",
     "write_unknown": "uncertain",
+    # opening a local page whose text may come from outside (LOCAL PAGES)
+    "open_outside_page": "floor",
     # remember / routine
     "remember_flagged": "floor", "routine_save": "uncertain",
     # keys
@@ -1514,12 +1738,14 @@ _PLAYBOOK = {
                     f"{RUN_COMMAND_MAX_TIMEOUT_S}); over {RUN_COMMAND_TIMEOUT_S}s the user is "
                     "asked first."),
     "write_file": (
-        "Create a file; on an existing file it REPLACES THE ENTIRE FILE (NEVER appends)",
+        "Create a text file; on an existing one REPLACES THE ENTIRE FILE (NEVER appends)",
         "path|||complete content",
         "It NEVER merges. On an existing file, inspect_file is required first and user "
         'confirmation is required before execution. Never use write_file(existing_file, "a '
         'new section") expecting an append: that would discard the old file. The path MUST '
-        'include a filename, never just "{desktop}|||hello" or a literal C:\\Users\\... path.',
+        'include a filename, never just "{desktop}|||hello" or a literal C:\\Users\\... path. '
+        "The result gives its lines and size, so it needs no check command. For a requested "
+        "length write the content to fit; never cut a file off at a line count.",
         "{desktop}\\status.txt|||hello"),
     "inspect_file": ("Read and fingerprint an existing file before changing it", "file path",
                      "REQUIRED before replacing a pre-existing file with write_file or "
@@ -1630,9 +1856,11 @@ _PLAYBOOK = {
         "browser_click the result by number.",
         "lofi hip hop"),
     "open_url": ("Hand a URL to the user's own browser, only when they ask for their own "
-                 "browser (their Firefox: also lists its page)",
+                 "browser; also opens a local .html, full path",
                  "url",
-                 "Only when the user explicitly asks for their own/default browser. To open, "
+                 "Only when the user explicitly asks for their own/default browser, or for a "
+                 "local .html file (give its full path). In the user's Firefox it also lists "
+                 "the page's controls. To open, "
                  "play or show a page (videos too), or to read, search or click web content, "
                  "use browser_search/browser_navigate instead (it reports the page it reached). "
                  "A result starting UNVERIFIED means the page may not be showing: do not claim "

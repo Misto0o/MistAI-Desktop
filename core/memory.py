@@ -594,6 +594,9 @@ class Memory:
             # counts as the user's own ("user"); "outside" = saved while the
             # task had read outside text, after the user confirmed it.
             "ALTER TABLE facts ADD COLUMN source TEXT DEFAULT 'user'",
+            # Outside text in an answer (config write_untrusted): 0 none, 1
+            # built on such an answer, 2 the task itself read outside text.
+            "ALTER TABLE conversations ADD COLUMN outside INTEGER DEFAULT 0",
         ]:
             try:
                 self.conn.execute(sql)
@@ -616,14 +619,22 @@ class Memory:
             self.conn.execute("DELETE FROM conversations WHERE timestamp < ?", (cutoff,))
             self.conn.commit()
 
-    def add_conversation(self, role, message):
+    def add_conversation(self, role, message, outside=0):
         with self._lock:
             self.conn.execute(
-                "INSERT INTO conversations (role,message,timestamp) VALUES (?,?,?)",
-                (role, message, datetime.now().isoformat()),
+                "INSERT INTO conversations (role,message,timestamp,outside) VALUES (?,?,?,?)",
+                (role, message, datetime.now().isoformat(), int(outside or 0)),
             )
             self.conn.commit()
         self.prune_conversations()
+
+    def recent_outside_level(self, limit=12, since=None):
+        """The highest outside level (0-2) among the last ``limit`` turns."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT outside FROM conversations WHERE timestamp >= ? "
+                "ORDER BY id DESC LIMIT ?", (since or "", limit)).fetchall()
+        return max((int(r[0] or 0) for r in rows), default=0)
 
     def get_recent_conversations(self, limit=12, since=None):
         # since: ISO timestamp; rows are stored via isoformat(), so string order is time order.

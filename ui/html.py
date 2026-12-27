@@ -868,7 +868,7 @@ function setMistStatus(state,text){
 // The status line when nothing temporary is showing: a push-to-talk listen,
 // then a running task, then the wake word mode.
 function restoreStatus(){
-  if(pttState==='waiting') setMistStatus('listening','Waiting for mic...');
+  if(pttState==='waiting') setMistStatus('notice','Waiting for mic...');
   else if(pttState==='listening') setMistStatus('listening','Listening...');
   else if(busy) setMistStatus('listening', stopping ? 'Stopping...' : 'Working...');
   else if(!wakeOn) setMistStatus('ready','Ready');
@@ -928,7 +928,7 @@ let pttState='idle',pttNoteTimer=null,pttSafetyTimer=null;
 // running task (busy). The mic wins, then the voice, then the task.
 let speaking=false;
 function orbState(s){
-  if(s.ptt==='waiting'||s.ptt==='listening')return 'listening';
+  if(s.ptt==='listening')return 'listening';   // 'waiting': the mic delivers nothing yet
   if(s.speaking)return 'speaking';
   if(s.busy)return 'thinking';
   return 'idle';

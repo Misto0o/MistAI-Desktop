@@ -1137,14 +1137,15 @@ STATES = ("idle", "listening", "thinking", "planning", "executing", "reading", "
 
 def orb_state(api, signals=None, docked=False):
     """The orb's state from Python's own facts and the signals, first match
-    wins: the push-to-talk mic (listening), an open question (waiting), Mist's
+    wins: the push-to-talk mic (listening, once it delivers sound: a Bluetooth
+    mic can take 2 s to start), an open question (waiting), Mist's
     voice (speaking), a just-finished task (error, completed), then while a
     task runs: a screen read (reading), the planning call (planning), an
     action running or a dock beside the task's window (executing), else
     thinking; idle when nothing is going on. Without signals: the page's
     old order (ui/html.py orbState): listening, speaking, thinking, idle."""
     try:
-        if api._ptt_wants_mic():
+        if api._ptt_wants_mic() and getattr(api, "_ptt_mic_live", True):
             return "listening"
     except Exception:
         pass
