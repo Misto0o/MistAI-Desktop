@@ -1250,6 +1250,105 @@ def recipient_differs(seen, expected):
     return not (a and a == b)
 
 
+# ---- one chat, two names: a display name with a username beside it ----
+# Vision puts the username on its own next line ("USERNAME | sam_k"), which a
+# name on screen can't imitate; "Sam | Work" on one line stays one name.
+_USERNAME_LINE = re.compile(r"USERNAME\s*[|:]\s*(.*)", re.IGNORECASE)
+
+
+def shown_names(answer):
+    """(name, username) of one chat from a vision answer; username "" when
+    only one name was given. Any other shape stays one name, so it can't match
+    by a part of it."""
+    lines = [ln.strip() for ln in str(answer or "").splitlines() if ln.strip()]
+    m = _USERNAME_LINE.match(lines[1]) if len(lines) == 2 else None
+    if m and not _USERNAME_LINE.match(lines[0]):
+        return lines[0], m.group(1).strip()
+    return str(answer or ""), ""
+
+
+def _cut_off(name):
+    return str(name).rstrip().endswith(("...", "\u2026"))
+
+
+def same_username(a, b):
+    """The same username: only case and a leading @ are ignored ("sam_k" and
+    "sam.k" are two people)."""
+    a, b = (str(x or "").strip().lstrip("@").casefold() for x in (a, b))
+    return bool(a) and a == b and not _cut_off(a)
+
+
+def is_exactly(name, user, expected, match=recipient_match):
+    """Is a row's display name (or title), not cut off, or its username
+    exactly the recipient?"""
+    return same_username(user, expected) or (match(name, expected)[1] and not _cut_off(name))
+
+
+def chat_match(answer, expected, row=("", ""), match=recipient_match):
+    """(matched, exact) of a chat vision read against the intended recipient.
+    One name: ``match`` as is. A display name and a username: one of the two
+    must be exactly the recipient, a close one is no match. row: the two names
+    of the search result that was opened (it matched the recipient exactly);
+    the same chat may then show only its other name, but another username is
+    another person."""
+    name, user = shown_names(answer)
+    if user:
+        matched = exact = is_exactly(name, user, expected, match)
+    else:
+        matched, exact = match(name, expected)
+    row_name, row_user = row
+    if row_user:
+        if user and not same_username(user, row_user):
+            return False, False
+        if same_username(name, row_user) or (match(name, row_name)[1] and not _cut_off(row_name)):
+            return True, True
+    return matched, exact
+
+
+# ---- search_results_verdict: is the top result the person, and nobody else has that name? ----
+RESULTS_ONE_MATCH = "one match"
+RESULTS_TOP_UNCLEAR = "top result not clearly one person"
+RESULTS_SAME_NAME = "another result has exactly that name"
+RESULTS_UNREADABLE = "unreadable"
+
+
+def search_results_verdict(listing, expected):
+    """listing: vision's answer to QM_RESULTS_QUESTION, one "KIND | name" per
+    line, a row's username on the next one ("USERNAME | name": the same row,
+    not a second person). RESULTS_ONE_MATCH only when the top result is a
+    PERSON with exactly this name as either of its names (not cut off) and no
+    other row is itself exactly that name (display name, username or chat
+    title). Partial matches and groups that list the person don't count. A
+    line without a kind counts as unclear, so a misread list, prose or names
+    run together never passes. The result is a fixed label, safe to log."""
+    rows = []
+    for line in str(listing or "").splitlines():
+        line = re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s+", "", line).strip()
+        if not line:
+            continue
+        u = _USERNAME_LINE.match(line)
+        if u:
+            if not rows or rows[-1][2] or normalize_person_name(u.group(1)) == "unreadable":
+                return RESULTS_UNREADABLE       # belongs to no row, or can't be read
+            rows[-1] = (*rows[-1][:2], u.group(1).strip())
+            continue
+        m = re.match(r"(PERSON|GROUP|UNCLEAR)\s*[|:]\s*(.*)", line, re.IGNORECASE)
+        kind, name = (m.group(1).upper(), m.group(2)) if m else ("UNCLEAR", line)
+        if not name.strip() or normalize_person_name(name) == "unreadable":
+            return RESULTS_UNREADABLE
+        rows.append((kind, name, ""))
+    if not rows:
+        return RESULTS_UNREADABLE
+    kind, top, user = rows[0]
+    if kind != "PERSON" or not is_exactly(top, user, expected):
+        return RESULTS_TOP_UNCLEAR
+    for kind, name, user in rows[1:]:
+        # A group has no username: one shown there is a member's.
+        if is_exactly(name, "" if kind == "GROUP" else user, expected):
+            return RESULTS_SAME_NAME
+    return RESULTS_ONE_MATCH
+
+
 # ---- shown_chat_name: a vision-read chat name, cut for a question ----
 def shown_chat_name(seen, limit=60):
     """The first line of a vision answer, quotes and spaces trimmed, cut at

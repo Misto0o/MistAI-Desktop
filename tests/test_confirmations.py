@@ -135,6 +135,7 @@ from core.api import (
     Api,
     APPROVED_PREFIX,
     QM_HEADER_QUESTION,
+    QM_RESULTS_QUESTION,
     QM_SWITCHER_QUESTION,
     QM_UNCONFIRMED_REASON,
 )
@@ -1539,16 +1540,24 @@ class _Memory:
 # ============================================================
 
 def _ask_before_sending_run(monkeypatch, replies, answers, *, mode="when_unsure", goal=GOAL, seen=None,
-         confirm=("quick_message", "window_close")):
+         confirm=("quick_message", "window_close"), results=None):
     """One phase through the real AgentLoop; quick_message runs the REAL
     Api._act_quick_message (vision answers `seen`, default exact), typed
     confirmations answer from `answers`. ``mode`` is saved as the setting
     ("when_unsure" unless given: the gate tests exercise that mode; None =
-    nothing saved, i.e. the default)."""
+    nothing saved, i.e. the default). ``results``: the search list vision
+    reads (default: only the top result; None inside a list = a failed read)."""
     replies = iter(json.dumps(r) for r in replies)
     answers = list(answers)
     seen = list(seen if seen is not None else [ASK_BEFORE_SENDING_CONTACT] * 3)
-    rec = SimpleNamespace(calls=[], keys=[], clips=[], asked=[], requests=[])
+    results = f"PERSON | {seen[0]}" if results is None else results
+    rec = SimpleNamespace(calls=[], keys=[], clips=[], asked=[], requests=[], lists=0)
+
+    def vision_read(q):
+        if q == QM_RESULTS_QUESTION:
+            rec.lists += 1
+            return (results, True) if results != [None] else ("Could not read", False)
+        return (seen.pop(0), True) if seen else ("", False)
     memory = _Memory(mode)
 
     def answer(question):
@@ -1581,11 +1590,14 @@ def _ask_before_sending_run(monkeypatch, replies, answers, *, mode="when_unsure"
         _foreground_process_matches=lambda _a: True,
         _get_app_search_hotkey=lambda _a: "ctrl+k",
         set_clipboard=lambda t: rec.clips.append(t) or True,
-        _vision_read=lambda q: ((seen.pop(0), True) if seen else ("", False)),
+        _vision_read=vision_read,
         last_result_text="",
     )
     api.ask_before_sending_mode = lambda: Api.ask_before_sending_mode(api)
     api._qm_read_name = lambda *a, **k: Api._qm_read_name(api, *a, **k)
+    api._qm_only_match = lambda r: Api._qm_only_match(api, r)
+    api._qm_wait_pasted = lambda _r: None
+    api._wait_app_ready = lambda *_a: True
 
     def run(a, p):
         rec.calls.append((a, p))
@@ -1796,6 +1808,92 @@ def test_never_does_not_ask(monkeypatch, capsys):
 def test_never_still_never_sends_to_a_mismatched_chat(monkeypatch):
     rec = _ask_before_sending_run(monkeypatch, [ASK_BEFORE_SENDING_SEND, ASK_BEFORE_SENDING_DONE], [], mode="never", seen=[ASK_BEFORE_SENDING_CONTACT, ASK_BEFORE_SENDING_CONTACT, "Someone Else"])
     assert rec.keys.count("enter") == 1
+
+
+# -- other search results of exactly that name ----------------------------------------------
+
+@pytest.mark.parametrize("others", [
+    f"PERSON | {ASK_BEFORE_SENDING_CONTACT}",         # the same name twice
+    f"PERSON | Alex\nUSERNAME | {ASK_BEFORE_SENDING_CONTACT}",
+    f"GROUP | {ASK_BEFORE_SENDING_CONTACT}",          # a separate chat of that name
+    f"UNCLEAR | {ASK_BEFORE_SENDING_CONTACT.upper()}", ASK_BEFORE_SENDING_CONTACT,
+])
+def test_another_result_of_that_name_asks_before_anything_is_typed(monkeypatch, capsys, others):
+    rec = _ask_before_sending_run(monkeypatch, [ASK_BEFORE_SENDING_SEND, ASK_BEFORE_SENDING_DONE],
+                                  ["no"], results=f"PERSON | {ASK_BEFORE_SENDING_CONTACT}\n{others}")
+    assert len(rec.asked) == 1 and rec.lists == 1
+    assert ASK_BEFORE_SENDING_MESSAGE not in rec.clips and rec.keys.count("enter") == 1
+    out = capsys.readouterr().out.lower()
+    assert "results check: another result has exactly that name" in out
+    assert not [w for w in ASK_BEFORE_SENDING_CONTENT if w in out]
+
+
+@pytest.mark.parametrize("results", [
+    [None], "", "NOT VISIBLE ON SCREEN", "PERSON | Someone Else", "I see a list of chats",
+    f"PERSON | {ASK_BEFORE_SENDING_CONTACT}\nGROUP | UNREADABLE",
+    ASK_BEFORE_SENDING_CONTACT, f"UNCLEAR | {ASK_BEFORE_SENDING_CONTACT}",
+    f"GROUP | {ASK_BEFORE_SENDING_CONTACT}",          # the name belongs to a group
+])
+def test_an_unclear_or_unreadable_list_asks_and_a_yes_sends(monkeypatch, results):
+    rec = _ask_before_sending_run(monkeypatch, [ASK_BEFORE_SENDING_SEND, ASK_BEFORE_SENDING_DONE],
+                                  ["yes"], results=results)
+    assert len(rec.asked) == 1 and _ask_before_sending_sent(rec)
+
+
+@pytest.mark.parametrize("app", ["discord", "slack", "whatsapp"])
+def test_partial_matches_and_groups_listing_the_person_do_not_ask(monkeypatch, app):
+    who = ASK_BEFORE_SENDING_CONTACT
+    results = (f"PERSON | {who}\nGROUP | {who}, Alex\nGROUP | Kim, {who}, Alex, +2\n"
+               f"GROUP | {who} fans\nPERSON | {who} (work)\nPERSON | Zorblax Quindlewip\n"
+               f"UNCLEAR | {who}, Alex\nGROUP | Weekend\nUSERNAME | {who}\nGROUP | \U0001F3AE\n"
+               "PERSON | Alex\nPERSON | Zorblaxia\nGROUP | general")
+    send = dict(ASK_BEFORE_SENDING_SEND, parameter=f"{app}|{who}|{ASK_BEFORE_SENDING_MESSAGE}")
+    rec = _ask_before_sending_run(monkeypatch, [send, ASK_BEFORE_SENDING_DONE], [], results=results)
+    assert rec.asked == [] and rec.lists == 1 and _ask_before_sending_sent(rec)
+
+
+@pytest.mark.parametrize("mode, answers", [("always", ["yes"]), ("never", [])])
+def test_the_list_is_read_only_when_it_decides_the_question(monkeypatch, mode, answers):
+    who = f"PERSON | {ASK_BEFORE_SENDING_CONTACT}"
+    rec = _ask_before_sending_run(monkeypatch, [ASK_BEFORE_SENDING_SEND, ASK_BEFORE_SENDING_DONE],
+                                  answers, mode=mode, results=f"{who}\n{who}")
+    assert rec.lists == 0 and len(rec.asked) == len(answers) and _ask_before_sending_sent(rec)
+
+
+ONE, TOP, OTHER, UNREAD = ("one match", "top result not clearly one person",
+                           "another result has exactly that name", "unreadable")
+
+
+@pytest.mark.parametrize("listing, expected, verdict", [
+    ("PERSON | Sam", "Sam", ONE), ("1. person: Sam\n2. PERSON | Alex", "sam", ONE),
+    ("- PERSON | Sam\n- PERSON | Samantha", "Sam", ONE),
+    ("PERSON | Sam\nGROUP | Alex & Sam", "Sam", ONE),
+    ("PERSON | Sam\nGROUP | Alex, Sam, Jo\u2026", "Sam", ONE),
+    ("PERSON | John Smith\nPERSON | John Jones", "John Smith", ONE),
+    ("PERSON | Sam\nPERSON | sam_k", "Sam", ONE), ("PERSON | Sam\nPERSON | Sam, Alex", "Sam", ONE),
+    ("PERSON | Sam\nGROUP | Team Sam", "Sam", ONE), ("PERSON | Sam\nGROUP | Sam, Sam Smith", "Sam", ONE),
+    ("PERSON | Sam\nGROUP | Sam, Alex\nPERSON | Sam Smith", "Sam", ONE),
+    ("PERSON | John Smith\nPERSON | John Sm...", "John Smith", ONE),        # cut off: partial
+    ("PERSON | Sam\nPERSON | Sam\u2026", "Sam", ONE),
+    ("PERSON | Sam\nGROUP | Weekend\nUSERNAME | Sam", "Sam", ONE),         # a member of the group
+    ("PERSON | Sam\nPERSON | Sam", "Sam", OTHER), ("PERSON | Sam\nGROUP | sam", "Sam", OTHER),
+    ("PERSON | Sam\nUNCLEAR | Sam", "Sam", OTHER), ("PERSON | Sam\nSam", "Sam", OTHER),
+    ("PERSON | Sam\nPERSON | Kim\nUSERNAME | @sam", "Sam", OTHER),
+    ("GROUP | Sam", "Sam", TOP), ("UNCLEAR | Sam", "Sam", TOP), ("Sam", "Sam", TOP),
+    ("GROUP | Sam, Alex\nPERSON | Sam", "Sam", TOP), ("PERSON | Sam Smith", "Sam", TOP),
+    ("PERSON | Sam\u2026", "Sam", TOP), ("GROUP | PERSON | Sam", "Sam", TOP),
+    ("PERSON | Sam, Sam Smith, Alex", "Sam", TOP), ("PERSON | Sam", "", TOP),
+    ("PERSON | Sam\nUSERNAME | sam_k", "Sam", ONE), ("PERSON | Kim\nUSERNAME | sam_k", "sam_k", ONE),
+    ("PERSON | Kim\nUSERNAME | sam\nPERSON | Sam", "Sam", OTHER),
+    ("PERSON | Kim\nUSERNAME | sam.k", "sam_k", TOP),
+    ("USERNAME | Sam", "Sam", UNREAD), ("PERSON | Sam\nUSERNAME | a\nUSERNAME | b", "Sam", UNREAD),
+    ("PERSON | Sam\nUSERNAME | UNREADABLE", "Sam", UNREAD),
+    ("", "Sam", UNREAD), (None, "Sam", UNREAD), ("PERSON | Sam\nUNREADABLE", "Sam", UNREAD),
+    ("PERSON | Sam\nGROUP | [unreadable]", "Sam", UNREAD), ("PERSON | Sam\nGROUP |", "Sam", UNREAD),
+])
+def test_search_results_verdict(listing, expected, verdict):
+    from core.config import search_results_verdict
+    assert search_results_verdict(listing, expected) == verdict
 
 
 # -- the open chat's name in the question (stt-names stage 1) ------------------------------
@@ -2093,8 +2191,10 @@ def _remembered_approvals_api(memory, mode="when_unsure", seen=None):
     memory.set_profile("ask_before_sending", mode)
     for name in ("ask_before_sending_mode", "_approval_id", "_remember_send_approval",
                  "is_send_approved", "get_remembered_approvals_count",
-                 "forget_remembered_approvals", "_qm_read_name"):
+                 "forget_remembered_approvals", "_qm_read_name", "_qm_only_match"):
         setattr(api, name, getattr(Api, name).__get__(api))
+    api._qm_wait_pasted = lambda _r: None
+    api._wait_app_ready = lambda *_a: True
     return api
 
 
@@ -2109,6 +2209,7 @@ def _remembered_approvals_run(monkeypatch, memory, replies, answers, *, mode="wh
     replies = iter(json.dumps(r) for r in replies)
     answers = list(answers)
     seen = list(seen if seen is not None else [REMEMBERED_APPROVALS_CONTACT] * 3)
+    top = f"PERSON | {seen[0]}"      # the search list shows only the top result
     rec = SimpleNamespace(calls=[], keys=[], clips=[], offers=[])
     api = _remembered_approvals_api(memory, mode)
 
@@ -2142,7 +2243,8 @@ def _remembered_approvals_run(monkeypatch, memory, replies, answers, *, mode="wh
         is_app_running=lambda _a: True, switch_to_app=lambda _a: True,
         _foreground_process_matches=lambda _a: True, _get_app_search_hotkey=lambda _a: "ctrl+k",
         set_clipboard=lambda t: rec.clips.append(t) or True,
-        _vision_read=lambda q: ((seen.pop(0), True) if seen else ("", False)),
+        _vision_read=lambda q: ((top, True) if q == QM_RESULTS_QUESTION
+                                else (seen.pop(0), True) if seen else ("", False)),
         last_result_text="",
     )
     monkeypatch.setattr("core.agent.requests.post", lambda *_a, json=None, **_k: SimpleNamespace(
@@ -2465,6 +2567,8 @@ def _quick_message_checks_api(monkeypatch, answers):
     api.screen.mark_action = lambda: setattr(api.screen, "marks", api.screen.marks + 1)
     api.is_app_running = lambda _a: True
     api.switch_to_app = lambda _a: True
+    api._foreground_process_matches = lambda _a: True
+    api._wait_app_ready = lambda *_a: True
     api._get_app_search_hotkey = lambda _a: "ctrl+k"
     api.last_result_text = ""
     api.keys, api.clips, api.prompts = [], [], []
@@ -2507,6 +2611,223 @@ def test_happy_path_sends_with_three_checks_and_neutral_prompts(monkeypatch):
     assert api.screen.marks == 3                 # each check reads a frame after the keys
 
 
+# -- a list that is still updating, a freshly opened app, another window in front -----------
+
+def test_a_result_list_that_is_still_filling_in_is_read_again(monkeypatch, capsys):
+    api = _quick_message_checks_api(monkeypatch, ["Someone Else", RECIPIENT, RECIPIENT, RECIPIENT])
+    assert _send(api) is True
+    assert api.keys.count("ctrl+k") == 1 and api.keys.count("enter") == 2
+    out = capsys.readouterr().out
+    assert "switcher check: no match\n" in out and "switcher check: exact (retry)" in out
+
+
+def test_a_search_that_missed_the_keys_is_opened_once_more(monkeypatch):
+    api = _quick_message_checks_api(monkeypatch, ["agent.py", "agent.py"] + [RECIPIENT] * 3)
+    waits = []
+    api._wait_app_ready = lambda app, limit: waits.append((app, limit)) or True
+    assert _send(api) is True
+    assert api.keys.count("ctrl+k") == 2 and api.keys.count("escape") == 1
+    assert waits == [("discord", api_mod.QM_READY_S)]
+
+
+@pytest.mark.parametrize("answers", [["Someone Else"] * 9, [None] * 9,
+                                     ["Zorblax", "Alex", "Kim", "Zorblax Q", "Lee", "Max", "Joe"]])
+def test_a_name_that_never_matches_is_never_opened_or_sent(monkeypatch, answers):
+    api = _quick_message_checks_api(monkeypatch, answers)
+    assert _send(api) is False
+    assert "enter" not in api.keys and api.clips == [RECIPIENT] * api_mod.QM_SEARCH_TRIES
+    assert len(api.prompts) <= api_mod.QM_SEARCH_TRIES * api_mod.QM_SWITCHER_LOOKS
+    assert "could not be verified" in api.last_result_text
+
+
+def test_a_changed_header_is_not_read_again_until_it_fits(monkeypatch):
+    # Only the search list may settle: a wrong header still ends it at once.
+    api = _quick_message_checks_api(monkeypatch, [RECIPIENT, "Someone Else", RECIPIENT, RECIPIENT])
+    assert _send(api) is False
+    assert api.keys.count("enter") == 1 and QUICK_MESSAGE_CHECKS_MESSAGE not in api.clips
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_a_launched_app_is_waited_for_before_any_key(monkeypatch, running):
+    api = _quick_message_checks_api(monkeypatch, [RECIPIENT] * 3)
+    events = []
+    api.is_app_running = lambda _a: running
+    api.switch_to_app = lambda _a: False            # running in the tray: no window
+    api._act_open_app = lambda _a: events.append("open") or True
+    api._wait_app_ready = lambda _a, limit: events.append((limit, list(api.keys))) or True
+    assert _send(api) is True
+    assert events == ["open", (api_mod.QM_LAUNCH_READY_S, [])]
+
+
+def test_an_open_app_is_not_waited_for(monkeypatch):
+    api = _quick_message_checks_api(monkeypatch, [RECIPIENT] * 3)
+    api._wait_app_ready = lambda *_a: pytest.fail("waited")
+    assert _send(api) is True
+
+
+@pytest.mark.parametrize("good_looks", range(6))
+def test_no_key_is_pressed_while_another_window_is_in_front(monkeypatch, good_looks):
+    # In front for the first N looks, then another window takes over for good.
+    api = _quick_message_checks_api(monkeypatch, [RECIPIENT] * 3)
+    looks = []
+    front = lambda: len(looks) <= good_looks
+    api._foreground_process_matches = lambda _a: looks.append(1) or front()
+    pressed_elsewhere = []
+    for name in ("press", "hotkey"):
+        monkeypatch.setattr(api_mod.pyautogui, name, lambda *k: (
+            api.keys.append("+".join(k)), front() or pressed_elsewhere.append(k)))
+    assert _send(api) is False
+    assert pressed_elsewhere == [] and api.keys.count("enter") <= 1
+    assert api.last_result_text.startswith("NOT SENT: another window is in front")
+
+
+# -- a display name with a username beside it is one person ------------------------------------
+
+TWO = "SoCanXan\nUSERNAME | rockyo_"
+
+
+# ---- _two_names_send: one send to ``who`` with these reads; asks nothing unless not exact ----
+def _two_names_send(monkeypatch, who, answers, app="discord"):
+    api = _quick_message_checks_api(monkeypatch, answers)
+    api.asked = []
+    api._send_confirm = lambda exact: (exact or bool(api.asked.append(who)), False)
+    api.sent = Api._act_quick_message(api, f"{app}|{who}|{QUICK_MESSAGE_CHECKS_MESSAGE}")
+    return api
+
+
+@pytest.mark.parametrize("app", ["discord", "slack", "telegram"])
+@pytest.mark.parametrize("who", ["SoCanXan", "socanxan", "rockyo_", "@Rockyo_"])
+@pytest.mark.parametrize("header", ["SoCanXan", TWO, "rockyo_"])
+def test_either_name_of_the_row_sends_without_asking(monkeypatch, app, who, header):
+    results = f"PERSON | {TWO}\nGROUP | SoCanXan, Alex\nGROUP | SoCanXan and rockyo_ fans"
+    api = _two_names_send(monkeypatch, who, [TWO, results, header, header], app)
+    assert api.sent is True and api.asked == [] and api._qm_open_chat == ""
+    assert api.keys.count("ctrl+k") == 1 and api.keys.count("enter") == 2
+
+
+@pytest.mark.parametrize("who", ["rockyo", "SoCanXa", "SoCanXan rockyo_", "Someone Else"])
+def test_a_name_that_is_not_exactly_one_of_the_two_opens_nothing(monkeypatch, who):
+    api = _two_names_send(monkeypatch, who, [TWO] * 6)
+    assert api.sent is False and "enter" not in api.keys
+
+
+@pytest.mark.parametrize("header", ["Alex", "SoCanXan\nUSERNAME | other_one", "rocky"])
+def test_a_header_of_somebody_else_still_stops_a_two_name_send(monkeypatch, header):
+    api = _two_names_send(monkeypatch, "SoCanXan", [TWO, f"PERSON | {TWO}", header])
+    assert api.sent is False and api.keys.count("enter") == 1
+    assert QUICK_MESSAGE_CHECKS_MESSAGE not in api.clips
+
+
+def test_a_chat_that_changes_before_enter_still_stops_a_two_name_send(monkeypatch):
+    api = _two_names_send(monkeypatch, "rockyo_", [TWO, f"PERSON | {TWO}", "SoCanXan", "Alex"])
+    assert api.sent is False and api.keys.count("enter") == 1
+
+
+@pytest.mark.parametrize("other", ["PERSON | SoCanXan\nUSERNAME | other_one",
+                                   "PERSON | Alex\nUSERNAME | socanxan"])
+def test_a_second_row_with_that_name_as_either_name_asks(monkeypatch, other):
+    api = _two_names_send(monkeypatch, "SoCanXan", [TWO, f"PERSON | {TWO}\n{other}", TWO])
+    assert api.asked == ["SoCanXan"] and api.sent is False
+
+
+@pytest.mark.parametrize("answer, expected, row, result", [
+    ("Sam | Work", "Sam", ("", ""), (False, False)),             # one name with a bar in it
+    ("Sam sam_k", "Sam", ("", ""), (False, False)),              # run together: not guessed
+    ("Sam\u2026\nUSERNAME | sam_k", "Sam", ("", ""), (False, False)),
+    ("Sam\nUSERNAME | sam.k", "sam_k", ("", ""), (False, False)),
+    ("Sam\nUSERNAME |", "Sam", ("", ""), (True, True)),
+    ("USERNAME | sam", "Sam", ("", ""), (False, False)),
+    ("Sam", "sam_k", ("Sam", ""), (False, False)),               # no username seen in the row
+    ("Sam", "sam_k", ("Sam", "sam_k"), (True, True)),
+    ("Sam", "sam_k", ("Sam\u2026", "sam_k"), (False, False)),
+    ("Jonathon Smith", "Jonathan Smith", ("", ""), (True, False)),   # one name: as before
+])
+def test_chat_match(answer, expected, row, result):
+    from core.config import chat_match
+    assert chat_match(answer, expected, row) == result
+
+
+# ---- _ready_api: _wait_app_ready over a script of (window, named controls) looks ----
+def _ready_api(monkeypatch, looks, state="visible"):
+    import core.click_handler as ch
+
+    api = Api.__new__(Api)
+    clock, looks, now = [0.0], list(looks), {}
+    api.switched = []
+    monkeypatch.setattr(api_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(api_mod.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(Api, "_user_stepped_in", lambda _s: False)
+
+    def front(_a):
+        now["look"] = looks.pop(0) if len(looks) > 1 else looks[0]
+        return now["look"] is not None
+
+    api._foreground_process_matches = front
+    api.app_window_state = lambda _a: (state, "")
+    api.switch_to_app = lambda a: api.switched.append(a) or True
+    monkeypatch.setattr(ch, "_foreground_root", lambda: now["look"][0])
+    monkeypatch.setattr(ch, "read_controls", lambda _h: (
+        {"rows": [], "never_read": True} if now["look"][1] is None else
+        {"rows": [{"type": "Button", "name": f"Item {i}", "enabled": True}
+                  for i in range(now["look"][1])]
+         + [{"type": "Button", "name": n, "enabled": True} for n in ("Minimize", "Close")]}))
+    api.clock = clock
+    return api
+
+
+def test_a_splash_then_a_loading_window_is_not_ready_until_its_controls_show(monkeypatch, capsys):
+    # splash (1), nothing in front, the main window empty, then filled in.
+    api = _ready_api(monkeypatch, [(1, 0), (1, 0), None, (2, 0), (2, 2), (2, 20), (2, 40)])
+    assert Api._wait_app_ready(api, "someapp", 25) is True
+    assert api.switched == ["someapp"] and 1.5 < api.clock[0] < 2.5
+    assert "[AppReady] ready after" in capsys.readouterr().out
+
+
+def test_a_window_that_changes_between_looks_is_not_ready_yet(monkeypatch):
+    api = _ready_api(monkeypatch, [(1, 9), (2, 9), (2, 9)])
+    assert Api._wait_app_ready(api, "someapp", 25) is True
+    assert api.clock[0] == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize("looks, state", [([(1, 0)], "visible"), ([None], "hidden")])
+def test_an_app_that_never_shows_controls_ends_the_wait_at_its_limit(monkeypatch, looks, state):
+    api = _ready_api(monkeypatch, looks, state)
+    assert Api._wait_app_ready(api, "someapp", 5) is False
+    assert 5 <= api.clock[0] < 5.5 and api.switched == []
+
+
+def test_the_ready_wait_ends_for_the_user_and_for_a_never_read_window(monkeypatch):
+    api = _ready_api(monkeypatch, [(1, None)])
+    assert Api._wait_app_ready(api, "someapp", 25) is False and api.clock[0] == 0
+    monkeypatch.setattr(Api, "_user_stepped_in", lambda _s: True)
+    assert Api._wait_app_ready(api, "someapp", 25) is False and api.clock[0] == 0
+
+
+@pytest.mark.parametrize("reads, label", [
+    ([{"text": ""}, {"text": f"{RECIPIENT}\n"}], "has the name"),
+    ([{"text": "something private"}], "other text"),
+    ([{"why": "not-a-text-field"}], "not readable"), ([None], "not readable"),
+])
+def test_the_paste_wait_logs_a_label_only(monkeypatch, capsys, reads, label):
+    api, clock, reads = Api.__new__(Api), [0.0], list(reads)
+    monkeypatch.setattr(api_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(api_mod.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    api._read_focused_text = lambda: reads.pop(0) if len(reads) > 1 else reads[0]
+    Api._qm_wait_pasted(api, RECIPIENT)
+    assert capsys.readouterr().out == f"[QuickMessage] focused field: {label}\n"
+    assert clock[0] < api_mod.QM_PASTE_WAIT_S + 0.2
+
+
+def test_the_result_list_prompt_is_neutral_and_reads_a_fresh_frame(monkeypatch):
+    api = _quick_message_checks_api(monkeypatch, [RECIPIENT, f"PERSON | {RECIPIENT}",
+                                                  RECIPIENT, RECIPIENT])
+    api._send_confirm = lambda exact: (exact, False)
+    assert _send(api) is True
+    assert api.prompts == [QM_SWITCHER_QUESTION, QM_RESULTS_QUESTION,
+                           QM_HEADER_QUESTION, QM_HEADER_QUESTION]
+    assert RECIPIENT not in "".join(api.prompts) and api.screen.marks == 4
+
+
 def test_no_vision_prompt_contains_the_recipient_or_the_message(monkeypatch):
     api = _quick_message_checks_api(monkeypatch, [RECIPIENT, RECIPIENT, RECIPIENT])
     _send(api)
@@ -2546,7 +2867,8 @@ def test_switcher_mismatch_types_and_presses_nothing(monkeypatch):
     assert "enter" not in api.keys
     assert QUICK_MESSAGE_CHECKS_MESSAGE not in api.clips
     assert api.keys[-1] == "escape"
-    assert len(api.prompts) == 1
+    assert set(api.prompts) == {QM_SWITCHER_QUESTION}       # looked again, never went on
+    assert len(api.prompts) <= api_mod.QM_SEARCH_TRIES * api_mod.QM_SWITCHER_LOOKS
 
 
 def test_header_mismatch_types_nothing_and_never_sends(monkeypatch):

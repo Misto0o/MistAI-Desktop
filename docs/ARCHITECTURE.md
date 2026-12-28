@@ -901,7 +901,25 @@ open chat is Y. Send '...' to Y on app?" (`Api._qm_open_chat`; `_send_gate`'s ho
 else `_send_name_state` / `Api._send_name_confirm`; no hook = nothing typed, fail closed); an
 exact or case/space/punctuation-only match never shows both. In when_unsure a send is not asked
 about only when one thing the user said (`authority.user_send_words`: the request, an answer, or,
-once the user corrected the task, only that correction) holds both the recipient and the message.
+once the user corrected the task, only that correction) holds both the recipient and the message,
+and the match is exact. Exact also needs nobody else in the search list to have that name: with the
+switcher still open, `Api._qm_only_match` reads the whole visible list
+(`config.search_results_verdict`: each row is PERSON, GROUP or UNCLEAR; the top one must be a
+PERSON whose display name or username is exactly the name said, and no other row may be exactly
+it: display name, username or chat title; "Sam Smith", "Sam, Alex" and "Team Sam" don't count for
+"Sam"; one extra vision read, in when_unsure only, since always has asked already). A second row
+of that name, an unclear top row or an unreadable list =
+asked. Rows scrolled out of view are not seen. Log: `[QuickMessage] results check: <label>`.
+quick_message readiness: an app Mist had to open is waited for (`Api._wait_app_ready`, up to 25 s:
+in front, with 3+ named controls on two looks; a splash has none; `[AppReady]`), the pasted name
+is waited for in the focused field (`_qm_wait_pasted`), the top result is read again until it
+matches or repeats (`_qm_read_name(settle=True)`), and the search is opened at most twice. Before
+every key the app must be in front, else NOT SENT. (2026-12-28: after a launch the
+first look saw the window behind Discord's loading one.) A row or header with a display name and a
+username is one person: vision gives the username on its own `USERNAME |` line and
+`config.chat_match` needs one of the two to be exactly the name said (a username ignores only case
+and a leading @; close = no match); the opened chat's header may show the row's other name, but a
+different username is another person.
 SECRETS IN OUTGOING TEXT (`authority.outgoing_secret_kinds`, `config.outgoing_secrets`): the one
 check for every way text leaves the PC. What looks like a password, key or card number always asks
 (`secret_outgoing`, floor), also when the user gave the value themselves, and the question names

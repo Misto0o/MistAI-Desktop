@@ -132,6 +132,11 @@ from .config import (
     process_matches,
     recipient_differs,
     recipient_match,
+    chat_match,
+    shown_names,
+    search_results_verdict,
+    RESULTS_ONE_MATCH,
+    RESULTS_UNREADABLE,
     restore_after_task_enabled,
     secret_output_reason,
     shown_chat_name,
@@ -200,12 +205,32 @@ _RESULT_MEMORY_CHARS = 20_000
 # to agree); the answer is compared locally (config.recipient_match).
 QM_SWITCHER_QUESTION = (
     "The quick-switcher/search box is open. Reply with ONLY the exact name of "
-    "the top highlighted conversation result, as displayed."
+    "the top highlighted conversation result, as displayed. If that same row "
+    "also shows a username beside the display name, add it on the next line as "
+    "USERNAME | the username."
+)
+QM_RESULTS_QUESTION = (
+    "The quick-switcher/search box is open. List EVERY result shown in it, from "
+    "the top, one per line and nothing else, as KIND | name. KIND is PERSON for a "
+    "chat with one person, GROUP for a group chat, channel or server, and UNCLEAR "
+    "when the screen does not show which. The name is the result's main name "
+    "exactly as displayed. If a row also shows a username beside its display name, "
+    "add it on the next line as USERNAME | the username. Keep repeated names. "
+    "Write UNREADABLE for a name you cannot read."
 )
 QM_HEADER_QUESTION = (
     "Reply with ONLY the exact name shown in the header of the currently open "
-    "chat, as displayed."
+    "chat, as displayed. If the header also shows that person's username, add it "
+    "on the next line as USERNAME | the username."
 )
+# quick_message's waits (seconds) and tries: none of them accepts a name the
+# checks above would not.
+QM_SEARCH_TRIES = 2         # times the app's search is opened
+QM_SWITCHER_LOOKS = 3       # vision looks at its top result, each time
+QM_SETTLE_GAP_S = 0.4       # before looking again
+QM_PASTE_WAIT_S = 1.0       # for the pasted name to show in the field
+QM_LAUNCH_READY_S = 25.0    # for an app Mist just opened (splash, login, loading)
+QM_READY_S = 4.0            # before opening the search again
 # Remembered "Always for this person" approvals (quick_message): profile keys
 # APPROVED_PREFIX + HMAC-SHA256(approval_key, app|recipient), value "1". No
 # name is stored; "approval_key" is a random per-install key.
@@ -10096,13 +10121,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             )
             return False
 
-        if self.is_app_running(app):
-            if not self.switch_to_app(app):
-                if not self._act_open_app(app):
-                    return False
-        else:
-            if not self._act_open_app(app):
-                return False
+        launched = not (self.is_app_running(app) and self.switch_to_app(app))
+        if launched and not self._act_open_app(app):
+            return False
         time.sleep(0.3)
 
         # The user stopped the task or stepped in between two of these steps:
@@ -10114,37 +10135,69 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self.last_result_text = f"The user stepped in. The message was NOT sent. {where}".strip()
             return True
 
+        # Every key below goes to the window in front: it must be the app's.
+        def wrong_window(where=""):
+            if self._foreground_process_matches(app):
+                return False
+            print("[QuickMessage] another window is in front; not sent")
+            self.last_result_text = (f"NOT SENT: another window is in front instead of {app}, so "
+                                     f"no more keys were pressed. {where}").strip()
+            return True
+
         hotkey = self._get_app_search_hotkey(app)
-        if stepped_in(""):
-            return False
-        pyautogui.hotkey(*hotkey.split("+"))
-        time.sleep(0.5)
+        # A window that just opened may be a splash or still loading and drop
+        # keys, and a result list may still be filling in: wait until the app
+        # is ready, look again until the list settles, and open the search
+        # once more before giving up. Every look must match the name.
+        for attempt in range(QM_SEARCH_TRIES):
+            if attempt:
+                print("[QuickMessage] opening the search again")
+            if launched or attempt:
+                self._wait_app_ready(app, QM_LAUNCH_READY_S if launched else QM_READY_S)
+            if stepped_in(""):
+                return False
+            if not self._foreground_process_matches(app):
+                self.switch_to_app(app)
+            if wrong_window():
+                return False
+            pyautogui.hotkey(*hotkey.split("+"))
+            time.sleep(0.5)
 
-        # -- Recipient: never paste unverified clipboard content ------------
-        if not self.set_clipboard(recipient):
-            self.last_result_text = (
-                f"Could not put '{recipient}' on the clipboard (clipboard was "
-                f"locked by another app). Nothing was typed or sent -- retry, "
-                f"or use the manual messaging flow."
-            )
+            # -- Recipient: never paste unverified clipboard content --------
+            if not self.set_clipboard(recipient):
+                self.last_result_text = (
+                    f"Could not put '{recipient}' on the clipboard (clipboard was "
+                    f"locked by another app). Nothing was typed or sent -- retry, "
+                    f"or use the manual messaging flow."
+                )
+                if self._foreground_process_matches(app):
+                    pyautogui.press("escape")
+                return False
+            time.sleep(0.1)
+            if stepped_in("The app's search box may still be open.") or wrong_window():
+                return False
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.press("delete")
+            pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.3)
+            self._qm_wait_pasted(recipient)
+
+            # Confirm the quick-switcher actually resolved to this person
+            # BEFORE committing. Vision is asked only what is shown (never the
+            # expected name) and its answer is compared here
+            # (config.recipient_match): prose, prefixes (Ann/Anna) or an
+            # uncertain answer don't match. Vision only: the appended
+            # accessibility-tree text of read_screen_text must not be in these
+            # answers.
+            found, exact_switcher, seen = self._qm_read_name(
+                QM_SWITCHER_QUESTION, recipient, "switcher", settle=True)
+            if found == "match":
+                break
+            if stepped_in("The app's search box may still be open.") or wrong_window():
+                return False
             pyautogui.press("escape")
-            return False
-        time.sleep(0.1)
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.press("delete")
-        pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.3)
-
-        # Confirm the quick-switcher actually resolved to this person BEFORE
-        # committing. Vision is asked only what is shown (never the expected
-        # name) and its answer is compared here (config.recipient_match):
-        # prose, prefixes (Ann/Anna) or an uncertain answer don't match.
-        # Vision only: the appended accessibility-tree text of
-        # read_screen_text must not be in these answers.
-        found, exact_switcher, seen = self._qm_read_name(
-            QM_SWITCHER_QUESTION, recipient, "switcher")
+            time.sleep(0.3)
         if found != "match":
-            pyautogui.press("escape")
             self.last_result_text = (
                 f"The quick-switcher's top result could not be verified as "
                 f"'{recipient}' (saw: {seen[:120]}). Nothing was sent. Use "
@@ -10152,14 +10205,26 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             )
             return False
 
-        if stepped_in("The app's search box may still be open."):
+        # The row's display name and username are one person: the open chat's
+        # header may show either of them.
+        row = shown_names(seen)
+
+        # The top result alone does not show a second "Sam" below it. Read only
+        # when the answer decides whether to ask (_send_confirm) and the match
+        # is exact so far. Only another row of exactly this name counts; that,
+        # or an unclear or unreadable list = not exact.
+        only_match = True
+        if exact_switcher and callable(getattr(self, "_send_confirm", None)):
+            only_match = self._qm_only_match(recipient)
+
+        if stepped_in("The app's search box may still be open.") or wrong_window():
             return False
         pyautogui.press("enter")
         time.sleep(0.8)
 
         # -- Verify the open conversation before typing the message ---------
         found, exact_header, header = self._qm_read_name(
-            QM_HEADER_QUESTION, recipient, "header")
+            QM_HEADER_QUESTION, recipient, "header", row=row)
         if found != "match":
             self.last_result_text = (
                 f"Opened a conversation, but its header could not be verified as "
@@ -10167,12 +10232,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 "Verify the exact contact name with ask_user before retrying."
             )
             return False
-        # Both checks named exactly this person (a close match is not exact).
-        self._last_send_exact = bool(exact_switcher and exact_header)
+        # Both checks named exactly this person (a close match is not exact)
+        # and no other search result has exactly that name.
+        self._last_send_exact = bool(exact_switcher and exact_header and only_match)
         # A close match whose name is not the requested one (case, spaces and
         # punctuation ignored) is never passed as the same person: the
         # question shows both names (AgentLoop._send_question).
-        differs = recipient_differs(header, recipient)
+        differs = not exact_header and recipient_differs(header, recipient)
         self._qm_open_chat = (shown_chat_name(header) or "a different name") if differs else ""
 
         # Ask before sending, "when_unsure": AgentLoop deferred the question
@@ -10217,6 +10283,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             )
             return False
         time.sleep(0.1)
+        if wrong_window():
+            return False
         pyautogui.hotkey("ctrl", "a")
         pyautogui.press("delete")
         pyautogui.hotkey("ctrl", "v")
@@ -10226,7 +10294,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         # One retry when the header can't be read; unreadable twice or a
         # different name -> Enter is never pressed.
         found, _, _ = self._qm_read_name(QM_HEADER_QUESTION, recipient, "final",
-                                         retry_unreadable=True)
+                                         retry_unreadable=True, row=row)
         if found != "match":
             print("[QuickMessage] final check failed; Enter not pressed")
             self.last_result_text = (
@@ -10234,7 +10302,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 "text box, unsent."
             )
             return False
-        if stepped_in("Its text may still be in the chat's text box."):
+        if (stepped_in("Its text may still be in the chat's text box.")
+                or wrong_window("Its text may still be in the chat's text box.")):
             return False
         pyautogui.press("enter")
 
@@ -10245,14 +10314,69 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self.last_result_text = f"Sent to '{recipient}' in {app}"
         return True
 
-    def _qm_read_name(self, question, recipient, label, retry_unreadable=False):
+    # Title: wait until the app's window shows its real content
+    def _wait_app_ready(self, app, limit):
+        """True once the app's window is in front and lists its own named
+        controls on two looks in a row (a splash or a loading screen has
+        none). False after ``limit`` seconds, when the user steps in, or for a
+        window that may not be read; the caller's own checks still decide.
+        Works for any app that exposes controls; logs numbers only."""
+        from . import click_handler as ch
+
+        t0, good, last = time.monotonic(), 0, 0
+        while True:
+            if Api._user_stepped_in(self):
+                return False
+            hwnd, named = 0, 0
+            if self._foreground_process_matches(app):
+                hwnd = ch._foreground_root()
+                got = ch.read_controls(hwnd)
+                if got.get("never_read"):
+                    return False
+                named = ch.order_controls(got["rows"])[1].get("named_content", 0)
+            elif self.app_window_state(app)[0] == "visible":
+                self.switch_to_app(app)         # the real window opened behind
+            good = (good + 1 if hwnd == last else 1) if named >= ch.LOW_INFO_NAMED else 0
+            last = hwnd
+            waited = time.monotonic() - t0
+            if good >= 2 or waited >= limit:
+                print(f"[AppReady] {'ready' if good >= 2 else 'not confirmed'} after "
+                      f"{waited:.1f}s ({named} named controls)")
+                return good >= 2
+            time.sleep(0.3)
+
+    # Title: wait until the pasted name shows in the focused text field
+    def _qm_wait_pasted(self, recipient):
+        """A short wait, not a check: an app whose field can't be read goes
+        on to the vision checks. Logs a fixed label only."""
+        deadline, label = time.monotonic() + QM_PASTE_WAIT_S, "not readable"
+        while True:
+            text = (self._read_focused_text() or {}).get("text")
+            if text is None:
+                break
+            label = "has the name" if recipient.casefold() in text.casefold() else "other text"
+            if label == "has the name" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        print(f"[QuickMessage] focused field: {label}")
+
+    def _qm_read_name(self, question, recipient, label, retry_unreadable=False, settle=False,
+                      row=("", "")):
         """(found, exact, seen) for one quick_message recipient check: found is
         "match", "mismatch" or "unreadable" (vision failed, nothing readable,
         or NOT VISIBLE ON SCREEN). With retry_unreadable, an unreadable answer
-        is read once more. Logs the label and verdict only, never a name."""
-        attempts = 2 if retry_unreadable else 1
-        seen, found, exact = "", "unreadable", False
+        is read once more. settle (a search list that may still be updating):
+        anything but a match is read again, until two answers in a row are the
+        same or QM_SWITCHER_LOOKS. row: the opened result's display name and
+        username (config.chat_match). Logs the label and verdict only, never a name."""
+        attempts = QM_SWITCHER_LOOKS if settle else 2 if retry_unreadable else 1
+        seen, found, exact, before = "", "unreadable", False, None
         for attempt in range(attempts):
+            if settle and attempt:
+                if seen == before:
+                    break
+                before = seen
+                time.sleep(QM_SETTLE_GAP_S)
             mark = getattr(getattr(self, "screen", None), "mark_action", None)
             if callable(mark):
                 mark()      # our own keystrokes changed the screen: no older frame
@@ -10263,12 +10387,31 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 print(f"[QuickMessage] {label} check: unreadable"
                       f"{' (retry)' if attempt else ''}")
                 continue
-            matched, exact = recipient_match(seen, recipient)
+            matched, exact = chat_match(seen, recipient, row, match=recipient_match)
             found = "match" if matched else "mismatch"
             print(f"[QuickMessage] {label} check: "
-                  f"{'exact' if exact else 'close' if matched else 'no match'}")
-            break
+                  f"{'exact' if exact else 'close' if matched else 'no match'}"
+                  f"{' (retry)' if attempt else ''}")
+            if matched or not settle:
+                break
         return found, exact, seen
+
+    # Title: is the recipient the only search result that fits the name?
+    def _qm_only_match(self, recipient):
+        """False unless the top result is clearly this one person and no other
+        result has exactly that name (config.search_results_verdict). Logs the verdict
+        label only, never a name."""
+        mark = getattr(getattr(self, "screen", None), "mark_action", None)
+        if callable(mark):
+            mark()
+        seen, ok = self._vision_read(QM_RESULTS_QUESTION)
+        seen = str(seen or "")
+        if not ok or not seen.strip() or NOT_VISIBLE_ON_SCREEN.lower() in seen.lower():
+            verdict = RESULTS_UNREADABLE
+        else:
+            verdict = search_results_verdict(seen, recipient)
+        print(f"[QuickMessage] results check: {verdict}")
+        return verdict == RESULTS_ONE_MATCH
 
     def _act_type_search(self, param):
         # Types into the window in front, then presses Enter: the same input

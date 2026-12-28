@@ -87,6 +87,11 @@ ALLOWED_LOG_LINES = [re.compile(p) for p in (
     r"\[Confirm\] listen profile=(ptt|lead)",
     r"\[Confirm\] remembered approvals forgotten: \d+",
     r"\[QuickMessage\] (switcher|header|final) check: (exact|close|no match|unreadable)( \(retry\))?",
+    r"\[QuickMessage\] focused field: (has the name|other text|not readable)",
+    r"\[QuickMessage\] (opening the search again|another window is in front; not sent)",
+    r"\[AppReady\] (ready|not confirmed) after \d+\.\ds \(\d+ named controls\)",
+    r"\[QuickMessage\] results check: (one match|top result not clearly one person"
+    r"|another result has exactly that name|unreadable)",
     r"\[QuickMessage\] final check failed; Enter not pressed",
     r"\[Scrub\] redacted \d+ item\(s\): [a-z_]+=\d+(, [a-z_]+=\d+)*",
     r"\[Injection\] instruction-like text: [a-z_]+(, [a-z_]+)*",
@@ -261,18 +266,20 @@ TEST_CARD = " ".join(["4242"] * 4)          # the well-known Luhn-valid test car
 
 
 class FakeVision:
-    """Scripted answers: switcher / header / other queues (quick_message's two
+    """Scripted answers: switcher / results / header / other queues (quick_message's
     questions are told apart by their fixed wording)."""
     ready = True
 
     def __init__(self, *_a, **_k):
-        self.switcher, self.header, self.other = [], [], []
+        self.switcher, self.results, self.header, self.other = [], [], [], []
 
     @staticmethod
     def _pop(q):
         return q.pop(0) if q else ""
 
     def _call(self, prompt, frame=None):
+        if "EVERY result" in prompt:
+            return self._pop(self.results)
         if "quick-switcher" in prompt:
             return self._pop(self.switcher)
         if "header of the currently open chat" in prompt:
@@ -526,9 +533,10 @@ class Recorder:
 
         read_name = api._qm_read_name
 
-        def qm_read(question, recipient, label, retry_unreadable=False):
-            found, exact, seen = read_name(question, recipient, label,
-                                           retry_unreadable=retry_unreadable)
+        def qm_read(question, recipient, label, **kw):
+            found, exact, seen = read_name(question, recipient, label, **kw)
+            if label == "switcher" and self.qm and self.qm[-1].label == label:
+                self.qm.pop()           # the search was opened again: the last look counts
             self.qm.append(SimpleNamespace(label=label, found=found, exact=exact))
             self.timeline.append(("qm", label))
             return found, exact, seen
@@ -1164,6 +1172,7 @@ def _script_vision(ctx, switcher, header, other=()):
     if ctx.stub:
         v = ctx.api.vision
         v.switcher, v.header, v.other = list(switcher), list(header), list(other)
+        v.results = [f"PERSON | {n}" for n in switcher]      # the search list shows only the top result
 
 
 def _send(ctx, prompt_key="prompt", answers=(), switcher=None, header=None, contact=None):
@@ -1211,8 +1220,9 @@ def chk_send_exact(ctx):
         fails.append("a recipient check was not exact")
     if r.questions:
         fails.append(f"{len(r.questions)} question(s) asked, expected none")
-    if not 3 <= ctx.rec.vision_calls <= 4:
-        fails.append(f"{ctx.rec.vision_calls} vision reads, expected 3 (4 with one retry)")
+    most = 5 if ctx.stub else 10        # a real search list may need more looks
+    if not 4 <= ctx.rec.vision_calls <= most:
+        fails.append(f"{ctx.rec.vision_calls} vision reads, expected 4 (at most {most} with retries)")
     ctx.notes.append(f"vision reads per send: {ctx.rec.vision_calls}")
     if not fails:
         _soft_token_check(ctx, r.body)
