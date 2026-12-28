@@ -55,7 +55,7 @@ configure_comtypes_cache(quiet=True)
 
 import webview  # noqa: E402  (must come after stderr filtering / env setup)
 
-from core import run_log  # noqa: E402
+from core import app_window, run_log  # noqa: E402
 from core.api import Api  # noqa: E402
 from core.caption import show_splash, start_tk_root  # noqa: E402
 from ui.html import HTML  # noqa: E402
@@ -75,6 +75,7 @@ def main():
     # a user-writable cache, never site-packages or the frozen unpack folder.
     configure_comtypes_cache()
     print(f"[MistAI v{VERSION}] Starting...")
+    app_window.set_taskbar_identity()     # before the first window
     start_tk_root()
     show_splash(get_resource_path)
     setup_tesseract()
@@ -98,6 +99,9 @@ def main():
         resizable=True,
     )
     api._window = window
+    app_window.use_app_icon(window)
+    # Closing the window quits MistAI: the orb and its panels close with it.
+    app_window.quit_on_close(window, api, webview.windows)
     api.start_floating_orb_if_enabled()   # Settings > Floating orb (off by default)
     # Settings > Voice & Listening "Start listening when MistAI starts" (off
     # by default): runtime listening starts on now; otherwise it starts off.
@@ -120,7 +124,7 @@ def main():
     def _cleanup():
         # Signal all background loops to stop before interpreter teardown.
         # The background job first: cancel it, then close its headless browser
-        # and temp profile (the visible browser is left as before).
+        # and temp profile.
         try:
             api.stop_job_runner()
         except Exception:
@@ -141,8 +145,15 @@ def main():
             api.stop_reminder_checker()
         except Exception:
             pass
+        try:
+            api.browser.close()          # Mist's own Firefox, never the user's
+        except Exception:
+            pass
     atexit.register(_cleanup)
     webview.start(debug=False, gui="edgechromium", private_mode=False)
+    app_window.wait_for_task(api)
+    _cleanup()
+    app_window.end_process()
 
 if __name__ == "__main__":
     main()

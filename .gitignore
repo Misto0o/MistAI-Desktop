@@ -36,8 +36,10 @@ dist/
 Thumbs.db
 desktop.ini
 
-# Claude Code (local only; CLAUDE.md and shared .claude/ settings stay tracked)
-.claude/settings.local.json
+# Claude Code and internal notes (local only, never pushed)
+.claude/
+CLAUDE.md
+docs/ARCHITECTURE.md
 CLAUDE.local.md
 
 # The on-PC speech model (148 MB; CI downloads it before building)

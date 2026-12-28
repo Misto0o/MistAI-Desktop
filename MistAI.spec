@@ -47,6 +47,9 @@ splash_image = os.path.join(SPEC_DIR, 'splash.png')
 icon_path = os.path.join(SPEC_DIR, 'mistaifaviocn', 'favicon.ico')
 
 data_files = tesseract_files.copy()
+if not os.path.isfile(icon_path):
+    raise FileNotFoundError(f"Icon not found: {icon_path}")
+data_files.append((icon_path, 'mistaifaviocn'))   # the window icon (core/app_window.py)
 if os.path.exists(splash_image):
     data_files.append((splash_image, '.'))
     print(f"Found splash.png")
@@ -129,6 +132,11 @@ a = Analysis(
     noarchive=False,
 )
 
+# Playwright's install bookkeeping (.local-browsers/.links) holds the build PC's
+# full path, user name included; the app never reads it. Dropped here because
+# Playwright's own PyInstaller hook collects it too.
+a.datas = [d for d in a.datas if '.links' not in Path(d[0]).parts]
+
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
@@ -151,5 +159,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=icon_path if os.path.exists(icon_path) else None,
+    icon=icon_path,
 )

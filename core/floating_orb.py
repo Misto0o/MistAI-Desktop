@@ -2107,6 +2107,7 @@ class FloatingOrb:
         self._win = None
         self._tween = None
         self._loop_stop = threading.Event()
+        self._loop_thread = None
         self.dock = None          # side docked on ("right", ...) or None
         self._logged_dock = None
         self.click_through = False
@@ -2943,6 +2944,8 @@ class FloatingOrb:
 
     def show(self):
         """Show the orb (create it the first time). Returns True on success."""
+        if self._loop_stop.is_set():
+            return False                     # MistAI is quitting
         try:
             if self.window is None:
                 html = self._html
@@ -2977,6 +2980,16 @@ class FloatingOrb:
         if self.panels is not None:
             self.panels.hide_all()
 
+    def close(self):
+        """MistAI is quitting: hide everything and end the control loop, so it
+        opens no new panel. The windows are destroyed by app_window."""
+        self._loop_stop.set()
+        self._kick.set()
+        thread = self._loop_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(2)
+        self.hide()
+
     def _on_shown(self):
         try:
             self.hwnd = int(self.window.native.Handle.ToInt32()) or None
@@ -3008,7 +3021,9 @@ class FloatingOrb:
                         self._api.bus.subscribe(name, self.signals.on_event)
                 except Exception:
                     pass
-                threading.Thread(target=self._run, daemon=True, name="OrbControl").start()
+                self._loop_thread = threading.Thread(target=self._run, daemon=True,
+                                                     name="OrbControl")
+                self._loop_thread.start()
 
     def _guard_clicks(self):
         """Verify WS_EX_NOACTIVATE took and install the WM_MOUSEACTIVATE

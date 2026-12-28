@@ -91,6 +91,7 @@
 #   84. SUBTITLES PANEL
 #   85. WIN32 TYPED CALLS
 #   86. CONFIRMATION CARD IN THE WAITING PANEL
+#   87. CLOSING THE MAIN WINDOW
 # ============================================================
 
 """The floating orb: window, states, layout geometry, motion and panels."""
@@ -5239,3 +5240,100 @@ def test_the_card_rides_the_signal_only_with_task_panels_on():
             pass
         assert [s.get("card") for s in api.bus.signals()] == ([ORB_CARD, None, None, None]
                                                               if on else [None] * 4)
+
+
+# ============================================================
+# CLOSING THE MAIN WINDOW
+# ============================================================
+# core/app_window.py: the orb and its panels are pywebview windows, so they
+# kept the app alive after the main window was closed.
+
+class _ClosingWindow:
+    def __init__(self, windows, fail=False):
+        self.events = SimpleNamespace(closed=_ClosingHook(), before_show=_ClosingHook())
+        self.windows, self.fail, self.destroyed = windows, fail, False
+        windows.append(self)
+
+    def destroy(self):
+        self.destroyed = True
+        if self.fail:
+            raise RuntimeError("gone already")
+        self.windows.remove(self)
+
+
+class _ClosingHook(list):
+    def __iadd__(self, fn):
+        self.append(fn)
+        return self
+
+
+def _close_main(orb, stop=lambda: None, fail=False):
+    from core import app_window
+
+    windows, armed = [], []
+    main = _ClosingWindow(windows)
+    others = [_ClosingWindow(windows, fail=fail), _ClosingWindow(windows)]
+    api = SimpleNamespace(_orb=orb, stop_current_task=stop)
+    app_window.quit_on_close(main, api, windows, deadline=lambda: armed.append(1))
+    assert not armed and not any(w.destroyed for w in others)
+    windows.remove(main)                       # pywebview does this before the event
+    for fn in main.events.closed:
+        fn()
+    return main, others, armed
+
+
+def test_closing_the_main_window_closes_the_orb_and_its_panels_and_stops_the_task():
+    calls = []
+    orb = SimpleNamespace(close=lambda: calls.append("orb"))
+    main, others, armed = _close_main(orb, stop=lambda: calls.append("stop"))
+    assert calls == ["orb", "stop"] and armed == [1]
+    assert all(w.destroyed for w in others) and not main.destroyed
+
+
+def test_a_failing_quit_step_still_closes_every_window():
+    def boom():
+        raise RuntimeError("x")
+
+    _main, others, armed = _close_main(SimpleNamespace(close=boom), stop=boom, fail=True)
+    assert armed == [1] and all(w.destroyed for w in others)
+    _main, others, _armed = _close_main(None)          # the orb was never opened
+    assert all(w.destroyed for w in others)
+
+
+def test_a_closed_orb_ends_its_loop_and_never_opens_again():
+    webview = _FloatingOrbWindowWebview()
+    orb = fo.FloatingOrb(_state_api(), webview=webview, html="x")
+    assert orb.show() and len(webview.created) == 1
+    orb._loop_thread = threading.Thread(target=orb._run, daemon=True)
+    orb._loop_thread.start()
+    orb.close()
+    assert not orb._loop_thread.is_alive() and not orb.visible
+    assert webview.created[0].hidden == 1
+    assert orb.show() is False and len(webview.created) == 1
+
+
+def test_quitting_waits_for_a_stopped_task_but_not_forever():
+    from core import app_window
+
+    lock = threading.Lock()
+    api = SimpleNamespace(_agent_lock=lock)
+    assert app_window.wait_for_task(api, 0.05) and not lock.locked()
+    with lock:
+        assert app_window.wait_for_task(api, 0.05) is False
+
+
+def test_main_quits_with_its_window_and_the_build_ships_the_same_icon():
+    from core import app_window
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "assistant.py"), encoding="utf-8").read()
+    assert "app_window.quit_on_close(window, api, webview.windows)" in src
+    after = src.split("webview.start(", 1)[1]
+    assert after.index("_cleanup()") < after.index("app_window.end_process()")
+    spec = open(os.path.join(root, "MistAI.spec"), encoding="utf-8").read()
+    assert "'mistaifaviocn', 'favicon.ico'" in spec
+    assert "data_files.append((icon_path, 'mistaifaviocn'))" in spec
+    from PIL import Image
+
+    with Image.open(app_window.icon_path()) as im:
+        assert {(16, 16), (32, 32), (48, 48), (256, 256)} <= im.info["sizes"]

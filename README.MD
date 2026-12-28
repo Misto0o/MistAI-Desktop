@@ -196,9 +196,6 @@ UI (pywebview, ui/html.py) ──► Api.ask_mistai (core/api.py)
   Api._exec_sync ► _act_* handlers  apps, input, files, commands, browser, messages
 ```
 
-How it fits together, and every setting: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-Rules for contributors: [CLAUDE.md](CLAUDE.md).
-
 ## Tests
 
 ```bash
