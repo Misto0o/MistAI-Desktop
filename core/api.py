@@ -3461,7 +3461,8 @@ class InitiativeActionsMixin:
         prompt = scrub_outbound(prompt)[0]
         try:
             raw = conversation._llm(self, prompt, self.current_model(),
-                                    timeout=self.SCREENQ_TIMEOUT_S, label="ScreenQ")
+                                    timeout=self.SCREENQ_TIMEOUT_S, label="ScreenQ",
+                                    system="Answer in plain text, as the message asks.")
         except Exception as e:
             print(f"[ScreenQ] text call failed ({type(e).__name__})")
             return ""
@@ -4358,6 +4359,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self._agent_task = None          # description of the running task
         self._agent_started_at = 0.0
         self._agent_generation = 0       # bumped per run; stale callbacks are ignored
+        # What the user does while a task runs (THE USER STEPS IN): the pause
+        # the agent loop checks, and the mouse/keyboard watch behind it.
+        self._task_pause = clip.TaskPause()
+        self._input_watch = None
         from .browser_session import BrowserSession
         # "Use my Firefox sign-ins" is read at each browser start.
         self.browser = BrowserSession(firefox_signins=self.get_firefox_signins)
@@ -4955,6 +4960,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         confirmation or ask_user listen, push-to-talk, or a typed answer)."""
         if getattr(getattr(self, "tts", None), "speaking", False):
             return True
+        ctl = clip.task_pause(self)
+        if ctl is not None and (ctl.waiting or ctl.has("talk")):
+            return True                             # paused: "Still working" would be wrong
         return any(getattr(self, name, None) is not None and getattr(self, name).is_set()
                    for name in ("_listen_waiting", "_ptt_waiting", "_awaiting_text_answer"))
 
@@ -5965,14 +5973,16 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
     # -- Push-to-talk -----------------------------------------------------------
 
-    _PTT_BUSY = "Mist is working. Press Stop or say stop."
+    _PTT_QUESTION_OPEN = "Answer the question on screen first."
+    _PTT_ENDING = "Mist is stopping. Try again in a moment."
     _PTT_ACTIVE = "Already listening."
     _PTT_NOTHING = "Didn't catch that"
 
     def push_to_talk(self):
         """One press, one voice command, no wake word: listen once, then run
-        the normal voice turn. Refused (mic untouched) while a task runs or a
-        conversation is active. Returns at once; the turn runs on a thread and
+        the normal voice turn. While a task runs the press pauses it and
+        the words go to it instead (_talk_to_task). Refused (mic untouched)
+        while a conversation is active. Returns at once; the turn runs on a thread and
         the page follows it through handleListenState. A press DURING a
         push-to-talk listen ends that listen early (what was said so far is
         used; nothing said: the turn ends quietly). Every press cuts Mist's
@@ -5990,7 +6000,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self._ptt_stop_event().set()
             return {"success": True, "stopped": True}
         if self._agent_lock.locked():
-            return {"success": False, "error": "busy", "message": self._PTT_BUSY}
+            return self._talk_to_task()
         if not self._conversation_lock.acquire(blocking=False):
             return {"success": False, "error": "listening", "message": self._PTT_ACTIVE}
         # The turn's timer starts at the press, so turn_thread shows the
@@ -6062,6 +6072,188 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self._ptt_waiting.clear()
         print("[PushToTalk] Stopped before any speech (cancelled)")
         idle()
+
+    # ------------------------------------------------------------
+    # THE USER STEPS IN
+    # ------------------------------------------------------------
+    # While a task runs the user can stop it (Esc twice), talk to it (Alt+M or
+    # Talk) or simply take the mouse or keyboard. live_state.InputWatch notices
+    # the user's own input, never Mist's; live_state.TaskPause holds the pause;
+    # AgentLoop waits in _pause_for_user before the next step that needs what
+    # the user is using (tools.step_input): the real mouse, keyboard or front
+    # window, or Mist's browser. Other steps go on; Talk holds every step.
+    # "continue" goes on, a stop word stops, anything else is a correction the
+    # model gets as the user's words. It is never an answer to a confirmation.
+    # Logs labels only.
+
+    PAUSE_LIMIT_S = 600        # then the task ends as unfinished ("continue" picks it up)
+    TASK_ENDED_NOTE = "That task just ended. Press Talk again."
+
+    # Title: a task starts: clear the pause and watch the user's input
+    def _start_stepping_in(self):
+        ctl = clip.task_pause(self)
+        if ctl is None:
+            ctl = self._task_pause = clip.TaskPause()
+        ctl.reset()
+        self._task_corrections = []                  # read by the planner's later phases
+        self._stop_stepping_in()
+        watch = self._input_watch = clip.InputWatch(
+            on_input=ctl.note_input,
+            on_stop=self._stop_from_escape,
+            counts=self._input_counts,
+            talk_keys=self._talk_keys)
+        watch.start()
+
+    # Title: the task ended: the input hooks go away
+    def _stop_stepping_in(self):
+        watch, self._input_watch = getattr(self, "_input_watch", None), None
+        if watch is not None:
+            watch.stop()
+
+    # Title: does the user's own input matter now?
+    def _input_counts(self, moving=False):
+        """Never while Mist waits for the user: clicking Yes, typing an answer
+        and pressing Talk are answers, not a takeover."""
+        return (self._task_pause.counts_input(moving) and config.input_pause_enabled()
+                and not self.__dict__.get("_question_open")
+                and not any(e.is_set() for e in (self._awaiting_text_answer,
+                                                 self._listen_waiting, self._ptt_waiting)))
+
+    # Title: the registered Talk shortcut as (modifier flags, key code), or None
+    def _talk_keys(self):
+        return getattr(self.__dict__.get("_talk_hk"), "current", None)
+
+    # Title: Esc twice
+    def _stop_from_escape(self):
+        if self._agent_lock.locked() and not self._stop_requested.is_set():
+            print("[Control] Esc twice -- stopping the task")
+            self.stop_current_task()
+            self._notify_js('handleSystemNote("Stopping (Esc pressed twice)...")')
+
+    # Title: has the user stopped the task or stepped in (for desktop actions with several steps)?
+    def _user_stepped_in(self):
+        ctl, stop = clip.task_pause(self), getattr(self, "_stop_requested", None)
+        return (stop is not None and stop.is_set()) or (ctl is not None and ctl.blocks("input"))
+
+    # Title: what the user's words mean for the running task
+    def _steer_kind(self, text):
+        """"stop", "continue" or "correct"."""
+        if self._normalize_utterance(text) in self._VOICE_STOP_WORDS:
+            return "stop"
+        return "continue" if conversation.looks_like_continue(text) else "correct"
+
+    # Title: give the user's words to the running task
+    def _steer(self, text):
+        kind = self._steer_kind(text)
+        print(f"[Control] the user said: {kind} ({len(str(text).split())} words)")
+        if kind == "stop":
+            self.stop_current_task()
+        else:
+            self._task_pause.resolve(text if kind == "correct" else "")
+
+    # Title: Talk pressed during a task: pause it and listen once
+    def _talk_to_task(self):
+        if self._stop_requested.is_set():
+            return {"success": False, "error": "busy", "message": self._PTT_ENDING}
+        paused = self._task_pause.waiting            # its prompt takes these words too
+        if not paused and (self.__dict__.get("_question_open")
+                           or self._awaiting_text_answer.is_set()
+                           or self._listen_waiting.is_set()):
+            return {"success": False, "error": "busy", "message": self._PTT_QUESTION_OPEN}
+        self._task_pause.request("talk")
+        self._ptt_stop_event().clear()
+        self._ptt_waiting.set()                      # a second press now ends the listen
+        try:
+            threading.Thread(target=self._talk_to_task_turn, args=(self._agent_generation,),
+                             daemon=True, name="TalkToTask").start()
+        except Exception:
+            self._ptt_waiting.clear()
+            self._task_pause.drop("talk")
+            raise
+        return {"success": True}
+
+    # Title: one listen while the task waits; nothing heard = it goes on
+    def _talk_to_task_turn(self, gen):
+        note = ""
+        try:
+            self._ptt_mic_live = False
+            self._notify_js('handleListenState("waiting","")')
+
+            def listening():
+                self._ptt_mic_live = True
+                self._notify_js('handleListenState("listening","")')
+
+            heard = self._listen_once(timeout=6, on_listening=listening, ptt=True)
+            self._ptt_waiting.clear()
+            words = "" if heard is _PTT_CANCELLED else (heard or "").strip()
+            if words:
+                self._notify_js(f'handleVoiceTurn("{esc(words)}")')
+                if gen == self._agent_generation and self._agent_lock.locked():
+                    self._steer(words)
+                else:
+                    note = self.TASK_ENDED_NOTE
+            elif heard is not _PTT_CANCELLED:
+                note = (stt.UNAVAILABLE_MESSAGE if self._speech_unavailable()
+                        else self._PTT_NOTHING)
+        except Exception as e:
+            print(f"[Control] talking to the task failed ({type(e).__name__})")
+            note = "Push-to-talk failed"
+        finally:
+            self._ptt_waiting.clear()
+            self._ptt_stop_event().clear()
+            self._task_pause.drop("talk")            # never leaves the task waiting
+            self._notify_js(f'handleListenState("idle","{esc(note)}")')
+
+    # Title: the line that says how to go on
+    def _pause_line(self, need="input"):
+        keys = self._talk_keys()
+        how = (f"Press {shortcut_label(self._saved_talk_shortcut())} and say continue"
+               if keys else "Tell me to continue")
+        what = "Mist's browser" if need == "browser" else "the computer"
+        return f"Paused, because you're using {what}. {how}, or say what to change."
+
+    # Title: the agent loop waits here until the user continues, corrects or stops
+    def _pause_for_user(self, input_mode, need=""):
+        """need: what the next step needs (tools.step_input).
+        Returns TaskPause.take(): None, ("continue", "") or ("correct",
+        words). A stop ends the wait at once (the loop sees the stop flag).
+        While paused by input the page takes a typed answer; MistAI's window
+        is not brought forward (the user is using the PC)."""
+        ctl, started, prompt = self._task_pause, time.monotonic(), None
+        try:
+            while ctl.blocks(need) and not self._stop_requested.is_set():
+                if prompt is None and not ctl.has("talk"):
+                    line = self._pause_line(need)
+                    print("[Control] paused: the user is using "
+                          + ("Mist's browser" if need == "browser" else "the computer"))
+                    ctl.waiting = True
+                    with self._answer_lock:
+                        self._pending_answer = None
+                        self._answer_event.clear()
+                        self._awaiting_text_answer.set()
+                    prompt = waiting_scope(self, "ask", input_mode, line)
+                    prompt.__enter__()
+                    self._notify_js(f'showAskUserPrompt("{esc(line)}")')
+                    call_speech(self.speak, line, kind="question")
+                if prompt is not None and self._answer_event.is_set():
+                    with self._answer_lock:
+                        said, self._pending_answer = self._pending_answer, None
+                        self._answer_event.clear()
+                    if str(said or "").strip() and not self._stop_requested.is_set():
+                        self._steer(said)
+                        continue
+                if time.monotonic() - started > self.PAUSE_LIMIT_S:
+                    print("[Control] paused too long -- the task ends unfinished")
+                    self.stop_current_task()
+                    break
+                ctl.wait(0.1)
+        finally:
+            ctl.waiting = False
+            if prompt is not None:
+                self._awaiting_text_answer.clear()
+                prompt.__exit__(None, None, None)
+                self._notify_js("closeAskPrompt()")
+        return ctl.take(need)
 
     # ------------------------------------------------------------
     # TALK SHORTCUT
@@ -7321,6 +7513,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 with self._agent_state_lock:
                     if my_gen != self._agent_generation:
                         return  # stale callback from an older run; ignore
+                    self._stop_stepping_in()
                     self._agent_task = None
                     try:
                         self._agent_lock.release()
@@ -7360,6 +7553,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             if input_mode == "voice":
                 heartbeat = self._start_heartbeat(my_gen)
             spare_shell.start()
+            self._start_stepping_in()
             if resume_rec:
                 self.agent.resume_project(
                     resume_rec,
@@ -7426,6 +7620,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             # forever. Once the thread is running, its own callback releases.
             if gate_taken and not thread_started:
                 self._cancel_heartbeat(heartbeat)
+                self._stop_stepping_in()
                 with self._agent_state_lock:
                     self._agent_task = None
                     try:
@@ -7716,6 +7911,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 return self._act_remember(param)
             elif action == "recall":
                 facts = self.recall_facts(query=param)
+                own = self.memory.recall_facts(query=param, limit=5, user_only=True)
+                if not set(facts) <= {*own, *recall_builtin(param, limit=5)}:
+                    config.mark_untrusted(self, "facts")     # saved from outside text
                 self.last_result_text = (
                     "Recalled facts: " + " | ".join(str(f) for f in facts[:5])
                     if facts
@@ -9602,7 +9800,18 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 return False
         time.sleep(0.3)
 
+        # The user stopped the task or stepped in between two of these steps:
+        # their hands may be anywhere, so nothing more is typed or sent.
+        def stepped_in(where):
+            if not Api._user_stepped_in(self):
+                return False
+            print("[QuickMessage] the user stepped in; not sent")
+            self.last_result_text = f"The user stepped in. The message was NOT sent. {where}".strip()
+            return True
+
         hotkey = self._get_app_search_hotkey(app)
+        if stepped_in(""):
+            return False
         pyautogui.hotkey(*hotkey.split("+"))
         time.sleep(0.5)
 
@@ -9638,6 +9847,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             )
             return False
 
+        if stepped_in("The app's search box may still be open."):
+            return False
         pyautogui.press("enter")
         time.sleep(0.8)
 
@@ -9692,6 +9903,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     return False
                 time.sleep(0.3)
 
+        if stepped_in(""):
+            return False
         if not self.set_clipboard(message):
             self.last_result_text = (
                 f"Reached {recipient}'s conversation but could not put the "
@@ -9715,6 +9928,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 f"{QM_UNCONFIRMED_REASON} The message may still be in the chat's "
                 "text box, unsent."
             )
+            return False
+        if stepped_in("Its text may still be in the chat's text box."):
             return False
         pyautogui.press("enter")
 
@@ -9877,6 +10092,11 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return False
         return not any(h in title for h in BROWSER_HINTS)
 
+    # Title: the title of the window keys go to (never MistAI's own)
+    def input_window_title(self):
+        hwnd, title, _own = clip.foreground_for_reading()
+        return config.safe_title(hwnd, title) if hwnd else ""
+
     def _foreground_terminal(self):
         """Title of the foreground window if it is a terminal/shell or
         MistAI's own console, else None."""
@@ -10038,6 +10258,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             report, on_target = self._ensure_input_target(f"hotkey '{param}'")
             self.last_result_text = report
             if not on_target:
+                return False
+            valid = getattr(pyautogui, "isValidKey", None)
+            if callable(valid) and not all(valid(k) for k in keys):
+                # pyautogui skips a key it can't press ("fn+delete") and
+                # presses the rest, which is not what the gate judged.
+                self.last_result_text = ("NOT SENT: that combination has a key name hotkey does "
+                                         "not know (use ctrl, shift, alt, win). Nothing was pressed.")
                 return False
             pyautogui.hotkey(*keys)
             time.sleep(0.3)

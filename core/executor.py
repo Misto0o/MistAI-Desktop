@@ -57,7 +57,7 @@ import os
 
 from . import audit, executor as verify, guard, live_state as events
 from .config import verbose_logs, normalize_window_title, task_untrusted
-from .tools import CLICK_FAMILY
+from .tools import CLICK_FAMILY, step_input
 
 
 # ============================================================
@@ -527,11 +527,17 @@ class Executor:
             return res
 
         t_start = time.perf_counter()
+        pause = events.task_pause(api)      # the user's own input may pause the task
+        if pause is not None:
+            pause.acting(True, browser=step_input(action, param) == "browser")
         try:
             ok = bool(api._exec_sync(action, param))
         except Exception as e:
             ok = False
             api.last_result_text = f"executor: {e}"
+        finally:
+            if pause is not None:
+                pause.acting(False)
 
         detail = getattr(api, "last_result_text", "") or ""
         api.last_result_text = ""
@@ -619,8 +625,9 @@ class Executor:
         # handler, which is already folded into `ok` above.
         if not res.success:
             for fb in spec.fallback_tools:
-                if _depth >= self.MAX_ESCALATION_DEPTH:
-                    break
+                if _depth >= self.MAX_ESCALATION_DEPTH or (
+                        pause is not None and pause.blocks(step_input(fb, param))):
+                    break                        # too deep, or the user stepped in
                 try:
                     risky = reg.is_destructive(fb, param, untrusted=task_untrusted(self.api))
                 except TypeError:                     # a stand-in registry (tests)

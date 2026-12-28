@@ -22,7 +22,8 @@
 #   3. GATE LABEL
 #   4. QUICK MESSAGE SEND HOOKS
 #   5. LOCAL PAGES
-#   6. DECIDE
+#   6. SECRETS IN OUTGOING TEXT
+#   7. DECIDE
 # ============================================================
 
 import inspect
@@ -30,7 +31,7 @@ import os
 from dataclasses import dataclass, field
 
 from . import guard
-from .config import send_is_grounded, set_confirm_card
+from .config import outgoing_secrets, send_is_grounded, set_confirm_card
 from .tools import (FILE_WRITE_ACTIONS, OPEN_PAGE_ACTIONS, command_is_mutating,
                     command_start_folder, command_timeout, is_active_page, is_send_chord,
                     local_file_path, reason_id, reason_tier, write_verdict)
@@ -159,12 +160,27 @@ def send_mode(api):
     return mode_fn() if callable(mode_fn) else "always"
 
 
+# Title: the user's own words a send may rest on
+def user_send_words(api):
+    """Each thing the user said for this task, judged one by one: the request
+    and ask_user answers (Api._user_words; a continued task's text also holds
+    the model's summary, so _agent_task is only the fallback). Once the user
+    corrected the running task, only their last correction counts: the first
+    request may be what they just took back."""
+    corrections = getattr(api, "_task_corrections", None)
+    if isinstance(corrections, list) and corrections:
+        return corrections[-1:]
+    words = getattr(api, "_user_words", None)
+    return list(words) if isinstance(words, list) and words else [
+        getattr(api, "_agent_task", None) or ""]
+
+
 # Title: quick_message under the ask-before-sending setting: (ask_now, deferred, offer_remember)
 def send_gate(host, parameter, input_mode, on_step, step, mode=None):
     """"always" asks up front as before; "never" doesn't ask; "when_unsure"
     doesn't ask for a send already approved in this task, asks up front
     (offering "Always for this person") when the recipient or the message
-    are not the user's own words (the original request, Api._agent_task) and
+    are not the user's own words (user_send_words) and
     the person was never approved with that button, and otherwise defers:
     the action asks only if the recipient match was not exact. host: the
     AgentLoop. Logs labels only, never the recipient or the message."""
@@ -180,7 +196,7 @@ def send_gate(host, parameter, input_mode, on_step, step, mode=None):
     if f"quick_message|{parameter}" in host._send_approvals():
         print("  [Confirm] already approved in this task")
         return False, None, False
-    grounded = send_is_grounded(parameter, getattr(api, "_agent_task", None) or "")
+    grounded = any(send_is_grounded(parameter, w) for w in user_send_words(api))
     print(f"  [Confirm] {'grounded' if grounded else 'not grounded'}")
     remembered = not grounded and host._send_remembered(parameter)
     if not grounded and not remembered:
@@ -267,6 +283,52 @@ def outside_page(host, action, param):
 
 
 # ============================================================
+# SECRETS IN OUTGOING TEXT
+# ============================================================
+# Text that leaves this PC (a message, a web form, a search or address,
+# typing into a browser, chat, mail or terminal window) and holds what looks
+# like a password, key or card number always asks, in every sending mode. The
+# question names the kind only; the value is never shown, spoken or logged.
+
+_SECRET_WORDS = {"private_key": "a private key", "card": "a card number",
+                 "password": "a password or key"}
+_ADDRESS_ACTIONS = frozenset({"browser_navigate", "browser_open", "browser_search", "open_url"})
+
+
+# Title: the kinds of secret a step would send out
+def outgoing_secret_kinds(host, action, param, request=""):
+    """[] when nothing leaves or nothing looks secret. What the user said
+    themselves is theirs to type or look up; a message still asks."""
+    text, named, own_words = str(param or ""), True, str(request or "")
+    if action == "quick_message":
+        text, own_words = text.split("|", 2)[-1], ""
+    elif action == "browser_fill":
+        text = text.split("|", 1)[-1]
+    elif action in _ADDRESS_ACTIONS:
+        named = False
+    elif action in ("type_text", "type_search"):
+        safe = getattr(host.api, "enter_target_is_safe", None)
+        if not outgoing_secrets(text) or (callable(safe) and safe()):
+            return []                      # Notepad and the like: it stays here
+    else:
+        return []
+    return sorted({kind for kind, value in outgoing_secrets(text, named)
+                   if value not in own_words})
+
+
+# Title: the question for them
+def secret_question(action, param, kinds):
+    what = " and ".join(dict.fromkeys(_SECRET_WORDS.get(k, "an access key") for k in kinds))
+    if action == "quick_message":
+        parts = [p.strip() for p in str(param).split("|", 2)]
+        to = f" to {parts[1]} on {parts[0]}" if len(parts) == 3 else ""
+        return f"The message{to} looks like it contains {what}. Send it anyway?"
+    where = ("a web address or search" if action in _ADDRESS_ACTIONS
+             else "a web page" if action == "browser_fill" else "the window in front")
+    return f"This would put what looks like {what} into {where}. Proceed?"
+
+
+# ============================================================
 # DECIDE
 # ============================================================
 
@@ -283,6 +345,14 @@ def decide(ctx, host):
     if page:
         return Verdict(tier=reason_tier("open_outside_page"), reason_id="open_outside_page",
                        ask_now=True, question=host._open_page_question(page))
+    secrets = outgoing_secret_kinds(host, action, param, ctx.request)
+    if secrets:
+        print(f"  [Confirm] asking (secret in outgoing text: {', '.join(secrets)})")
+        return Verdict(tier=reason_tier("secret_outgoing"), reason_id="secret_outgoing",
+                       ask_now=True, question=secret_question(action, param, secrets),
+                       deferred_hook=(host._send_name_state(param, ctx.input_mode, ctx.on_step,
+                                                            ctx.step)
+                                      if action == "quick_message" else None))
     needs = host._requires_confirmation(action, gate_param, **ctx.gate_kw)
     if needs and action == "routine" and not host._routine_preview(param):
         # A save the action itself would refuse (format, clash...): nothing

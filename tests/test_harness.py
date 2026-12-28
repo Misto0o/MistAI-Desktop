@@ -1691,6 +1691,30 @@ def test_serve_tmp_expands_tmp_url_and_stops_after_the_scenario(tmp_path, monkey
     assert "GET /menu.html" not in capsys.readouterr().out   # request lines are not logged
 
 
+@pytest.mark.parametrize("before", [None, "C:\\kept"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_scenarios_work_folder_does_not_outlive_it(tmp_path, monkeypatch, before, fails):
+    """It stayed set, so a later test saw the scenario's temp folder as one of
+    the user's work folders (the suite failed only with this file first)."""
+    seen = []
+
+    def run(self, sc, mode, rep, tmp):
+        seen.append(os.environ[rs.WORK_ENV] == tmp)
+        if fails:
+            raise RuntimeError("boom")
+
+    monkeypatch.setenv(rs.WORK_ENV, before or "x")
+    if before is None:
+        monkeypatch.delenv(rs.WORK_ENV)
+    monkeypatch.setattr(rs.Runner, "_run_desktop", run)
+    runner = rs.Runner(SimpleNamespace(stub=False), str(tmp_path))
+    try:
+        runner.run_desktop({"name": "web", "prompt": "x"}, None)
+    except RuntimeError:
+        assert fails
+    assert seen == [True] and os.environ.get(rs.WORK_ENV) == before
+
+
 def test_serve_tmp_server_is_stopped_when_the_run_raises(tmp_path, monkeypatch):
     servers = []
     real = rs.serve_dir

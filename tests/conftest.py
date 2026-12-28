@@ -99,6 +99,19 @@ def _speech_engine_isolated(monkeypatch):
 
 
 # ============================================================
+# NO INPUT HOOKS
+# ============================================================
+# A running task watches the real mouse and keyboard (live_state.InputWatch).
+# Tests install no hooks; its own tests feed events to _key and _mouse.
+
+@pytest.fixture(autouse=True)
+def _no_input_hooks(monkeypatch):
+    from core import live_state
+
+    monkeypatch.setattr(live_state.InputWatch, "enabled", False)
+
+
+# ============================================================
 # NO SPARE POWERSHELL
 # ============================================================
 # A task keeps one PowerShell ready (core.api spare_shell). Tests start none;

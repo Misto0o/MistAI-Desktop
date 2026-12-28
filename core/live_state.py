@@ -45,6 +45,8 @@
 #   36. WINDOW IN FRONT FOR READING
 #   37. TALK SHORTCUT HOTKEY
 #   38. JOB RUNNER
+#   39. TASK PAUSE
+#   40. USER INPUT WATCH
 # ============================================================
 
 """
@@ -2077,3 +2079,359 @@ class JobRunner:
                 self._on_finish(job)
             except Exception as e:
                 print(f"[Job] delivery failed ({type(e).__name__})")
+
+
+# ============================================================
+# TASK PAUSE
+# ============================================================
+# Per-task pause state (Api._task_pause). Reasons to pause: "talk" (Alt+M or
+# Talk pressed: the words are being heard) holds every step; "input" (the user
+# used the mouse or keyboard) holds only steps that need them; "browser" (the
+# user clicked, scrolled or typed in Mist's own browser after Mist began using
+# it) holds only steps in it. tools.step_input names what a step needs. A
+# reason stays until the user says something, so it is still there when such a
+# step comes. The agent loop asks before each action; what the user said is
+# taken once by the loop. Input counts only after Mist's first action of
+# the task, never while Mist waits for an answer, and not for INPUT_GRACE_S
+# after a start, an answer or a "continue" (the hand leaving the mouse).
+
+INPUT_GRACE_S = 1.5
+
+
+class TaskPause:
+    # Title: no task, nothing pending
+    def __init__(self, clock=time.monotonic):
+        self._cv = threading.Condition()
+        self._clock = clock
+        self.reset()
+
+    # Title: a task starts or ends
+    def reset(self):
+        with self._cv:
+            self._reasons = set()
+            self._said = []
+            self._resumed = False
+            self._armed = False
+            self._acting = False
+            self._browser_used = False
+            self.waiting = False        # the loop is waiting with its prompt open
+            self._quiet_until = 0.0
+            self._cv.notify_all()
+
+    # Title: Mist starts or finishes one action (its own pointer moves are then ignored)
+    def acting(self, on, browser=False):
+        """browser: the action works in Mist's own browser."""
+        with self._cv:
+            self._acting = bool(on)
+            self._browser_used = self._browser_used or bool(browser)
+            if on and not self._armed:
+                self._armed = True
+                self._quiet_until = max(self._quiet_until, self._clock() + INPUT_GRACE_S)
+
+    # Title: the user just answered Mist: ignore the hand leaving the mouse
+    def grace(self):
+        with self._cv:
+            self._quiet_until = max(self._quiet_until, self._clock() + INPUT_GRACE_S)
+
+    # Title: is there anything left to note about the user's input now?
+    def counts_input(self, moving=False):
+        """moving: a pointer move, which is ignored while an action runs
+        (Mist's own cursor jumps); clicks, the wheel and keys still count.
+        Once "input" is noted, only use of Mist's browser is news."""
+        noted = "input" in self._reasons and (
+            moving or not self._browser_used or "browser" in self._reasons)
+        return (self._armed and not noted
+                and not (moving and self._acting)
+                and self._clock() >= self._quiet_until)
+
+    # Title: the user used the mouse or keyboard (browser: in Mist's own browser)
+    def note_input(self, browser=False):
+        with self._cv:
+            self._reasons.add("input")
+            if browser and self._browser_used:
+                self._reasons.add("browser")
+            self._cv.notify_all()
+
+    # Title: open a pause ("input" | "browser" | "talk")
+    def request(self, reason):
+        with self._cv:
+            self._reasons.add(reason)
+            self._cv.notify_all()
+
+    # Title: close one reason without a word from the user
+    def drop(self, reason):
+        with self._cv:
+            self._reasons.discard(reason)
+            self._cv.notify_all()
+
+    # Title: the user spoke or typed: a correction, or "" for a plain continue
+    def resolve(self, correction=""):
+        with self._cv:
+            self._reasons.clear()
+            self._resumed = True
+            if correction:
+                self._said.append(str(correction))
+            self._quiet_until = max(self._quiet_until, self._clock() + INPUT_GRACE_S)
+            self._cv.notify_all()
+
+    # Title: must a step that needs ``need`` (tools.step_input) wait?
+    def blocks(self, need=""):
+        return "talk" in self._reasons or (bool(need) and need in self._reasons)
+
+    def has(self, reason):
+        return reason in self._reasons
+
+    # Title: wait until something changes (or the time is up)
+    def wait(self, secs):
+        with self._cv:
+            if self._reasons:
+                self._cv.wait(secs)
+
+    # Title: what the user said since the last look, once
+    def take(self, need=""):
+        """None (nothing happened), ("continue", "") or ("correct", words).
+        A reason that does not hold this step never holds back the words."""
+        with self._cv:
+            if self.blocks(need) or not self._resumed:
+                return None
+            said, self._said, self._resumed = self._said, [], False
+        return ("correct", " ".join(said)) if said else ("continue", "")
+
+
+# Title: an Api-like object's pause state, or None (stand-ins in tests)
+def task_pause(api):
+    ctl = getattr(api, "_task_pause", None)
+    return ctl if isinstance(ctl, TaskPause) else None
+
+
+# ============================================================
+# USER INPUT WATCH
+# ============================================================
+# While a task runs: did the USER touch the mouse or keyboard, and was Esc
+# pressed twice? Windows low-level hooks on this class's own thread, there
+# only from a task's start to its end. Windows marks input a program sent
+# (SendInput, mouse_event, keybd_event: everything Mist sends), so Mist's own
+# clicks and typing never count. A key is only ever compared with Esc, the
+# modifiers, the volume keys and the Talk shortcut: nothing is kept, logged or
+# passed on but "input" (and whether it was in Mist's browser) or "stop". The callbacks return at once (a slow one
+# would hold up the whole desktop's input). _key and _mouse hold the rules
+# and run without Windows.
+
+WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
+LLKHF_INJECTED, LLMHF_INJECTED = 0x10, 0x01
+WM_KEYDOWN, WM_SYSKEYDOWN, WM_MOUSEMOVE = 0x0100, 0x0104, 0x0200
+MOUSE_USE_MESSAGES = frozenset({0x0201, 0x0204, 0x0207, 0x020A, 0x020B, 0x020E})  # presses, wheel
+VK_ESCAPE = 0x1B
+_VK_MODS = {0x10: 0x4, 0xA0: 0x4, 0xA1: 0x4, 0x11: 0x2, 0xA2: 0x2, 0xA3: 0x2,
+            0x12: 0x1, 0xA4: 0x1, 0xA5: 0x1, 0x5B: 0x8, 0x5C: 0x8}   # config's MOD_* flags
+_VK_PASSIVE = frozenset({0x14, 0x90, 0x91}) | frozenset(range(0xAD, 0xB8))  # locks, volume, media
+ESC_GAP_S = 0.6
+MOVE_PX, MOVE_WINDOW_S = 60, 1.0        # a bumped desk is not "using the mouse"
+
+
+class _KeyEvent(ctypes.Structure):
+    _fields_ = [("vk", ctypes.c_ulong), ("scan", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("extra", ctypes.c_size_t)]
+
+
+class _MouseEvent(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long), ("data", ctypes.c_ulong),
+                ("flags", ctypes.c_ulong), ("time", ctypes.c_ulong), ("extra", ctypes.c_size_t)]
+
+
+class InputWatch:
+    enabled = True              # tests turn it off (conftest)
+
+    def __init__(self, on_input, on_stop, counts, whose_window=None, talk_keys=None,
+                 clock=time.monotonic):
+        """on_input(browser): the user used the PC (quick, called on the hook
+        thread); browser: a click, the wheel or a key in Mist's own browser.
+        on_stop(): Esc twice (called on its own thread). counts(moving):
+        whether input matters now. whose_window(point or None): the window
+        under the pointer (or, for None, with the keyboard) is "mist" (one of
+        Mist's own), "browser" (Mist's browser) or "". talk_keys(): the Talk
+        shortcut as (modifier flags, key)."""
+        self._on_input, self._on_stop, self._counts = on_input, on_stop, counts
+        self._whose_window = whose_window or self._window_owner
+        self._browser_pids = {}                       # pid -> is it Mist's browser?
+        self._talk_keys = talk_keys or (lambda: None)
+        self._clock = clock
+        self._mods = 0
+        self._esc_down = False
+        self._esc_at = None
+        self._last_xy = None
+        self._moved = 0.0
+        self._moved_since = 0.0
+        self._thread = None
+        self._tid = 0
+        self._u = None
+        self._quit = False
+
+    # Title: one key event
+    def _key(self, vk, down, injected):
+        if injected:
+            return
+        flag = _VK_MODS.get(vk)
+        if flag:
+            self._mods = (self._mods | flag) if down else (self._mods & ~flag)
+            return                                    # a modifier alone does nothing
+        if vk == VK_ESCAPE:
+            if not down:
+                self._esc_down = False
+                return
+            if self._esc_down:
+                return                                # held down: auto-repeat
+            self._esc_down = True
+            now = self._clock()
+            if self._esc_at is not None and now - self._esc_at <= ESC_GAP_S:
+                self._esc_at = None
+                threading.Thread(target=self._on_stop, daemon=True, name="EscStop").start()
+                return
+            self._esc_at = now
+            return                                    # maybe the first of two: no pause
+        if not down:
+            return
+        self._esc_at = None                           # Esc, another key, Esc is not a double
+        if vk in _VK_PASSIVE or (self._mods, vk) == self._talk_keys():
+            return
+        if self._counts(False):
+            self._report(self._whose_window(None))
+
+    # Title: one mouse event
+    def _mouse(self, message, x, y, injected):
+        last, self._last_xy = self._last_xy, (x, y)
+        if injected:
+            return
+        if message == WM_MOUSEMOVE:
+            if last is None or not self._counts(True):
+                self._moved = 0.0
+                return
+            now = self._clock()
+            if now - self._moved_since > MOVE_WINDOW_S:
+                self._moved, self._moved_since = 0.0, now
+            self._moved += abs(x - last[0]) + abs(y - last[1])
+            if self._moved < MOVE_PX:
+                return
+        elif message not in MOUSE_USE_MESSAGES or not self._counts(False):
+            return
+        whose = self._whose_window((x, y))
+        if whose != "mist":
+            self._moved = 0.0
+        self._report(whose, moving=message == WM_MOUSEMOVE)
+
+    # Title: pass on the user's input, unless it was on Mist's own window
+    def _report(self, whose, moving=False):
+        if whose != "mist":
+            self._on_input(whose == "browser" and not moving)   # passing over it is not using it
+
+    # Title: whose window is under the point (or has the keyboard)?
+    def _window_owner(self, point):
+        from ctypes import wintypes
+
+        u = self._u
+        hwnd = u.GetForegroundWindow() if point is None else u.WindowFromPoint(wintypes.POINT(*point))
+        pid = wintypes.DWORD(0)
+        u.GetWindowThreadProcessId(u.GetAncestor(hwnd, GA_ROOT) or hwnd, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return "mist"
+        known = self._browser_pids.get(pid.value)     # one process lookup per program
+        if known is None:
+            try:
+                exe = psutil.Process(pid.value).exe().lower()
+            except Exception:
+                exe = ""                              # unreadable (another user's): not Mist's
+            known = self._browser_pids[pid.value] = any(h in exe for h in PLAYWRIGHT_PATH_HINTS)
+        return "browser" if known else ""
+
+    # Title: a private typed user32
+    @staticmethod
+    def _win32():
+        from ctypes import wintypes
+
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        proc_t = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        u.SetWindowsHookExW.argtypes = [ctypes.c_int, proc_t, wintypes.HINSTANCE, wintypes.DWORD]
+        u.SetWindowsHookExW.restype = wintypes.HANDLE
+        u.CallNextHookEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+        u.CallNextHookEx.restype = ctypes.c_ssize_t
+        u.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.WindowFromPoint.argtypes = [wintypes.POINT]
+        u.WindowFromPoint.restype = wintypes.HWND
+        u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetAncestor.restype = wintypes.HWND
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                  wintypes.UINT, wintypes.UINT]
+        u.PeekMessageW.argtypes = u.GetMessageW.argtypes + [wintypes.UINT]
+        u.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM,
+                                         wintypes.LPARAM]
+        return u, proc_t
+
+    def _run(self):
+        from ctypes import wintypes
+
+        hooks = []
+        u = None
+        try:
+            u, proc_t = self._win32()
+            self._u = u
+
+            def on_key(code, wparam, lparam):
+                try:
+                    if code == 0:
+                        e = _KeyEvent.from_address(lparam)
+                        self._key(e.vk, wparam in (WM_KEYDOWN, WM_SYSKEYDOWN),
+                                  bool(e.flags & LLKHF_INJECTED))
+                except Exception:
+                    pass                              # never hold up the user's input
+                return u.CallNextHookEx(None, code, wparam, lparam)
+
+            def on_mouse(code, wparam, lparam):
+                try:
+                    if code == 0:
+                        e = _MouseEvent.from_address(lparam)
+                        self._mouse(wparam, e.x, e.y, bool(e.flags & LLMHF_INJECTED))
+                except Exception:
+                    pass
+                return u.CallNextHookEx(None, code, wparam, lparam)
+
+            procs = [proc_t(on_key), proc_t(on_mouse)]        # must outlive the hooks
+            k = ctypes.WinDLL("kernel32")
+            k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            k.GetModuleHandleW.restype = wintypes.HMODULE
+            module = k.GetModuleHandleW(None)
+            msg = wintypes.MSG()
+            u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)   # creates this thread's queue
+            self._tid = k.GetCurrentThreadId()
+            for kind, proc in zip((WH_KEYBOARD_LL, WH_MOUSE_LL), procs):
+                hook = u.SetWindowsHookExW(kind, proc, module, 0)
+                if hook:
+                    hooks.append(hook)
+                else:
+                    print(f"[Control] input watch: hook {kind} not installed "
+                          f"(error {ctypes.get_last_error()})")
+            while hooks and not self._quit and u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        except Exception as e:
+            print(f"[Control] input watch unavailable ({type(e).__name__})")
+        finally:
+            for hook in hooks:
+                u.UnhookWindowsHookEx(hook)
+            self._tid = 0
+
+    # Title: a task starts
+    def start(self):
+        if not self.enabled or self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True, name="InputWatch")
+        self._thread.start()
+
+    # Title: the task ended: the hooks go away
+    def stop(self):
+        self._quit = True
+        try:
+            if self._tid:
+                self._u.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+        except Exception:
+            pass

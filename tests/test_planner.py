@@ -48,6 +48,7 @@ import inspect
 import json
 import re
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -651,7 +652,7 @@ def _api(history="", history_raises=False):
 def test_try_chat_sends_one_small_call_and_returns_the_reply(monkeypatch):
     calls = []
 
-    def fake_llm(api, prompt, model, timeout, label, fallback):
+    def fake_llm(api, prompt, model, timeout, label, fallback, system):
         calls.append((prompt, model, timeout, label, fallback))
         return '{"route": "chat", "reply": "Ha."}'
 
@@ -660,7 +661,8 @@ def test_try_chat_sends_one_small_call_and_returns_the_reply(monkeypatch):
     prompt, model, timeout, label, fallback = calls[0]
     assert len(calls) == 1
     # A bare api without current_model(): the default model.
-    assert (model, timeout, label) == (DEFAULT_MODEL, CHAT_TIMEOUT, "Conversation")
+    assert (model, timeout, label) == (
+        DEFAULT_MODEL, CHAT_TIMEOUT + config.CHAT_RETRY_TIMEOUT, "Conversation")
     assert fallback is False
     assert "User: earlier" in prompt and "address the user as sir," in prompt
 
@@ -1415,19 +1417,23 @@ def test_the_route_line_names_the_reason_and_never_the_message(monkeypatch, caps
     assert "diary" not in line and "secret" not in line
 
 
-def _timing_out_router(monkeypatch, replies):
-    """planner._llm stand-in: each call takes its whole timeout (a timeout)
-    when its scripted reply is "", else returns at once. Returns the timeouts."""
-    clock, calls = [0.0], []
-    monkeypatch.setattr(conversation.time, "monotonic", lambda: clock[0])
-    monkeypatch.delenv("MISTAI_CHAT_TIMEOUT", raising=False)
+def _timing_out_router(monkeypatch, replies, first=0.1, retry=0.2):
+    """planner._llm stand-in with short real limits: a call takes its whole
+    timeout when its scripted reply is "", else returns at once; a pair
+    (seconds, reply) answers after that long. Returns the timeouts."""
+    calls = []
+    monkeypatch.setattr(conversation, "chat_timeout", lambda: first)
+    monkeypatch.setattr(conversation, "CHAT_RETRY_TIMEOUT", retry)
     script = iter(replies)
 
     def fake_llm(api, prompt, model, timeout, label, fallback, **_k):
         calls.append(timeout)
         raw = next(script)
+        if isinstance(raw, tuple):
+            time.sleep(raw[0])
+            return raw[1]
         if not raw:
-            clock[0] += timeout
+            time.sleep(timeout)
         return raw
     monkeypatch.setattr("core.planner._llm", fake_llm)
     return calls
@@ -1436,16 +1442,37 @@ def _timing_out_router(monkeypatch, replies):
 def test_a_timed_out_router_call_is_retried_once_with_the_longer_timeout(monkeypatch, capsys):
     calls = _timing_out_router(monkeypatch, ["", '{"route": "chat", "reply": "Hello!"}'])
     assert conversation.try_chat(_api(), "hi there", "none") == "Hello!"
-    assert calls == [config.CHAT_TIMEOUT, config.CHAT_RETRY_TIMEOUT]
+    # The first call keeps its connection for the whole wait (first + retry).
+    assert calls == [pytest.approx(0.3), 0.2]
     out = capsys.readouterr().out
-    assert "[Conversation] router timed out after 5.0s -- retrying with 8.0s" in out
-    assert "route=chat in 5.00s (retry)" in out
+    assert "[Conversation] router timed out after 0.1s -- retrying with 0.2s" in out
+    assert re.search(r"route=chat in 0\.\d\ds \(retry\)", out)
+
+
+def test_the_slow_first_call_is_kept_and_may_still_answer(monkeypatch, capsys):
+    """It used to be thrown away at the limit, and the wait began again."""
+    calls = _timing_out_router(monkeypatch, [
+        (0.25, '{"route": "chat", "reply": "Hello!"}'), ""], first=0.1, retry=5.0)
+    t0 = time.monotonic()
+    assert conversation.try_chat(_api(), "hi there", "none") == "Hello!"
+    assert len(calls) == 2 and time.monotonic() - t0 < 3
+    assert "(retry)" in capsys.readouterr().out
+
+
+def test_one_failing_call_does_not_hide_the_others_answer(monkeypatch):
+    calls = _timing_out_router(monkeypatch, [
+        (0.15, ""), (0.2, '{"route": "chat", "reply": "Hello!"}')], first=0.1, retry=5.0)
+    assert conversation.try_chat(_api(), "hi there", "none") == "Hello!" and len(calls) == 2
+
+
+def test_the_shipped_router_limits():
+    assert (config.CHAT_TIMEOUT, config.CHAT_RETRY_TIMEOUT) == (5, 8)
 
 
 def test_a_retry_that_says_task_goes_to_the_agent_labelled_retry(monkeypatch, capsys):
     _timing_out_router(monkeypatch, ["", '{"route": "task", "reply": ""}'])
     assert conversation.try_chat(_api(), "open notepad", "none") is None
-    assert "route=task in 5.00s (retry)" in capsys.readouterr().out
+    assert re.search(r"route=task in 0\.\d\ds \(retry\)", capsys.readouterr().out)
 
 
 def test_two_timeouts_send_an_action_like_message_to_the_agent(monkeypatch, capsys):
@@ -1453,15 +1480,15 @@ def test_two_timeouts_send_an_action_like_message_to_the_agent(monkeypatch, caps
     assert conversation.try_chat(_api(), "Mist, can you open notepad", "none") is None
     assert len(calls) == 2
     out = capsys.readouterr().out
-    assert "router failed again (timeout) -- deciding locally: action-like" in out
-    assert "route=task in 13.00s (local: action-like)" in out
+    assert "router failed again -- deciding locally: action-like" in out
+    assert re.search(r"route=task in 0\.\d\ds \(local: action-like\)", out)
     assert "notepad" not in out
 
 
 def test_two_timeouts_answer_conversation_with_the_slow_reply(monkeypatch, capsys):
     _timing_out_router(monkeypatch, ["", ""])
     assert conversation.try_chat(_api(), "hi, how are you", "none") == conversation.CHAT_SLOW_REPLY
-    assert "route=chat in 13.00s (local: conversation)" in capsys.readouterr().out
+    assert re.search(r"route=chat in 0\.\d\ds \(local: conversation\)", capsys.readouterr().out)
 
 
 def test_a_fast_failure_is_not_retried_and_still_goes_to_the_agent(monkeypatch, capsys):
@@ -1502,9 +1529,10 @@ def test_chat_timeout_reads_the_environment(monkeypatch, env, want):
     assert chat_timeout() == want
     calls = []
     monkeypatch.setattr("core.planner._llm",
-                        lambda api, p, m, timeout, label, fallback: calls.append(timeout) or "")
+                        lambda api, p, m, timeout, label, fallback, system: calls.append(timeout) or "")
     conversation.try_chat(_api(), "hello there", "none")
-    assert calls == [want]
+    # That long before the second call; this one may go on beside it.
+    assert calls == [want + max(8.0, want)]
 
 
 # ============================================================
@@ -1522,7 +1550,7 @@ def _posting_api(monkeypatch, reply='{"route": "task", "reply": ""}', ok=True):
 
 
 def test_flag_off_sends_the_plain_message_form(monkeypatch, capsys):
-    monkeypatch.delenv("MISTAI_ROUTER_VIA_AGENT", raising=False)
+    monkeypatch.setenv("MISTAI_ROUTER_VIA_AGENT", "0")
     api, sent = _posting_api(monkeypatch)
     conversation.try_chat(api, "open notepad", "none")
     assert set(sent[0]) == {"message", "model"}
@@ -1563,9 +1591,9 @@ def test_flag_on_fails_closed(monkeypatch, reply, ok):
 
 def test_router_flag_is_read_at_call_time(monkeypatch):
     from core.config import router_via_agent
-    monkeypatch.delenv("MISTAI_ROUTER_VIA_AGENT", raising=False)
+    monkeypatch.setenv("MISTAI_ROUTER_VIA_AGENT", "0")
     assert router_via_agent() is False and planner.call_mode() == "message"
-    monkeypatch.setenv("MISTAI_ROUTER_VIA_AGENT", "1")
+    monkeypatch.delenv("MISTAI_ROUTER_VIA_AGENT")            # on by default
     assert router_via_agent() is True and planner.call_mode() == "agent"
 
 # ============================================================
@@ -2516,7 +2544,7 @@ def test_the_local_fallback_keeps_its_fixed_reply_for_an_about_me_question(monke
     assert conversation.CHAT_SLOW_REPLY == ("Sorry, I'm slow to answer right now. "
                                             "Please say that again in a moment.")
     assert len(calls) == 2 and "green" not in reply
-    assert "route=chat in 13.00s (local: conversation)" in capsys.readouterr().out
+    assert re.search(r"route=chat in 0\.\d\ds \(local: conversation\)", capsys.readouterr().out)
 
 
 # ============================================================

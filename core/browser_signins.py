@@ -8,8 +8,7 @@
 # always its own Playwright Firefox; nothing here starts or drives another
 # browser.
 #
-# Import support (see the per-browser findings in docs/ARCHITECTURE.md and
-# CLAUDE.md "Browser"):
+# Import support (see docs/ARCHITECTURE.md "Browser"):
 # - Firefox: cookies.sqlite is a plain SQLite file and storage/ holds site
 #   data; both are Firefox's own format, so Mist's Firefox reads them as is.
 #   Supported (the existing seeding).

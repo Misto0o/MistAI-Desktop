@@ -94,6 +94,7 @@
 #   87. VOICE PICKER
 #   88. NARRATION STREAM LIFECYCLE TESTS
 #   89. ON-PC SPEECH ENGINE
+#   90. TALKING TO A RUNNING TASK
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -122,7 +123,7 @@ from core import stt as stt_mod
 from core.api import Api, _StoppableStream
 from core.tts import WakeCalibration, VoiceTimer
 from confirm_helpers import bind_confirmation
-from core import config
+from core import config, live_state
 from test_api import HTML, _run_page, _script, needs_node
 from test_planner import CHAT, _finish, _routing_api
 
@@ -814,11 +815,11 @@ def test_no_marks_in_text_mode(monkeypatch):
 # ============================================================
 
 class _InlineThread:
-    def __init__(self, target=None, daemon=None, name=None):
-        self._target = target
+    def __init__(self, target=None, daemon=None, name=None, args=()):
+        self._target, self._args = target, args
 
     def start(self):
-        self._target()
+        self._target(*self._args)
 
 
 # ============================================================
@@ -988,11 +989,21 @@ def test_the_listening_loop_stays_off_the_mic_through_the_listen(monkeypatch):
     assert api.asked[0][3] is False                       # cleared after the listen
 
 
-def test_refused_while_a_task_runs_without_touching_the_mic(monkeypatch):
-    api = _ptt_api(monkeypatch)
-    api._agent_lock.acquire()
-    assert api.push_to_talk() == {"success": False, "error": "busy",
-                                  "message": "Mist is working. Press Stop or say stop."}
+@pytest.mark.parametrize("state, message", [
+    ("stopping", "Mist is stopping. Try again in a moment."),
+    ("question", "Answer the question on screen first."),
+    ("answering", "Answer the question on screen first."),
+    ("listening", "Answer the question on screen first."),
+])
+def test_refused_without_touching_the_mic_while_a_task_stops_or_asks(monkeypatch, state, message):
+    """A press during a task talks to it (TALKING TO A RUNNING TASK), except
+    while it is ending or waits for an answer: never an answer by accident."""
+    api = _task_api(monkeypatch)
+    {"stopping": api._stop_requested, "question": threading.Event(),
+     "answering": api._awaiting_text_answer, "listening": api._listen_waiting}[state].set()
+    api._question_open = state == "question"
+    assert api.push_to_talk() == {"success": False, "error": "busy", "message": message}
+    assert not api._task_pause.blocks("input")
     # The press still cuts Mist's speech off; the mic is never touched.
     assert api.events == ["tts.interrupt"] and not api._conversation_lock.locked()
 
@@ -1411,7 +1422,9 @@ def test_a_press_after_the_listen_ended_is_refused_as_before(monkeypatch):
 
     def ask(message, model=None, gender=None, input_mode="text"):
         seen.append(api.push_to_talk())               # the listen is over: not a stop
-        api._agent_lock.acquire()                     # and once the task runs
+        api._agent_lock.acquire()                     # and once the task asks something
+        api._stop_requested, api._question_open = threading.Event(), True
+        api._awaiting_text_answer, api._task_pause = threading.Event(), live_state.TaskPause()
         seen.append(api.push_to_talk())
         api._agent_lock.release()
         return {"success": True}
@@ -1600,7 +1613,7 @@ def test_the_shared_listen_keeps_its_defaults(setup):
 
 def test_only_push_to_talk_passes_ptt():
     """Voice ask_user and confirmations call _listen_once without ptt; only
-    push-to-talk's one listen passes it."""
+    push-to-talk's two listens pass it (a command; words for a running task)."""
     found = []
     for rel in ("core/api.py", "core/agent.py", "core/planner.py"):
         with open(os.path.join(REPO, rel), encoding="utf-8") as f:
@@ -1608,7 +1621,7 @@ def test_only_push_to_talk_passes_ptt():
                 if re.search(r"\b(?:self|api)\._listen_once\(", line):
                     found.append((rel, "ptt=True" in line))
     ptt = [rel for rel, on in found if on]
-    assert ptt == ["core/api.py"]
+    assert ptt == ["core/api.py"] * 2
     # The other callers, all default: voice ask_user and Api.ask_confirmation
     # (the agent's and the planner's confirmations).
     assert len(found) - len(ptt) >= 2
@@ -6367,3 +6380,220 @@ def test_real_model_noise_never_confirms(real_engine, monkeypatch):
     except sr.UnknownValueError:
         heard = None
     assert config.strict_confirmation(heard) != "yes"
+
+
+# ============================================================
+# TALKING TO A RUNNING TASK
+# ============================================================
+# Api THE USER STEPS IN: Talk during a task, and the pause after the user's
+# own mouse or keyboard use.
+
+def _task_api(monkeypatch, heard="use the other folder", inline=True):
+    """A push-to-talk Api with a task running."""
+    api = _ptt_api(monkeypatch, heard=heard, inline=inline)
+    api._agent_lock.acquire()
+    api._stop_requested = threading.Event()
+    api._awaiting_text_answer, api._answer_event = threading.Event(), threading.Event()
+    api._answer_lock, api._pending_answer = threading.Lock(), None
+    api._agent_generation = 1
+    api._task_pause = live_state.TaskPause()
+    api.stopped = []
+    api.stop_current_task = lambda: api.stopped.append(1) or api._stop_requested.set()
+    api.speak = lambda *a, **k: api.events.append("spoke")
+    return api
+
+
+@pytest.mark.parametrize("heard, taken, stopped", [
+    ("continue", ("continue", ""), False),
+    ("keep going please", ("continue", ""), False),
+    ("use the other folder", ("correct", "use the other folder"), False),
+    ("don't stop", ("correct", "don't stop"), False),
+    ("stop", None, True),
+    ("Cancel.", None, True),
+])
+def test_talk_during_a_task_continues_corrects_or_stops(monkeypatch, capsys, heard, taken, stopped):
+    api = _task_api(monkeypatch, heard)
+    assert api.push_to_talk() == {"success": True}
+    assert bool(api.stopped) is stopped and api._task_pause.take() == taken
+    assert not api._task_pause.blocks("input") and not api._ptt_waiting.is_set()
+    assert api.asked == []                              # never a second task
+    assert _states(api)[-1] == 'handleListenState("idle","")'
+    if len(heard.split()) > 2:
+        assert heard not in capsys.readouterr().out     # labels and counts only
+
+
+def test_nothing_heard_lets_the_task_go_on(monkeypatch):
+    api = _task_api(monkeypatch, None)
+    assert api.push_to_talk() == {"success": True}
+    assert not api._task_pause.blocks("input") and api._task_pause.take() is None and not api.stopped
+
+
+def test_the_task_waits_while_the_user_talks(monkeypatch):
+    api = _task_api(monkeypatch)
+    seen = []
+    api._listen_once = lambda **k: seen.append(api._task_pause.has("talk")) or "continue"
+    api.push_to_talk()
+    assert seen == [True] and api._task_pause.take() == ("continue", "")
+
+
+def test_words_for_a_task_that_ended_are_not_used(monkeypatch):
+    api = _task_api(monkeypatch)
+
+    def listen(**_k):
+        api._agent_generation += 1
+        return "use the other folder"
+
+    api._listen_once = listen
+    api.push_to_talk()
+    assert api._task_pause.take() is None and api.asked == []
+    assert Api.TASK_ENDED_NOTE in _states(api)[-1]
+
+
+def test_a_failing_listen_never_leaves_the_task_paused(monkeypatch):
+    api = _task_api(monkeypatch)
+
+    def boom(**_k):
+        raise OSError("mic")
+
+    api._listen_once = boom
+    api.push_to_talk()
+    assert not api._task_pause.blocks("input") and not api._ptt_waiting.is_set()
+
+
+def _paused(api, act, need="input"):
+    """_pause_for_user on this thread while ``act`` runs on another."""
+    api._task_pause.request(need)
+    t = threading.Thread(target=act, daemon=True)
+    t.start()
+    said = api._pause_for_user("text", need)
+    assert not api._task_pause.waiting
+    t.join(5)
+    return said
+
+
+def _type_when_asked(api, text):
+    def act():
+        assert api._awaiting_text_answer.wait(5)
+        with api._answer_lock:
+            api._pending_answer = text
+            api._answer_event.set()
+    return act
+
+
+@pytest.mark.parametrize("typed, taken, stopped", [
+    ("continue", ("continue", ""), False), ("save it as a pdf", ("correct", "save it as a pdf"), False),
+    ("stop", None, True)])
+def test_a_pause_takes_a_typed_answer(monkeypatch, typed, taken, stopped):
+    api = _task_api(monkeypatch, inline=False)
+    assert _paused(api, _type_when_asked(api, typed)) == taken
+    assert bool(api.stopped) is stopped
+    assert not api._awaiting_text_answer.is_set()
+    asked = [e for e in api.events if e.startswith("showAskUserPrompt(")]
+    assert len(asked) == 1 and "Paused" in asked[0] and "closeAskPrompt()" in api.events
+
+
+def test_a_pause_takes_a_spoken_answer_and_never_calls_it_a_yes(monkeypatch):
+    api = _task_api(monkeypatch, heard="yes", inline=False)
+    api._question_open = True                           # the pause's own prompt
+
+    def talk():
+        assert api._awaiting_text_answer.wait(5)
+        assert api.push_to_talk() == {"success": True}
+
+    assert _paused(api, talk) == ("correct", "yes")
+
+
+def test_a_question_is_not_answered_by_talk_because_the_user_used_the_mouse(monkeypatch):
+    """Input was only noted (a browser task went on): the open question is a
+    real one, not the pause's prompt."""
+    api = _task_api(monkeypatch)
+    api._task_pause.request("input")
+    api._question_open = True
+    assert api.push_to_talk()["message"] == api._PTT_QUESTION_OPEN
+    assert not api._task_pause.has("talk")
+
+
+def test_the_pause_says_what_the_user_is_using(monkeypatch):
+    api = _task_api(monkeypatch, inline=False)
+    assert _paused(api, _type_when_asked(api, "continue"), "browser") == ("continue", "")
+    asked = [e for e in api.events if e.startswith("showAskUserPrompt(")]
+    assert len(asked) == 1 and "using Mist's browser" in asked[0].replace("\\", "")
+
+
+def test_a_step_the_user_does_not_disturb_never_waits(monkeypatch):
+    api = _task_api(monkeypatch, inline=False)
+    api._task_pause.request("input")
+    for need in ("", "browser"):
+        assert api._pause_for_user("text", need) is None
+    assert not [e for e in api.events if "Prompt(" in e]
+    api.tts = SimpleNamespace(speaking=False)
+    assert not api._mist_is_talking_or_listening()      # "Still working" is true
+    api._task_pause.request("talk")
+    assert api._mist_is_talking_or_listening()
+
+
+def test_a_pause_ends_at_a_stop_and_after_its_limit(monkeypatch):
+    api = _task_api(monkeypatch, inline=False)
+    assert _paused(api, lambda: api.stop_current_task()) is None
+    api = _task_api(monkeypatch, inline=False)
+    api.PAUSE_LIMIT_S = 0
+    assert _paused(api, lambda: None) is None and api.stopped
+
+
+@pytest.mark.parametrize("open_flag", ["_listen_waiting", "_ptt_waiting", "_awaiting_text_answer"])
+def test_answering_mist_is_not_taking_over(monkeypatch, open_flag):
+    monkeypatch.delenv("MISTAI_UNATTENDED", raising=False)
+    monkeypatch.delenv("MISTAI_INPUT_PAUSE", raising=False)
+    api = _task_api(monkeypatch)
+    api._task_pause.counts_input = lambda moving=False: True
+    assert api._input_counts()
+    getattr(api, open_flag).set()
+    assert not api._input_counts()
+    getattr(api, open_flag).clear()
+    api._question_open = True
+    assert not api._input_counts()
+
+
+def test_esc_twice_stops_only_a_running_task(monkeypatch):
+    api = _task_api(monkeypatch)
+    api._stop_from_escape()
+    api._stop_from_escape()                             # already stopping
+    assert api.stopped == [1]
+    api = _task_api(monkeypatch)
+    api._agent_lock.release()
+    api._stop_from_escape()
+    assert api.stopped == []
+
+
+def test_the_watch_runs_from_a_tasks_start_to_its_end(monkeypatch):
+    log = []
+
+    class Watch:
+        def __init__(self, **k):
+            self.k = k
+
+        def start(self):
+            log.append("start")
+
+        def stop(self):
+            log.append("stop")
+
+    monkeypatch.setattr(live_state, "InputWatch", Watch)
+    api = _task_api(monkeypatch)
+    api._task_pause.resolve("old words")
+    api._start_stepping_in()
+    assert api._task_pause.take() is None and api._task_corrections == []
+    api._stop_stepping_in()
+    api._stop_stepping_in()
+    assert log == ["start", "stop"]
+
+
+@needs_node
+def test_the_pause_prompt_closes_when_answered_by_voice(tmp_path):
+    r = _run_page(tmp_path, actions=[
+        {"busy": True}, {"js": "showAskUserPrompt('Paused')"},
+        {"js": "closeAskPrompt(); closeAskPrompt(); "
+               "document.getElementById('mist-status-text').textContent ="
+               " String(inp.dataset.answering) + '|' + inp.placeholder + '|' + busy"}])
+    assert r["actions"][-1]["errors"] == []
+    assert r["actions"][-1]["text"] == "false|Tell MistAI what to do...|true"

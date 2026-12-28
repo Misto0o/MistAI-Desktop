@@ -89,6 +89,7 @@
 #   82. KEY NAME ALIASES
 #   83. CONFIRMATION CARD (LONG DETAILS)
 #   84. NEW FILES THE USER ASKED FOR, AND LOCAL PAGES
+#   85. SECRETS AND THE RECIPIENT BEFORE A SEND
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -129,6 +130,7 @@ from core.config import (
 from core.planner import PlanRunner
 from core.tools import SPECS, ToolRegistry
 import core.api as api_mod
+from core import config
 from core.api import (
     Api,
     APPROVED_PREFIX,
@@ -2513,6 +2515,29 @@ def test_no_vision_prompt_contains_the_recipient_or_the_message(monkeypatch):
         assert "expected" not in low
         for word in RECIPIENT.lower().split() + QUICK_MESSAGE_CHECKS_MESSAGE.lower().split():
             assert word not in low, prompt
+
+
+@pytest.mark.parametrize("before", range(3))
+@pytest.mark.parametrize("how", ["pause", "stop"])
+def test_nothing_is_sent_after_the_user_steps_in(monkeypatch, before, how):
+    """The mouse, Talk or a Stop between any two of its steps: no send."""
+    from core.live_state import TaskPause
+
+    api = _quick_message_checks_api(monkeypatch, [RECIPIENT, RECIPIENT, RECIPIENT])
+    api._task_pause, api._stop_requested = TaskPause(), threading.Event()
+    read, count = api._vision_read, []
+
+    def vision_read(q):
+        if len(count) == before:
+            api._task_pause.request("input") if how == "pause" else api._stop_requested.set()
+        count.append(q)
+        return read(q)
+
+    api._vision_read = vision_read
+    assert _send(api) is False
+    assert api.keys.count("enter") == (0 if before == 0 else 1)     # the chat opened at most
+    assert (QUICK_MESSAGE_CHECKS_MESSAGE in api.clips) is (before == 2)
+    assert "NOT sent" in api.last_result_text
 
 
 def test_switcher_mismatch_types_and_presses_nothing(monkeypatch):
@@ -4985,6 +5010,7 @@ def _gm_run(monkeypatch, tmp_path, row):
         _agent_generation=1,
         browser_ref_label=lambda p: (None, None),
     )
+    api.__dict__.update(row.get("api", {}))
     if row.get("mode"):
         api.ask_before_sending_mode = lambda: row["mode"]
     if row.get("submit"):
@@ -5334,7 +5360,7 @@ def test_reason_tiers_and_the_one_the_users_words_may_answer():
     assert "judged" not in REASON_POLICY.values()
     floors = {k for k, v in REASON_POLICY.items() if v == "floor"}
     assert floors == {
-        "send_name_differs", "command_flagged_read", "open_outside_page", "write_startup",
+        "send_name_differs", "secret_outgoing", "command_flagged_read", "open_outside_page", "write_startup",
         "write_system", "write_executable", "write_disguised", "remember_flagged",
         "browser_submit_sensitive_field", "browser_submit_login_form",
         "browser_submit_private_area", "browser_submit_unknown_flagged",
@@ -6543,3 +6569,163 @@ def test_a_disguised_page_path_asks_and_open_url_refuses_it(tmp_path, nf_desktop
         assert _nf_open(api, "browser_navigate", page.as_uri() + tail).ask_now, tail
         assert Api.open_url(api, f"{page}{tail}") is False
         assert api.last_result_text.startswith("NOT OPENED:")
+
+
+# ============================================================
+# SECRETS AND THE RECIPIENT BEFORE A SEND
+# ============================================================
+# core/authority.py SECRETS IN OUTGOING TEXT, whose words a send may rest on,
+# and the window a sending key goes to. All values below are made up.
+
+FAKE_KEY = "sk-" + "abcd1234" * 4
+FAKE_NAMED = "wifi password: tr0ub4dor3"
+
+
+@pytest.mark.parametrize("text, kinds", [
+    (FAKE_KEY, ["api_key"]), (f"use {FAKE_KEY} for it", ["api_key"]),
+    ("AKIA" + "ABCDEFGH12345678", ["aws_key"]), ("4111 1111 1111 1111", ["card"]),
+    (FAKE_NAMED, ["password"]), ("API_TOKEN=9f8e7d6c5b", ["password"]),
+    ("my password is hunter42x", ["password"]), ('{"client_secret": "a1b2c3d4"}', ["password"]),
+    ("hi there", []), ("the password is wrong", []), ("password: must be long", []),
+    ("I forgot my password, call me at 555 0100", []), ("token ring networks since 1984", []),
+    ("order 1234567890123", []), ("", []),
+])
+def test_what_counts_as_a_secret_in_outgoing_text(text, kinds):
+    assert [k for k, _v in config.outgoing_secrets(text)] == kinds
+
+
+def test_mists_own_keys_count_and_addresses_ignore_named_tokens(monkeypatch):
+    monkeypatch.setenv("MISTAI_API_KEY", "plainwordsonlykey")
+    assert [k for k, _v in config.outgoing_secrets("see plainwordsonlykey")] == ["api_key"]
+    url = "https://example.com/reset?token=9f8e7d6c5b"
+    assert config.outgoing_secrets(url, named=False) == []
+    assert config.outgoing_secrets(f"https://example.com/?q={FAKE_KEY}", named=False)
+
+
+@pytest.mark.parametrize("mode", ["always", "when_unsure", "never"])
+def test_a_message_with_a_secret_asks_in_every_mode(monkeypatch, tmp_path, capsys, mode):
+    row = dict(steps=[("quick_message", f"Discord|Sam|{FAKE_NAMED}")], mode=mode,
+               task=f"tell Sam {FAKE_NAMED} on Discord", approved=True)
+    got = _gm_run(monkeypatch, tmp_path, row)
+    assert got["runs"] == () and got["reasons"] == ("secret_outgoing",)
+    question = got["asked"][0]
+    assert question == ("The message to Sam on Discord looks like it contains a password or key. "
+                        "Send it anyway?")
+    assert "tr0ub4dor3" not in question + " ".join(got["lines"])
+    got = _gm_run(monkeypatch, tmp_path, dict(row, answers=["yes"]))
+    assert len(got["runs"]) == 1 and len(got["asked"]) == 1
+    # A different open chat still asks inside the action.
+    got = _gm_run(monkeypatch, tmp_path, dict(row, answers=["yes", "no"], differs=True,
+                                              open_chat="Sammy"))
+    assert len(got["asked"]) == 2
+
+
+@pytest.mark.parametrize("step, safe, asks", [
+    (("type_text", FAKE_KEY), False, True),          # a browser, chat, mail or terminal window
+    (("type_text", FAKE_KEY), True, False),          # Notepad: it stays on this PC
+    (("browser_fill", f"3|{FAKE_KEY}"), True, True),
+    (("browser_search", f"what is {FAKE_KEY}"), True, True),
+    (("browser_navigate", f"https://example.com/?q={FAKE_KEY}"), True, True),
+    (("browser_navigate", "https://example.com/?token=9f8e7d6c5b"), True, False),
+    (("type_text", "hello there"), False, False),
+])
+def test_typing_and_addresses_with_a_secret_ask(monkeypatch, tmp_path, step, safe, asks):
+    # An address nobody gave is sent back once first (URL CHECK), so it is sent twice.
+    row = dict(steps=[step] * 2, safe=safe, task="look at https://example.com/?token=9f8e7d6c5b")
+    got = _gm_run(monkeypatch, tmp_path, row)
+    assert (got["reasons"] == ("secret_outgoing",)) is asks and (got["runs"] == ()) is asks
+    if asks:
+        assert FAKE_KEY not in got["asked"][0]
+
+
+def test_a_secret_the_user_dictated_for_a_form_is_theirs_to_use(monkeypatch, tmp_path):
+    got = _gm_run(monkeypatch, tmp_path, dict(
+        steps=[("browser_fill", f"3|{FAKE_KEY}")], task=f"put {FAKE_KEY} in the key box"))
+    assert got["asked"] == () and len(got["runs"]) == 1
+
+
+@pytest.mark.parametrize("words, corrections, asks", [
+    (["tell Sam hi there on Discord"], [], False),
+    (["message Sam", "hi there"], [], True),                     # never pieced together
+    (["tell Sam hi there on Discord"], ["no, don't send it"], True),
+    (["tell Max hello"], ["tell Sam hi there instead"], False),
+    ([], [], True),
+])
+def test_a_send_rests_on_the_users_own_last_words(monkeypatch, tmp_path, words, corrections, asks):
+    row = dict(steps=[QM], mode="when_unsure", approved=False,
+               api={"_user_words": words, "_task_corrections": corrections})
+    assert bool(_gm_run(monkeypatch, tmp_path, row)["asked"]) is asks
+
+
+def test_a_continued_tasks_summary_is_not_the_users_words(monkeypatch, tmp_path):
+    row = dict(steps=[QM], mode="when_unsure", approved=False,
+               task='go on [summary: last window "Sam: hi there"] Sam hi there',
+               api={"_user_words": ["answer my messages"], "_task_corrections": []})
+    assert _gm_run(monkeypatch, tmp_path, row)["asked"]
+
+
+@pytest.mark.parametrize("step", [("press_key", "enter"), ("hotkey", "ctrl+enter"),
+                                  ("hotkey", "enter"), ("type_search", "hi there")])
+def test_the_question_names_the_open_chat(monkeypatch, tmp_path, step):
+    got = _gm_run(monkeypatch, tmp_path, dict(
+        steps=[step], answers=["yes"], api={"input_window_title": lambda: "@Sam - Discord"}))
+    assert 'in "@Sam - Discord"' in got["asked"][0] and len(got["runs"]) == 1
+
+
+@pytest.mark.parametrize("after, sent", [("(2) @Sam - Discord", True), ("@Max - Discord", False),
+                                         ("@Sam2 - Discord", False),
+                                         ("", False)])
+def test_a_yes_is_for_the_chat_it_was_asked_about(monkeypatch, tmp_path, after, sent):
+    state = {"asked": False}
+
+    def answer(_q, timeout=60):
+        state["asked"] = True
+        return "yes"
+
+    got = _gm_run(monkeypatch, tmp_path, dict(
+        steps=[("press_key", "enter")],
+        api={"input_window_title": lambda: after if state["asked"] else "@Sam - Discord",
+             "_get_text_answer": answer}))
+    assert state["asked"] and (len(got["runs"]) == 1) is sent
+
+
+def test_the_window_title_respects_the_never_read_list(monkeypatch):
+    from core import live_state
+
+    monkeypatch.setattr(live_state, "foreground_for_reading", lambda: (7, "@Sam - Discord", False))
+    monkeypatch.setattr(config, "never_read_label", lambda h: "[never-read app: discord]")
+    assert Api.input_window_title(SimpleNamespace()) == "[never-read app: discord]"
+    monkeypatch.setattr(live_state, "foreground_for_reading", lambda: (0, "", False))
+    assert Api.input_window_title(SimpleNamespace()) == ""
+
+
+@pytest.mark.parametrize("keys", ["fn+delete", "command+enter", "nosuchkey+enter"])
+def test_hotkey_refuses_a_key_pyautogui_would_skip(monkeypatch, keys):
+    """It would press the rest: plain Delete or Enter, which was never asked."""
+    sent = []
+    monkeypatch.setattr(api_mod.pyautogui, "hotkey", lambda *k: sent.append(k))
+    api = SimpleNamespace(_ensure_input_target=lambda what: ("sent", True))
+    assert Api._act_hotkey(api, keys) is False and sent == []
+    assert api.last_result_text.startswith("NOT SENT:")
+
+
+def test_shift_delete_in_the_browser_asks_like_delete():
+    reg = _registry()
+    for key in ("Delete", "Shift+Delete", "Shift+NumpadDecimal"):
+        assert reg.requires_confirmation("browser_press_key", key), key
+        assert reg.confirmation_reason("browser_press_key", key) == "delete_key"
+    assert not reg.requires_confirmation("browser_press_key", "Shift+Tab")
+
+
+def test_recalling_a_fact_from_outside_text_flags_the_task():
+    facts = {"My cat is called Pixel.": "user"}
+
+    def recall(query=None, category=None, limit=5, user_only=False):
+        return [f for f, source in facts.items() if source == "user" or not user_only]
+
+    api = Api.__new__(Api)
+    api.memory = SimpleNamespace(recall_facts=recall)
+    api._untrusted, api.speak_narration = UntrustedContext(), lambda *a, **k: None
+    assert api._exec_sync("recall", "cat") and not config.task_untrusted(api)
+    facts["My dog is called Rex."] = "outside"
+    assert api._exec_sync("recall", "dog") and config.task_untrusted(api)

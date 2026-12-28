@@ -64,7 +64,9 @@ only supplies structure, persistence, and bookkeeping.
 """
 
 import json
+import queue
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -959,6 +961,10 @@ class PlanRunner:
             "",
             f"WIDER GOAL (background only -- NOT your assignment): {goal}",
         ]
+        said = getattr(self.api, "_task_corrections", None)
+        if isinstance(said, list) and said:
+            lines.append("THE USER SAID DURING THIS TASK (overrides the goal and this phase "
+                         "where they differ): " + " / ".join(said))
         try:
             workspace = self.api.workspace.context_block()
         except Exception:
@@ -1481,36 +1487,77 @@ def looks_like_action(message):
     return bool(first) and first.group(0) in _ACTION_VERBS
 
 
-def _route_call(api, message, gender, model, timeout, single, unfinished="", facts=()):
-    """One routing call: the raw reply ("" on any failure or timeout).
-    ``facts``: the saved facts for this message (router_facts), or none."""
+def _route_call(api, message, gender, model, single, unfinished="", facts=()):
+    """The routing question, ready to send: ask(timeout) makes one call and
+    returns the raw reply ("" on any failure or timeout). ``facts``: the
+    saved facts for this message (router_facts), or none."""
     try:
         history = api.agent._recent_conversation_block(message)
     except Exception:
         history = ""
     title = "sir" if gender == "male" else "ma'am" if gender == "female" else ""
     now = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
-    t_call = time.perf_counter()
-    raw = planner._llm(
-        api,
-        build_prompt(message, now, history, title, single=single, unfinished=unfinished,
-                     facts=facts),
-        _model_for(api, model),
-        timeout=timeout,
-        label="Conversation",
-        fallback=False,
-        # The router's voice line; only in agent mode (flag off = the same call as before).
-        **({"system": ROUTER_SYSTEM} if call_mode() == "agent" else {}),
-    )
-    print(f"[Timing] Router LLM: {time.perf_counter() - t_call:.2f}s mode={call_mode()}")
-    return raw
+    prompt = build_prompt(message, now, history, title, single=single, unfinished=unfinished,
+                          facts=facts)
+    model = _model_for(api, model)
+
+    def ask(timeout):
+        t_call = time.perf_counter()
+        raw = planner._llm(
+            api, prompt, model, timeout=timeout, label="Conversation", fallback=False,
+            # The router's voice line; only in agent mode (the message form has no system).
+            **({"system": ROUTER_SYSTEM} if call_mode() == "agent" else {}),
+        )
+        print(f"[Timing] Router LLM: {time.perf_counter() - t_call:.2f}s mode={call_mode()}")
+        return raw
+
+    return ask
+
+
+_Thread = threading.Thread      # the real one: tests patch threading.Thread
+
+
+def _ask_twice(ask, first, retry):
+    """(raw reply, asked twice?). One call; no answer within ``first`` seconds
+    = a second one beside it, and the first usable answer wins. The slow call
+    is kept, not thrown away: it is often about to answer. At most ``first``
+    + ``retry`` seconds and two calls. A call that fails fast is not repeated."""
+    answers = queue.Queue()
+
+    def call(timeout):
+        try:
+            answers.put(ask(timeout))
+        except Exception as e:
+            answers.put(e)
+
+    def answer(timeout):
+        got = answers.get(timeout=max(timeout, 0.0))
+        if isinstance(got, Exception):
+            raise got
+        return got or ""
+
+    end = time.monotonic() + first + retry
+    _Thread(target=call, args=(first + retry,), daemon=True, name="Router").start()
+    try:
+        return answer(first), False
+    except queue.Empty:
+        print(f"[Conversation] router timed out after {first:.1f}s -- retrying with {retry:.1f}s")
+    _Thread(target=call, args=(retry,), daemon=True, name="RouterRetry").start()
+    for _ in range(2):
+        try:
+            raw = answer(end - time.monotonic())
+        except queue.Empty:
+            break
+        if raw.strip():
+            return raw, True
+    return "", True
 
 
 def try_chat(api, message, gender="none", model=None):
     """Answer ``message`` as conversation, or return None to hand it to the
     agent. Never raises. ``model`` is the request's model (ask_mistai). A
-    timed-out routing call is retried once with CHAT_RETRY_TIMEOUT; if that
-    fails too, ``looks_like_action`` decides (agent, or CHAT_SLOW_REPLY).
+    slow routing call gets one more beside it (_ask_twice); if neither
+    answers, ``looks_like_action`` decides (agent, or CHAT_SLOW_REPLY).
     The router may answer "screen" (a question about what is visible now):
     then ``api._router_screen`` is True and None is returned.
     While an unfinished task is kept the router may also answer "continue":
@@ -1540,21 +1587,15 @@ def try_chat(api, message, gender="none", model=None):
         print(f"[Conversation] facts block: {len(facts)} fact(s)"
               + (f" ({kind})" if kind else ""))
     try:
-        t_try = time.monotonic()
-        raw = _route_call(api, message, gender, model, timeout, single, unfinished, facts)
-        if not (raw or "").strip() and time.monotonic() - t_try >= timeout * 0.95:
-            retry = max(float(CHAT_RETRY_TIMEOUT), timeout)
-            print(f"[Conversation] router timed out after {timeout:.1f}s -- retrying with "
-                  f"{retry:.1f}s")
-            t_try = time.monotonic()
-            raw = _route_call(api, message, gender, model, retry, single, unfinished, facts)
+        ask = _route_call(api, message, gender, model, single, unfinished, facts)
+        raw, twice = _ask_twice(ask, timeout, max(float(CHAT_RETRY_TIMEOUT), timeout))
+        if twice:
             path = "retry"
-            if not (raw or "").strip():
+            if not raw.strip():
                 path = ("local: action-like" if looks_like_action(message)
                         else "local: conversation")
-                print(f"[Conversation] router failed again "
-                      f"({'timeout' if time.monotonic() - t_try >= retry * 0.95 else 'no reply'})"
-                      f" -- deciding locally: {path.split(': ')[1]}")
+                print(f"[Conversation] router failed again -- deciding locally: "
+                      f"{path.split(': ')[1]}")
         reply = parse_route(raw)
         reason = route_reason(raw)
         if unfinished:

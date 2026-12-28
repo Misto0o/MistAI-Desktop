@@ -109,6 +109,11 @@ Read [Limits](#limits) before trusting it with anything important.
 
 ## Safety model
 
+- **You stay in charge.** Press Esc twice to stop a running task. Press Alt+M
+  (or Talk) during a task to correct it or say "stop". If you use the mouse or
+  keyboard, Mist pauses before its next step that needs them, until you say or
+  type "continue". Work in Mist's own browser and background commands goes on,
+  unless you click, scroll or type in that browser yourself.
 - **Confirmations.** Deleting, overwriting an existing file, a mutating
   shell command, sending a message, raw-coordinate clicks, clicks on
   controls such as Send/Delete/Buy, and pressing Enter outside a known safe
@@ -191,13 +196,13 @@ UI (pywebview, ui/html.py) ──► Api.ask_mistai (core/api.py)
   Api._exec_sync ► _act_* handlers  apps, input, files, commands, browser, messages
 ```
 
-More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Contributor notes
-and every setting: [CLAUDE.md](CLAUDE.md).
+How it fits together, and every setting: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Rules for contributors: [CLAUDE.md](CLAUDE.md).
 
 ## Tests
 
 ```bash
-python -m pytest -q                                   # ~1650 tests, no desktop or network
+python -m pytest -q                                   # ~4600 tests, no desktop or network
 python -m compileall -q core ui tools assistant.py
 python tools/live_checks.py --stub                    # end-to-end checks, scripted model
 python tools/run_scenarios.py --stub --compare --yes  # scripted scenarios in three vision modes

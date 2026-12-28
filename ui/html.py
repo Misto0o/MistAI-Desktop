@@ -1084,6 +1084,14 @@ function unlockForAnswer(placeholder){
   inp.dataset.answering = "true";
 }
 
+// The pause prompt (Api._pause_for_user) ended, by voice or by typing.
+function closeAskPrompt(){
+  if(confirmPrompt||inp.dataset.answering!=="true")return;
+  inp.dataset.answering="false";
+  inp.placeholder="Tell MistAI what to do...";
+  setBusy(true);
+}
+
 // A confirmation (Api.ask_confirmation): the question as text plus Yes and No
 // buttons. A click sends its answer once; the buttons go away after any answer
 // (a click, speech or the text box), and Python closes the prompt either way.

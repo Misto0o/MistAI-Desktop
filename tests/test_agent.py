@@ -66,6 +66,7 @@
 #   59. CONTEXT STORE (LAST RESULT)
 #   59. CONTEXT STORE (LAST RESULT)
 #   60. SUBTITLES: NO REASONING
+#   61. THE USER STEPS IN
 # ============================================================
 
 """The agent loop: safety gates, repeats and the done check, loop cycles, batched steps, network failures, prompt rules, size and action playbook."""
@@ -92,7 +93,7 @@ from core.agent import (
     NETWORK_FAILURE_SPEECH,
     BACKEND_SYSTEM_LIMIT,
 )
-from core.tools import SPECS, ToolRegistry, action_entry, action_menu
+from core.tools import SPECS, ToolRegistry, action_entry, action_menu, step_input
 from confirm_helpers import bind_confirmation
 from core import agent as agent_mod, planner
 from core.api import Api
@@ -4685,3 +4686,259 @@ def test_the_models_reasoning_and_the_task_text_never_reach_speech_or_subtitles(
     said = json.dumps([spoken, narrated, shown])
     assert thought not in said and "QUOKKA" not in said and "press_key" not in said
     assert spoken == ["It shows 23."]
+
+
+# ============================================================
+# THE USER STEPS IN
+# ============================================================
+# AgentLoop and Api._task_pause: while the user has the PC or is talking no
+# action runs; afterwards the pending one is dropped and the model is told.
+
+def _step_in_run(monkeypatch, replies, said, when, results=None, extra=None):
+    """One phase; ``when`` = the action after which the user steps in (uses
+    the mouse), and ``said`` what they then say ("" = continue, None = Stop)."""
+    from core import live_state
+
+    pause, paused = live_state.TaskPause(), []
+    stop = threading.Event()
+    results = dict(results or {})
+
+    def step_in(param):
+        pause.request("input")
+        return _result(when)
+
+    def wait(_mode, need):
+        paused.append(need)
+        if said is None:
+            stop.set()
+        else:
+            pause.resolve(said)
+        return pause.take(need)
+
+    results[when] = step_in
+    turns = []
+    api_extra = {"_task_pause": pause, "_stop_requested": stop, "_pause_for_user": wait,
+                 "_user_words": ["task"], "_task_corrections": [],
+                 "memory": SimpleNamespace(add_action=lambda *a: None,
+                                           add_conversation=lambda *a: turns.append(a))}
+    api_extra.update(extra or {})
+    out = _input_repeat_and_done_check_run(monkeypatch, replies, results=results, extra=api_extra)
+    return (*out, paused, turns)
+
+
+def test_after_continue_the_task_goes_on_and_the_model_is_told(monkeypatch):
+    out, api, calls, obs, _, paused, turns = _step_in_run(monkeypatch, [
+        {"action": "press_key", "parameter": "3"},
+        {"action": "press_key", "parameter": "4"},      # not run: the user has the mouse
+        {"action": "press_key", "parameter": "4"},
+        {"action": "press_key", "parameter": "4"},      # they moved it again: once more
+        {"action": "press_key", "parameter": "5"},
+        {"action": "done", "speech": "Pressed the keys."},
+    ], said="", when="press_key")
+    assert out["success"] and calls == [("press_key", "3"), ("press_key", "4"), ("press_key", "5")]
+    assert paused == ["input", "input"]
+    assert sum("said to continue" in o for o in obs) == 2
+    assert turns == [] and api._user_words == ["task"]
+
+
+def test_a_correction_reaches_the_model_as_the_users_words(monkeypatch):
+    out, api, calls, obs, _, _, turns = _step_in_run(monkeypatch, [
+        {"action": "press_key", "parameter": "3"},
+        {"action": "press_key", "parameter": "4"},      # not run
+        {"action": "done", "speech": "Pressed the key."},
+    ], said="use the other tab", when="press_key")
+    told = [o for o in obs if "use the other tab" in o]
+    assert told and "It confirms nothing" in told[0]
+    assert api._user_words == ["task", "use the other tab"] == ["task"] + api._task_corrections
+    assert turns == [("user", "use the other tab")]
+
+
+def test_stop_during_a_pause_ends_the_task(monkeypatch):
+    out, _, calls, _, _, _, _ = _step_in_run(monkeypatch, [
+        {"action": "press_key", "parameter": "3"},
+        {"action": "press_key", "parameter": "4"},
+    ], said=None, when="press_key")
+    assert out["error"] == "Stopped by user" and calls == [("press_key", "3")]
+
+
+def test_steps_queued_in_a_batch_are_dropped(monkeypatch):
+    out, _, calls, obs, _, _, _ = _step_in_run(monkeypatch, [
+        {"steps": [{"action": "press_key", "parameter": "3"},
+                   {"action": "type_text", "parameter": "hello"}]},
+        {"action": "done", "speech": "Pressed the key."},
+    ], said="", when="press_key")
+    assert calls == [("press_key", "3")]
+    assert any("Not run: type_text." in o for o in obs)
+
+
+def test_an_action_chosen_before_the_pause_never_runs(monkeypatch):
+    """The user takes the mouse while the model is thinking: its answer was
+    about the old screen."""
+    from core import live_state
+
+    pause = live_state.TaskPause()
+    asked = []
+
+    def wait(_mode, need):
+        pause.resolve("")
+        return pause.take(need)
+
+    class Replies:
+        def get(self, _q):
+            return None
+
+    out, _, calls, obs, _ = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "press_key", "parameter": "3", "speech": ""},
+        {"action": "done", "speech": "Nothing was pressed; you took over."},
+    ], extra={"_task_pause": pause, "_pause_for_user": wait,
+              # read between the model's reply and the dispatch
+              "tools": SimpleNamespace(
+                  specs=SPECS, get=lambda n: SPECS[n],
+                  requires_confirmation=lambda *a, **k: (
+                      asked.append(a[0]) or a[0] == "press_key" and pause.request("input")
+                      or False))})
+    assert calls == [] and asked
+    assert any("press_key was NOT run" in o for o in obs)
+
+
+def test_input_at_the_very_end_does_not_hold_up_the_answer(monkeypatch):
+    from core import live_state
+
+    pause = live_state.TaskPause()
+    loop = SimpleNamespace(api=SimpleNamespace(
+        _task_pause=pause, _stop_requested=threading.Event(),
+        _pause_for_user=lambda *_a: pytest.fail("the answer waited")))
+    pause.request("input")
+    assert AgentLoop._step_in_note(loop, "text", need=step_input("done"), done=True) is None
+    assert pause.blocks("input")                 # the next phase's desktop step still waits
+
+
+# Title: the user keeps working while Mist's own browser and commands go on
+def test_browser_and_background_steps_go_on_while_the_user_works(monkeypatch, capsys):
+    out, _, calls, _, _, paused, _ = _step_in_run(monkeypatch, [
+        {"action": "browser_get_text", "parameter": ""},
+        {"action": "browser_scroll", "parameter": "down"},
+        {"action": "run_command", "parameter": "Get-ChildItem"},
+        {"action": "read_screen_text", "parameter": "what is shown"},
+        {"action": "done", "speech": "Read the page."},
+    ], said="", when="browser_get_text")
+    assert [c[0] for c in calls] == ["browser_get_text", "browser_scroll", "run_command",
+                                     "read_screen_text"]
+    assert out["success"] and paused == []
+
+
+def test_no_question_is_asked_about_a_step_that_must_wait(monkeypatch):
+    """The pause comes before the confirmation, not after its yes."""
+    asked = []
+    out, _, calls, _, _, paused, _ = _step_in_run(monkeypatch, [
+        {"action": "browser_get_text", "parameter": ""},
+        {"action": "type_text", "parameter": "hello"},
+        {"action": "done", "speech": "Typed nothing; you took over."},
+    ], said="", when="browser_get_text", extra={"tools": SimpleNamespace(
+        specs=SPECS, get=lambda n: SPECS[n],
+        requires_confirmation=lambda *a, **k: asked.append(a[0]) or False)})
+    assert paused == ["input"] and [c[0] for c in calls] == ["browser_get_text"]
+    assert "type_text" not in asked
+
+
+def test_the_users_window_is_not_read_while_they_work(monkeypatch):
+    from core import live_state
+
+    pause = live_state.TaskPause()
+    api = SimpleNamespace(_task_pause=pause)
+    assert AgentLoop(api, None)._user_busy() is False
+    pause.request("input")
+    assert AgentLoop(api, None)._user_busy() is True
+    assert AgentLoop(SimpleNamespace(), None)._user_busy() is False
+    src = inspect.getsource(AgentLoop._loop_steps)
+    assert "elif skip_now or busy:" in src and "first_read and not busy" in src
+
+
+def test_continue_can_switch_back_to_the_app_once(monkeypatch):
+    """Real bug: the app was behind after the user's own work, and the repeat
+    guard refused the switch back ("ALREADY succeeded"), so the task stuck."""
+    out, _, calls, obs, _, paused, _ = _step_in_run(monkeypatch, [
+        {"action": "switch_app", "parameter": "notepad"},
+        {"action": "press_key", "parameter": "3"},
+        {"action": "press_key", "parameter": "4"},      # not run
+        {"action": "switch_app", "parameter": "notepad"},
+        {"action": "switch_app", "parameter": "notepad"},      # and only once
+        {"action": "done", "speech": "Done."},
+    ], said="", when="press_key")
+    assert paused == ["input"]
+    assert calls == [("switch_app", "notepad"), ("press_key", "3"), ("switch_app", "notepad")]
+    assert sum("ALREADY succeeded" in o for o in obs) == 1
+
+
+@pytest.mark.parametrize("typed", ["continue", "ok, continue"])
+def test_continue_resumes_the_same_task_end_to_end(monkeypatch, typed):
+    """The real watch rules, pause, page answer and loop: the phase that was
+    paused finishes, and no second task starts."""
+    from core import live_state
+    from core.api import Api
+
+    api_like = Api.__new__(Api)
+    now = [100.0]
+    pause = api_like._task_pause = live_state.TaskPause(clock=lambda: now[0])
+    api_like._stop_requested, api_like._answer_event = threading.Event(), threading.Event()
+    api_like._awaiting_text_answer, api_like._answer_lock = threading.Event(), threading.Lock()
+    api_like._pending_answer = None
+    shown = []
+
+    def notify(js):
+        shown.append(js)
+        if js.startswith("showAskUserPrompt("):
+            assert api_like.submit_answer(typed) == {"success": True}
+
+    api_like._notify_js, api_like.speak = notify, lambda *a, **k: None
+    api_like._talk_hk = None
+    watch = live_state.InputWatch(pause.note_input, None, pause.counts_input,
+                                  whose_window=lambda _p: "", talk_keys=lambda: None)
+
+    def press(param):
+        pause.acting(True)
+        pause.acting(False)
+        now[0] += 5
+        if param == "3":
+            watch._mouse(0x0201, 5, 5, False)            # the user clicks somewhere
+        return _result("press_key")
+
+    out, _, calls, obs, _ = _input_repeat_and_done_check_run(monkeypatch, [
+        {"action": "press_key", "parameter": "3"},
+        {"action": "press_key", "parameter": "4"},      # held, then chosen again
+        {"action": "press_key", "parameter": "4"},
+        {"action": "done", "speech": "Pressed both."},
+    ], results={"press_key": press}, extra={
+        "_task_pause": pause, "_stop_requested": api_like._stop_requested,
+        "_pause_for_user": api_like._pause_for_user})
+    assert out["success"] and calls == [("press_key", "3"), ("press_key", "4")]
+    assert [s.split("(")[0] for s in shown] == ["showAskUserPrompt", "closeAskPrompt"]
+    assert any("Then go on with the same task" in o for o in obs)
+    assert not pause.waiting and not pause.blocks("input")
+
+
+def test_a_yes_is_used_up_when_its_action_did_not_run():
+    src = inspect.getsource(AgentLoop)
+    dropped = src.split('stepped_in(f"{action} was NOT run. "', 1)[1]
+    assert 'self._send_approvals().discard(f"{action}|{param}")' in dropped.split("continue\n", 1)[0]
+
+
+def test_no_escalation_after_the_user_stepped_in():
+    """A failed action's fallback is another click: not while the user has the PC."""
+    from core import live_state
+    from core.executor import Executor
+    from core.tools import ToolRegistry
+
+    pause, ran = live_state.TaskPause(), []
+    reg = ToolRegistry()
+
+    def run(action, param):
+        ran.append(action)
+        pause.request("input")
+        return False
+
+    api = SimpleNamespace(_task_pause=pause, _exec_sync=run, tools=reg, last_result_text="",
+                          _stop_requested=threading.Event(), live=None)
+    name = next(n for n, s in reg.specs.items() if s.fallback_tools and n.startswith("uia_click"))
+    Executor(api).run(name, "OK")
+    assert ran == [name]

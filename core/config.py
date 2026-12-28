@@ -148,10 +148,10 @@ MODEL_LABELS = {"gemini": "Nova", "mistral": "Flux"}
 DEFAULT_MODEL = "gemini"
 AGENT_MODEL = DEFAULT_MODEL  # alias used by tools/run_scenarios.py
 # Conversation layer (core/conversation.py): timeout of the chat-or-task
-# routing call (primary URL only, no fallback). A timeout gets one retry with
-# CHAT_RETRY_TIMEOUT; a second failure is decided locally (action-like ->
-# the agent, else a short "slow right now" reply). Other failures route to
-# the agent.
+# routing call (primary URL only, no fallback). No answer by then = a second
+# call beside it for CHAT_RETRY_TIMEOUT more; neither answers = decided locally
+# (action-like -> the agent, else a short "slow right now" reply). Other
+# failures route to the agent.
 CHAT_TIMEOUT = 5
 CHAT_RETRY_TIMEOUT = 8
 
@@ -835,6 +835,13 @@ def vision_gating_enabled():
     return env_flag("MISTAI_VISION_GATING", True)
 
 
+# Title: pause a task when the user uses the mouse or keyboard (default on)
+def input_pause_enabled():
+    """MISTAI_INPUT_PAUSE=0 turns it off; an unattended run never pauses,
+    since nobody could say "continue". Esc twice stops the task either way."""
+    return env_flag("MISTAI_INPUT_PAUSE", True) and not unattended_mode()
+
+
 # ============================================================
 # LAZY VISION MODE
 # ============================================================
@@ -919,10 +926,13 @@ def single_shot_enabled():
 
 
 def router_via_agent():
-    """MISTAI_ROUTER_VIA_AGENT (default off): router and planner calls go in
-    the agent request form ("mode": "agent", "system", "messages") instead of
-    the plain message form. Same prompts and schemas; failures fail closed."""
-    return env_flag("MISTAI_ROUTER_VIA_AGENT", False)
+    """MISTAI_ROUTER_VIA_AGENT (default on since 2026-12-26; 0 = the plain
+    message form): router, planner and other small calls use the agent
+    request form ("mode": "agent", "system", "messages"). Same prompts and
+    schemas; failures fail closed. Real logs: the message form (web-chat
+    prompt, long thinking) took a median 3.6 s and ran into the router's 5 s
+    limit on 1 message in 5; agent steps with far longer prompts took 1.9 s."""
+    return env_flag("MISTAI_ROUTER_VIA_AGENT", True)
 
 
 def batch_steps_enabled():
@@ -1722,6 +1732,7 @@ _SCRUB_PATTERNS = (
     ("google_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])")),
     ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b")),
     ("slack_token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ("api_key", re.compile(r"\b[sr]k[-_](?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{24,}")),
 )
 # 13-19 digits, optionally in groups split by single spaces or dashes.
 _CARD_RX = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
@@ -1774,6 +1785,46 @@ def scrub_outbound(text):
         return m.group(0)
 
     return _CARD_RX.sub(card, text), counts
+
+
+# ============================================================
+# SECRETS IN OUTGOING TEXT
+# ============================================================
+# What Mist is about to send, type into a web page or chat, or put in an
+# address (core/authority.py asks first). The scrub's shapes, plus a named
+# secret with its value ("password: x1y2z3", API_TOKEN=...) and Mist's own
+# keys. A bare password has no shape and is not found.
+
+_NAMED_SECRET_RX = re.compile(
+    r"(?:password|passwd|passcode|pwd|secret|token|(?:api|access|private)[ _-]?key)[\w-]*[\"']?"
+    r"\s*(?:=|:|\bis\b)\s*[\"']?(?=[^\s\"',;&]*\d)([^\s\"',;&]{6,})", re.I)
+
+
+# Title: the secrets in a text about to leave this PC
+def outgoing_secrets(text, named=True):
+    """[(kind, value)] for the gate only: the values are never logged or
+    shown. named=False leaves out the "password: ..." shape (web addresses
+    carry harmless token=... parts)."""
+    text = str(text or "")
+    found = []
+
+    def take(kind, value):
+        found.append((kind, value))
+        return " "
+
+    for kind, rx in _SCRUB_PATTERNS:
+        text = rx.sub(lambda m, k=kind: take(k, m.group(0)), text)
+    for m in _CARD_RX.finditer(text):
+        if scrub_outbound(m.group(0))[1]:
+            take("card", m.group(0))
+    if named:
+        for m in _NAMED_SECRET_RX.finditer(text):
+            take("password", m.group(1))
+    for name, value in os.environ.items():
+        if (name.startswith(("MISTAI_", "COHERE_")) and len(value) >= 12
+                and any(w in name for w in _SECRET_VAR_WORDS) and value in text):
+            take("api_key", value)
+    return found
 
 
 # ============================================================

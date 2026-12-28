@@ -1024,6 +1024,7 @@ class Runner:
 
     def run_desktop(self, sc, mode, rep=None):
         tmp = make_scenario_dir()
+        saved = os.environ.get(WORK_ENV)
         os.environ[WORK_ENV] = tmp
         server = serve_dir(tmp) if wants_server(sc) else None
         try:
@@ -1032,6 +1033,12 @@ class Runner:
         finally:
             if server:  # always, also when the run raised
                 stop_server(server)
+            # Left set, a finished run's folder would still count as the
+            # user's work folder for whatever this process does next.
+            if saved is None:
+                os.environ.pop(WORK_ENV, None)
+            else:
+                os.environ[WORK_ENV] = saved
 
     def _run_desktop(self, sc, mode, rep, tmp):
         name = (sc["name"] + (f"--{mode.replace('+', '-')}" if mode else "")

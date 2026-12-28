@@ -83,10 +83,22 @@ from .tools import (CLICK_FAMILY, FILE_WRITE_ACTIONS, READ_RESULT_CHARS, RUN_COM
                     command_needs_question, command_opened_page, command_reads_one_file,
                     command_writes_text_file, user_asked_new_file,
                     command_timeout, describe_command, is_send_chord, local_file_path,
-                    normalize_chord, reason_id, reason_tier,
+                    normalize_chord, reason_id, reason_tier, step_input,
                     write_target, write_verdict)
 from .screen import TEXT_CAP, is_visual_question, text_is_sufficient
 from .tts import call_speech, dropped_count as tts_dropped_count
+
+# After a pause (Api._pause_for_user): what the model is told. The screen may
+# have changed under the user's hands, so nothing planned before it still runs.
+STEP_IN_CONTINUE = (
+    "[OBSERVATION] The user used the computer and then said to continue. {dropped}Windows, focus "
+    "and the screen may have changed: check the current state before the next step, and switch "
+    "back to the app you were using if it is not in front. Then go on with the same task.")
+STEP_IN_CORRECTION = (
+    "[USER RESPONSE] While you were working the user said: \"{words}\". This is from the user and "
+    "overrides the task where they differ; keep the rest of the task unless they replaced it. "
+    "{dropped}It confirms nothing: actions that ask still ask. The screen may have changed.")
+
 
 # Sentinel the read_screen_text vision prompt asks for when the answer is not
 # on screen (core/api.py read_screen_text).
@@ -728,6 +740,18 @@ def confirm_excerpt(text, limit=CONFIRM_TEXT_CHARS, keep=0):
         return t
     return f"{t[:limit].rstrip()}... (+{len(t) - limit} more characters)"
 NOT_CONFIRMED_ERROR = "not confirmed"
+
+
+SEND_WINDOW_CHANGED = (
+    "[OBSERVATION] NOT SENT: the window or chat in front changed after the user confirmed. Check "
+    "which chat is open before trying again; it will be asked again.")
+
+
+# Title: whether two titles are the same window (unread counts "(3)" and dots ignored)
+def same_window_title(a, b):
+    def plain(t):
+        return " ".join(re.sub(r"\(\d+\+?\)|[●•*]", " ", str(t or "")).split()).casefold()
+    return plain(a) == plain(b)
 
 
 def unclear_answer_speech(action):
@@ -1647,6 +1671,38 @@ class AgentLoop:
             print("  [Confirm] not a yes or a no: the action is cancelled; "
                   "the message runs as a new request")
         return verdict
+
+    # Title: wait while the user has stepped in; the note for the model, or None
+    def _step_in_note(self, input_mode, dropped="", need="", done=False):
+        """live_state TASK PAUSE. None when nothing happened. ``dropped``: what
+        was not run. need: what the next step needs (tools.step_input); a step
+        that needs nothing the user is using goes on. done: the model is
+        finishing, so a plain "continue" changes nothing; other words do."""
+        ctl = window_events.task_pause(self.api)
+        if ctl is None:
+            return None
+        if ctl.blocks(need):
+            t0 = time.monotonic()
+            said = self.api._pause_for_user(input_mode, need)
+            self.note_user_wait(time.monotonic() - t0)
+        else:
+            said = ctl.take(need)
+        if said is None or self.api._stop_requested.is_set():
+            return None
+        kind, words = said
+        if kind == "correct":
+            for name in ("_user_words", "_task_corrections"):
+                kept = getattr(self.api, name, None)
+                if isinstance(kept, list):
+                    kept.append(words)
+            self.api.memory.add_conversation("user", words)
+            return STEP_IN_CORRECTION.format(words=words, dropped=dropped)
+        return None if done else STEP_IN_CONTINUE.format(dropped=dropped)
+
+    # Title: is the user using the PC (noted by the input watch, not yet answered)?
+    def _user_busy(self):
+        ctl = window_events.task_pause(self.api)
+        return ctl is not None and ctl.has("input")
 
     # Title: has an answer queued a new request (the task then ends)?
     def _new_request_pending(self):
@@ -2619,6 +2675,20 @@ class AgentLoop:
             return boxed("This file already exists. Save over it and replace it?", path, "File")
         return boxed(f"This will run: {action}. Proceed?", text, "Parameter", warning=undo)
 
+    # Title: the window a sending key would go to, for the question and the check after it
+    def _send_window(self, action, parameter):
+        """The front window's title (60 characters) for type_search and for
+        Enter or a send chord by press_key / hotkey; "" for anything else."""
+        if action != "type_search" and not (
+                action in ("press_key", "hotkey")
+                and (normalize_chord(parameter) == "enter" or is_send_chord(parameter))):
+            return ""
+        read = getattr(self.api, "input_window_title", None)
+        try:
+            return " ".join(str(read() or "").split())[:60] if callable(read) else ""
+        except Exception:
+            return ""
+
     def _confirmation_question(self, action, parameter, request=""):
         # Spoken and shown only (speak, caption, the typed prompt); never logged.
         untrusted = (write_untrusted(self.api) if action in FILE_WRITE_ACTIONS
@@ -2651,13 +2721,19 @@ class AgentLoop:
                 return (f"A routine named '{name}' already exists. Replace it with {steps}?"
                         f"{note} Proceed?")
             return f"Save a routine named '{name}' with {steps}?{note} Proceed?"
+        # Where it would land: in a chat app the window title names the chat.
+        window = self._send_window(action, parameter)
+        place = f' in "{window}"' if window else ""
         if action in ("hotkey", "press_key", "browser_press_key") and is_send_chord(parameter):
-            return (f"This will press {normalize_chord(parameter)}, which sends the message or "
-                    "form in many apps -- this can't easily be undone. Send it?")
+            return (f"This will press {normalize_chord(parameter)}{place}, which sends the "
+                    "message or form in many apps -- this can't easily be undone. Send it?")
         if action == "type_search":
-            return (f"This will type '{confirm_excerpt(parameter, CONFIRM_MESSAGE_CHARS)}' and "
-                    "press Enter, which can send or submit it -- this can't easily be undone. "
+            return (f"This will type '{confirm_excerpt(parameter, CONFIRM_MESSAGE_CHARS)}'{place} "
+                    "and press Enter, which can send or submit it -- this can't easily be undone. "
                     "Proceed?")
+        if window:
+            return (f"This will press Enter{place}, which can send or submit what is typed there "
+                    "-- this can't easily be undone. Proceed?")
         if action == "quick_message":
             parts = [p.strip() for p in str(parameter).split("|", 2)]
             if len(parts) == 3 and all(parts):
@@ -2817,6 +2893,9 @@ class AgentLoop:
     def note_user_wait(self, secs):
         """A question waited ``secs`` for the user (the user-wait bucket)."""
         self.__dict__["_user_wait_total"] = self.__dict__.get("_user_wait_total", 0.0) + secs
+        ctl = window_events.task_pause(getattr(self, "api", None))
+        if ctl is not None:
+            ctl.grace()              # the hand leaving the mouse is not a takeover
         self.record_time("user-wait", secs)
 
     def record_time(self, key, secs, step_times=None):
@@ -3034,6 +3113,31 @@ class AgentLoop:
         batch_ok = False  # the previous queued step executed cleanly
         batch_note = ""  # steps of the last reply that will not run (observation)
 
+        # After a pause the user may have closed or covered the app: an opening
+        # or switching step that worked before may run once more.
+        reopen_ok = set()
+
+        # Title: the user stepped in: note it, drop what was planned on the old screen
+        def stepped_in(dropped, need="", done=False, reply=None):
+            """True: nothing planned runs, the loop looks again. ``reply``: the
+            step (JSON) that was not run, when the history lacks it."""
+            nonlocal batch_queue, own_dialog, screen_stale, screen_cache_age, verified_read_skip
+            nonlocal last_failed_sig, consecutive_failures
+            note = self._step_in_note(input_mode, dropped, need, done=done)
+            if not note:
+                return False
+            if reply:
+                history.append({"role": "assistant", "content": reply})
+            history.append({"role": "user", "content": note})
+            batch_queue, own_dialog = [], 0
+            screen_stale, screen_cache_age, verified_read_skip = True, 0, False
+            last_failed_sig, consecutive_failures = None, 0    # it may have failed because of them
+            reopen_ok.update(s for s in succeeded_actions
+                             if self._categories(s.split("|", 1)[0]) & {"app", "window"})
+            if callable(mark):
+                mark()                           # no frame from before the pause
+            return True
+
         self._phase_task = task  # a task about looks keeps vision for browser pages
         print(f"\n[AgentLoop] Task: {log_text(task)}")
 
@@ -3047,6 +3151,15 @@ class AgentLoop:
                 # A confirmation answer (the guard's, a send check's, an
                 # earlier phase's) was a new request: nothing more runs.
                 return self._new_request_end(steps_taken)
+
+            # The user is talking, or uses what the next queued step needs:
+            # wait. Without a queue the next step is not known yet.
+            left = ", ".join(s["action"] for s in batch_queue)
+            stepped_in(f"Not run: {left}. " if left else "",
+                       step_input(batch_queue[0]["action"], batch_queue[0].get("parameter", ""))
+                       if batch_queue else "")
+            if self.api._stop_requested.is_set():
+                continue                         # ended by the check above
 
             # --- BATCHED STEPS: run the next queued step of the model's last
             # reply only if the previous one executed cleanly and the phase's
@@ -3104,7 +3217,10 @@ class AgentLoop:
                     t0 = time.monotonic()
                     if gating:
                         self._watch("remember_read")      # what this read is about to see
-                    if lazy_first and first_read:
+                    # The window in front is what the user is doing now, not
+                    # the task's: its title is enough.
+                    busy = self._user_busy()
+                    if lazy_first and first_read and not busy:
                         print(
                             "  [Screen] lazy first read: title + Open apps"
                             + (" + UIA" if lazy_first == 1 else "") + ", no vision"
@@ -3116,8 +3232,10 @@ class AgentLoop:
                         else:                                 # title + Open apps only
                             screen_context = self._get_screen_context(lazy=lazy_first)
                             context_src = "title+apps"
-                    elif skip_now:
-                        print("  [Screen] after a verified launch: title + Open apps, no vision")
+                    elif skip_now or busy:
+                        print("  [Screen] " + ("the user is using the computer" if busy
+                                               else "after a verified launch")
+                              + ": title + Open apps, no vision")
                         screen_context = self._get_screen_context(lazy=2)
                         if launch_note:
                             screen_context = f"{screen_context or ''}\n{launch_note}".strip()
@@ -3514,7 +3632,7 @@ class AgentLoop:
             # browser_navigate may go back to a URL once the page has moved on.
             renavigate = action == "browser_navigate" and not self._browser_on_url(param)
             if (sig in succeeded_actions and action not in self.META_ACTIONS and not is_input
-                    and not renavigate):
+                    and not renavigate and sig not in reopen_ok):
                 cats = self._categories(action)
                 if (
                     not (cats & {"perception", "info"})
@@ -3605,6 +3723,17 @@ class AgentLoop:
                 history.append({"role": "assistant", "content": json.dumps(cmd)})
                 history.append({"role": "user", "content": f"[OBSERVATION] {READ_ROUTE_NOTE}"})
                 continue
+            # The user is using what this step needs: wait before asking
+            # anything about it (checked once more right before it runs).
+            need = step_input(action, param)
+            left = ", ".join([action] + [s["action"] for s in batch_queue])
+            if stepped_in(f"Not run: {left}. ", need, done=action == "done",
+                          reply=json.dumps(cmd)):
+                steps_taken -= 1                 # waiting for the user is not a step
+                continue
+            if self.api._stop_requested.is_set():
+                return {"success": False, "error": "Stopped by user"}
+
             untrusted_now = (write_untrusted(self.api) if action in FILE_WRITE_ACTIONS
                              else task_untrusted(self.api))
             submit_kind, submit_label = self._browser_submit(action, param)
@@ -3629,6 +3758,7 @@ class AgentLoop:
             gate_confirmed = False
             if needs_confirm:
                 confirm_q = gate.question
+                send_window = self._send_window(action, param)
                 set_confirm_card(self.api, confirm_q, gate.card)
                 self._log_ask(confirm_reason)
                 verdict = self._ask_confirmation(confirm_q, input_mode,
@@ -3699,6 +3829,13 @@ class AgentLoop:
                         "content": "[OBSERVATION] User confirmed. Proceeding.",
                     }
                 )
+                if send_window and not same_window_title(send_window,
+                                                         self._send_window(action, param)):
+                    # The yes was for that window (that chat), not this one.
+                    print("  [Confirm] another window or chat is in front now -- not sent")
+                    history.append({"role": "user", "content": SEND_WINDOW_CHANGED})
+                    screen_stale = True
+                    continue
                 if action == "quick_message":
                     self._send_approvals().add(f"{action}|{param}")
                 # falls through to res = self.api.executor.run(action, param) below
@@ -3709,6 +3846,15 @@ class AgentLoop:
             # before dispatch.  Check again at the last safe boundary.
             if self.api._stop_requested.is_set():
                 return {"success": False, "error": "Stopped by user"}
+            stepped = stepped_in(f"{action} was NOT run. ", need, done=action == "done",
+                                 # a yes already put it in the history
+                                 reply=None if gate_confirmed else json.dumps(cmd))
+            if self.api._stop_requested.is_set():
+                return {"success": False, "error": "Stopped by user"}
+            if stepped:
+                self._send_approvals().discard(f"{action}|{param}")   # that yes is used up
+                steps_taken -= 1                 # waiting for the user is not a step
+                continue
 
             # --- ZERO-ACTION DONE ----------------------------------------------
             # A task that asks to do something, finished before any action ran
@@ -4313,7 +4459,7 @@ class AgentLoop:
             # already landed (each 'maybe it didn't work' costs a step and, on
             # a toggle, reverses the previous one).
             if success:
-                if sig in succeeded_actions and not renavigate:
+                if sig in succeeded_actions and not renavigate and sig not in reopen_ok:
                     obs += (
                         " NOTE: this exact call already ran earlier in this phase; "
                         "repeat it only if you mean to (e.g. the same digit or key "
@@ -4328,6 +4474,7 @@ class AgentLoop:
                     # successful fallback action.  Remember both identities so
                     # the model cannot double-toggle via the alternate spelling.
                     succeeded_actions.add(f"{executed_action}|{executed_param}")
+                reopen_ok.discard(sig)
                 last_failed_sig = None
                 consecutive_failures = 0
                 if tool_fail[0] == action or not (self._categories(action)

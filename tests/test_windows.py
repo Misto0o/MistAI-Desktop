@@ -49,6 +49,7 @@
 #   42. CLIPBOARD WRITE BLOCK TESTS
 #   43. NATIVE CONTROL LIST
 #   44. USER'S OWN FIREFOX
+#   45. USER INPUT WATCH AND TASK PAUSE
 # ============================================================
 
 """Windows and input targets, restore after a task, clipboard reliability."""
@@ -3229,3 +3230,274 @@ def test_the_agent_prompt_keeps_mistais_browser_the_default():
     assert ("Only when the user asks you to act in their own browser, or a needed sign-in is "
             "missing in MistAI's: switch_app firefox, ui_elements, uia_click by number") in src
     assert "say in done which browser you used" in src
+
+
+# ============================================================
+# USER INPUT WATCH AND TASK PAUSE
+# ============================================================
+# live_state.InputWatch (_key and _mouse, no real hooks) and TaskPause.
+
+ESC, KEY_A, KEY_M, ALT = clip.VK_ESCAPE, 0x41, 0x4D, 0xA4
+CLICK, WHEEL, MOVE = 0x0201, 0x020A, clip.WM_MOUSEMOVE
+
+
+class _Now:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def _watch(monkeypatch, counts=lambda moving: True, whose="", talk=None):
+    """An InputWatch that records what it reports; nothing is installed."""
+    class Inline:
+        def __init__(self, target=None, **_k):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(clip.threading, "Thread", Inline)
+    seen, now = [], _Now()
+    w = clip.InputWatch(lambda browser: seen.append("browser" if browser else "input"),
+                        lambda: seen.append("stop"), counts,
+                        whose_window=lambda _p: whose, talk_keys=lambda: talk, clock=now)
+    return w, seen, now
+
+
+def _tap(w, vk, injected=False):
+    w._key(vk, True, injected)
+    w._key(vk, False, injected)
+
+
+def test_mists_own_input_never_counts(monkeypatch):
+    w, seen, _ = _watch(monkeypatch)
+    for vk in (KEY_A, ESC, ESC, 0x0D):
+        _tap(w, vk, injected=True)
+    w._mouse(CLICK, 5, 5, True)
+    w._mouse(WHEEL, 5, 5, True)
+    for x in range(0, 900, 100):
+        w._mouse(MOVE, x, 5, True)
+    assert seen == []
+
+
+@pytest.mark.parametrize("use", [
+    lambda w: _tap(w, KEY_A), lambda w: w._mouse(CLICK, 5, 5, False),
+    lambda w: w._mouse(WHEEL, 5, 5, False),
+    lambda w: [w._mouse(MOVE, x, 5, False) for x in (0, 40, 80)],
+])
+def test_the_users_keys_clicks_wheel_and_real_moves_count(monkeypatch, use):
+    w, seen, _ = _watch(monkeypatch)
+    use(w)
+    assert seen == ["input"]
+
+
+def test_a_bumped_mouse_modifiers_and_volume_keys_do_not_count(monkeypatch):
+    w, seen, now = _watch(monkeypatch)
+    for x in range(0, 200, 10):                  # slow drift: never 60 px within a second
+        w._mouse(MOVE, x, 5, False)
+        now.t += 0.4
+    w._mouse(0x0202, 5, 5, False)                # a button release alone
+    for vk in (ALT, 0x10, 0x11, 0x5B, 0xAF, 0xB3, 0x14):
+        _tap(w, vk)
+    assert seen == []
+
+
+def test_the_talk_shortcut_does_not_count_but_its_key_alone_does(monkeypatch):
+    w, seen, _ = _watch(monkeypatch, talk=(0x1, KEY_M))      # Alt+M
+    w._key(ALT, True, False)
+    _tap(w, KEY_M)
+    w._key(ALT, False, False)
+    assert seen == []
+    _tap(w, KEY_M)
+    assert seen == ["input"]
+
+
+def test_mists_own_windows_and_uncounted_times_do_not_count(monkeypatch):
+    w, seen, _ = _watch(monkeypatch, whose="mist")
+    _tap(w, KEY_A)
+    w._mouse(CLICK, 5, 5, False)
+    assert seen == []
+    w, seen, _ = _watch(monkeypatch, counts=lambda moving: False)
+    _tap(w, KEY_A)
+    w._mouse(CLICK, 5, 5, False)
+    assert seen == []
+
+
+@pytest.mark.parametrize("gap, between, stops", [
+    (0.3, None, True), (0.6, None, True), (0.7, None, False), (0.3, KEY_A, False)])
+def test_esc_twice_stops(monkeypatch, gap, between, stops):
+    w, seen, now = _watch(monkeypatch, counts=lambda moving: False)     # works even then
+    _tap(w, ESC)
+    if between:
+        _tap(w, between)
+    now.t += gap
+    _tap(w, ESC)
+    assert seen == (["stop"] if stops else [])
+
+
+def test_one_esc_does_not_pause(monkeypatch):
+    w, seen, _ = _watch(monkeypatch)             # it may be the first of two
+    _tap(w, ESC)
+    assert seen == []
+
+
+def test_a_held_esc_is_one_press(monkeypatch):
+    w, seen, _ = _watch(monkeypatch, counts=lambda moving: False)
+    for _ in range(10):                          # auto-repeat: down without up
+        w._key(ESC, True, False)
+    assert seen == []
+
+
+def test_input_counts_only_after_mists_first_action_and_its_grace():
+    now = _Now()
+    p = clip.TaskPause(clock=now)
+    assert not p.counts_input()                  # the user's own Enter that sent the task
+    p.acting(True)
+    assert not p.counts_input()                  # grace after the start
+    now.t += clip.INPUT_GRACE_S
+    assert p.counts_input() and not p.counts_input(moving=True)    # Mist's own cursor jump
+    p.acting(False)
+    assert p.counts_input(moving=True)
+    p.grace()
+    assert not p.counts_input()
+    now.t += clip.INPUT_GRACE_S
+    p.request("input")
+    assert p.blocks("input") and not p.counts_input()  # one pause at a time
+
+
+def test_only_a_step_that_needs_what_the_user_uses_is_held():
+    now = _Now()
+    p = clip.TaskPause(clock=now)
+    p.acting(True)
+    p.acting(False)
+    now.t += clip.INPUT_GRACE_S
+    p.note_input(browser=True)                   # Mist has not used its browser yet
+    assert (p.blocks("input"), p.blocks("browser"), p.blocks("")) == (True, False, False)
+    p.resolve("")
+    p.acting(True, browser=True)                 # now it has
+    p.acting(False)
+    now.t += clip.INPUT_GRACE_S
+    p.note_input()                               # the desktop first ...
+    assert p.blocks("input") and not p.blocks("browser")
+    assert p.counts_input() and not p.counts_input(moving=True)
+    p.note_input(browser=True)                   # ... then Mist's browser is still noticed
+    assert p.blocks("browser") and not p.blocks("") and not p.counts_input()
+    p.request("talk")
+    assert p.blocks("")                          # talking holds every step
+    p.resolve("")
+    assert not any(p.blocks(n) for n in ("", "input", "browser"))
+
+
+def test_words_are_not_held_back_by_input_that_does_not_hold_the_step():
+    p = clip.TaskPause()
+    p.resolve("use the other tab")
+    p.note_input()                               # the user went on working right away
+    assert p.take("input") is None and p.take("") == ("correct", "use the other tab")
+    assert p.blocks("input")                     # a later desktop step still waits
+
+
+def test_use_of_mists_browser_is_told_apart_from_passing_over_it(monkeypatch):
+    w, seen, _ = _watch(monkeypatch, whose="browser")
+    _tap(w, KEY_A)
+    w._mouse(CLICK, 5, 5, False)
+    w._mouse(WHEEL, 5, 5, False)
+    assert seen == ["browser"] * 3
+    for x in (0, 40, 80):
+        w._mouse(MOVE, x, 5, False)
+    assert seen[3:] == ["input"]
+
+
+def test_whose_window_the_input_was_on(monkeypatch):
+    exes = {7: r"C:\\x\\ms-playwright\\firefox-1\\firefox.exe", 8: r"C:\\Program Files\\Mozilla Firefox\\firefox.exe"}
+    looked = []
+
+    class Process:
+        def __init__(self, pid):
+            looked.append(pid)
+            self.pid = pid
+
+        def exe(self):
+            return exes[self.pid]                # 9: unreadable
+
+    monkeypatch.setattr(clip, "psutil", SimpleNamespace(Process=Process))
+    w = clip.InputWatch(None, None, None)
+    front = {}
+
+    def pid_of(_hwnd, ref):
+        ref._obj.value = front["pid"]
+
+    w._u = SimpleNamespace(GetForegroundWindow=lambda: 1, GetAncestor=lambda h, _f: h,
+                           GetWindowThreadProcessId=pid_of)
+    got = []
+    for pid in (os.getpid(), 7, 7, 8, 9):
+        front["pid"] = pid
+        got.append(w._window_owner(None))
+    assert got == ["mist", "browser", "browser", "", ""]
+    assert looked == [7, 8, 9]                   # one lookup per program, none for Mist
+
+
+def test_every_action_says_whose_input_it_needs():
+    """A new action must be placed on purpose (tools WHOSE INPUT A STEP NEEDS);
+    until then it pauses."""
+    from core import tools
+
+    needs = {}
+    for name in tools.SPECS:
+        needs.setdefault(tools.step_input(name), set()).add(name)
+    assert needs["input"] == {
+        "open_app", "switch_app", "open_project_in_vscode", "window_activate", "window_close",
+        "window_maximize", "window_minimize", "minimize_all", "uia_click", "uia_find_input",
+        "click_on_text", "click_nth", "click_coords", "type_text", "type_search", "hotkey",
+        "save_file_as", "press_key", "scroll", "quick_message", "screenshot", "lock_screen",
+        "open_url", "check_email"}
+    assert needs["browser"] == {n for n in tools.SPECS if n.startswith("browser_")}
+    assert tools._BACKGROUND_ACTIONS == needs[""]
+    assert tools.step_input("brand_new_action") == "input"
+
+
+@pytest.mark.parametrize("command, need", [
+    ("Get-ChildItem", ""), ("git status", ""), ("Start-Process notepad", "input"),
+    ("(New-Object -ComObject WScript.Shell).SendKeys('a')", "input")])
+def test_a_command_that_opens_or_types_is_not_a_background_command(command, need):
+    from core.tools import step_input
+
+    assert step_input("run_command", command) == need
+
+
+def test_a_pause_is_taken_once_and_corrections_are_kept():
+    p = clip.TaskPause()
+    assert p.take() is None
+    p.request("talk")
+    p.drop("talk")
+    assert not p.blocks("input") and p.take() is None  # nothing was heard: nothing happened
+    p.request("input")
+    assert p.take() is None                      # still paused
+    p.resolve("")
+    assert p.take() == ("continue", "") and p.take() is None
+    p.request("talk")
+    p.resolve("use Documents")
+    p.resolve("and call it plan")
+    assert p.take() == ("correct", "use Documents and call it plan")
+    p.resolve("late words")
+    p.reset()
+    assert p.take() is None                      # never leaks into the next task
+
+
+def test_the_pause_can_be_turned_off_and_is_off_when_unattended(monkeypatch):
+    monkeypatch.delenv("MISTAI_UNATTENDED", raising=False)
+    monkeypatch.delenv("MISTAI_INPUT_PAUSE", raising=False)
+    assert config.input_pause_enabled() is True
+    monkeypatch.setenv("MISTAI_UNATTENDED", "1")
+    assert config.input_pause_enabled() is False
+    monkeypatch.delenv("MISTAI_UNATTENDED")
+    monkeypatch.setenv("MISTAI_INPUT_PAUSE", "0")
+    assert config.input_pause_enabled() is False
+
+
+def test_no_hook_is_installed_in_tests():
+    w = clip.InputWatch(lambda: None, lambda: None, lambda m: True)
+    w.start()
+    assert w._thread is None
+    w.stop()

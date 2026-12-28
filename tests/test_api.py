@@ -723,6 +723,8 @@ def _real_refusals():
     """What the REAL push_to_talk() returns when it refuses."""
     api = Api.__new__(Api)
     api._agent_lock, api._conversation_lock = threading.Lock(), threading.Lock()
+    api._stop_requested = threading.Event()
+    api._stop_requested.set()                     # a task that is already stopping
     api._agent_lock.acquire()
     busy = api.push_to_talk()
     api._agent_lock.release()
@@ -838,7 +840,7 @@ def test_refusals_show_pythons_message_then_restore(tmp_path):
     a = _run(tmp_path, [{"click": "btn-ptt"}, {"advance": 3000},
                         {"click": "btn-ptt"}, {"advance": 3000}],
              ptt=[busy, listening])
-    assert a[0]["text"] == "Mist is working. Press Stop or say stop."
+    assert a[0]["text"] == "Mist is stopping. Try again in a moment."
     assert a[0]["cls"] == "mist-status notice" and a[0]["ptt"] == []
     assert a[1]["text"] == "Ready"
     assert a[2]["text"] == "Already listening."
@@ -3530,6 +3532,9 @@ def test_a_talk_press_cuts_speech_even_when_refused():
     api.tts = SimpleNamespace(interrupt=lambda: events.append("interrupt"))
     api._ptt_wants_mic = lambda: False
     api._conversation_lock = threading.Lock()
+    api._question_open = True                      # a question is on screen
+    api._awaiting_text_answer = api._listen_waiting = threading.Event()
+    api._task_pause = _jobs_ls.TaskPause()
     r = api.push_to_talk()
     assert r["success"] is False and events == ["interrupt"]
 

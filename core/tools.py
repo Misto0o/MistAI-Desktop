@@ -1143,6 +1143,8 @@ REASON_POLICY = {
     "lock_screen": "uncertain",
     # quick_message's deferred questions (asked inside the action)
     "send_not_exact": "uncertain", "send_name_differs": "floor",
+    # a password, key or card number in text about to leave this PC
+    "secret_outgoing": "floor",
     # run_command (command_confirm_reason)
     "command_mutating": "uncertain", "command_long_timeout": "uncertain",
     "command_not_allowlisted": "uncertain", "command_flagged_read": "floor",
@@ -1987,6 +1989,37 @@ def arg_problem(name, parameter):
     return bool(rx) and not re.match(rx, str(parameter or ""), re.S)
 
 
+# ============================================================
+# WHOSE INPUT A STEP NEEDS
+# ============================================================
+# When the user steps in (live_state TASK PAUSE) only a step that needs what
+# they are using waits. "input": it uses the real mouse or keyboard, or puts
+# another window in front of the one they are typing into. "browser": it works
+# in Mist's own browser. "": neither, so it goes on. An action not named here
+# counts as "input" (a new one pauses until it is added).
+
+_BACKGROUND_ACTIONS = frozenset({
+    "window_list", "active_app", "list_apps", "ui_elements", "analyze_screen",
+    "read_screen_text", "mss_screenshot", "run_command", "write_file", "inspect_file",
+    "patch_json", "patch_file", "find_file", "move_files", "copy_files", "organize_desktop",
+    "get_clipboard", "set_clipboard", "battery_status", "brightness_get", "brightness_set",
+    "volume_mute", "volume_unmute", "resolve_video", "remember", "recall", "remind_me",
+    "get_reminders", "routine", "describe_action", "ask_user", "done",
+})
+_SENDS_INPUT_RX = re.compile(r"sendkeys|sendinput|keybd_event|mouse_event|setcursorpos", re.I)
+
+
+def step_input(action, param=""):
+    """"input", "browser" or "" (see above). A command that opens something or
+    sends keys itself is not a background command."""
+    if action == "run_command" and (command_opens_something(param)
+                                    or _SENDS_INPUT_RX.search(str(param or ""))):
+        return "input"
+    if action in _BACKGROUND_ACTIONS:
+        return ""
+    return "browser" if str(action).startswith("browser_") else "input"
+
+
 _GENERIC = ToolSpec(name="unknown", base_confidence=0.6, base_reliability=0.6)
 
 
@@ -2092,7 +2125,7 @@ class ToolRegistry:
                 return False
             if action == "press_key" and dialog_key_safe and chord in ("enter", "delete"):
                 return False
-            return chord in ("enter", "delete")
+            return chord == "enter" or chord in HOTKEY_DELETE_CHORDS
         if action == "click_coords":
             # Raw pixels provide no semantic label from which to distinguish
             # a harmless control from Send/Delete/Buy. It is explicitly a
@@ -2171,7 +2204,7 @@ class ToolRegistry:
                 return "delete_key"
             return "close_hotkey"
         if action in ("press_key", "browser_press_key"):
-            if chord == "delete":
+            if chord in HOTKEY_DELETE_CHORDS:
                 return "delete_key"
             if action == "browser_press_key" and browser_submit == "private":
                 return "browser_submit_" + (submit_label or "private")

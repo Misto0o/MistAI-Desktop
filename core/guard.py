@@ -25,7 +25,7 @@
 # ============================================================
 
 """
-core/guard.py — destructive-action guard (see CLAUDE.md "Destructive guard").
+core/guard.py — destructive-action guard (see docs/ARCHITECTURE.md "Destructive guard").
 
 Pure classification (classify) is separate from the OS probe
 (read_ui_context) so tests feed it fake contexts.
