@@ -2930,6 +2930,49 @@ def test_a_close_match_sends_after_the_name_question_says_yes(monkeypatch):
     assert api.last_result_text.startswith("Sent to 'Zorblax Quindlewip'")
 
 
+# -- the name of a person really messaged becomes a spelling hint (core/stt.py) ----------------
+
+@pytest.mark.parametrize("who, header, saved", [
+    (RECIPIENT, RECIPIENT, RECIPIENT),
+    (RECIPIENT.lower(), RECIPIENT, RECIPIENT),                  # as the chat spells it
+    ("SoCanXan", "SoCanXan\nUSERNAME | rockyo_", "SoCanXan"),
+    ("rockyo_", "SoCanXan\nUSERNAME | rockyo_", "rockyo_"),     # the name that was asked for
+])
+def test_a_sent_message_saves_the_name_as_a_hint(monkeypatch, memory, capsys, who, header, saved):
+    api = _quick_message_checks_api(monkeypatch, [header] * 3)
+    api.memory = memory
+    assert Api._act_quick_message(api, f"discord|{who}|hello") is True
+    assert memory.messaged_people() == [saved] and _profile_rows(memory) == []
+    assert saved not in capsys.readouterr().out
+
+
+def test_an_approved_different_name_is_saved_as_shown(monkeypatch, memory):
+    api = _quick_message_checks_api(monkeypatch, [RECIPIENT] + ["Zorblax Quindlewip"] * 2)
+    api.memory = memory
+    api._send_name_confirm = lambda: (True, False)
+    assert _send(api) is True and memory.messaged_people() == ["Zorblax Quindlewip"]
+
+
+@pytest.mark.parametrize("answers", [["Someone Else"] * 9, [RECIPIENT, "Someone Else"],
+                                     [RECIPIENT, RECIPIENT, None, None]])
+def test_a_message_that_was_not_sent_saves_no_name(monkeypatch, memory, answers):
+    api = _quick_message_checks_api(monkeypatch, answers)
+    api.memory = memory
+    assert _send(api) is False and memory.messaged_people() == []
+
+
+def test_a_name_that_cannot_be_saved_never_changes_the_send(monkeypatch, capsys):
+    api = _quick_message_checks_api(monkeypatch, [RECIPIENT] * 3)
+
+    def broken(*_a, **_k):
+        raise OSError(RECIPIENT)
+
+    api.memory = SimpleNamespace(add_messaged_person=broken)
+    assert _send(api) is True and api.last_result_text.startswith("Sent to")
+    out = capsys.readouterr().out
+    assert "name hint not saved (OSError)" in out and RECIPIENT not in out
+
+
 def test_quotes_and_case_still_exact(monkeypatch):
     api = _quick_message_checks_api(monkeypatch, ['"zorblax quindlewhip"', "ZORBLAX  QUINDLEWHIP", RECIPIENT])
     assert _send(api) is True

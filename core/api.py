@@ -5555,6 +5555,21 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             print(f"[STT] saved names unavailable ({type(e).__name__})")
         return stt.name_hints(entries, used, facts)
 
+    # Title: the people the user messaged, newest first, for the on-PC engine
+    def _messaged_people(self):
+        """Never logged and never sent anywhere (stt PEOPLE THE USER MESSAGED)."""
+        return stt.people_hints(self.memory.messaged_people())
+
+    # Title: remember who a message was really sent to
+    def _note_messaged(self, name):
+        """A failure is only logged: the message is already sent."""
+        try:
+            name = stt.person_hint(name)
+            if name:
+                self.memory.add_messaged_person(name, keep=stt.PEOPLE_MAX)
+        except Exception as e:
+            print(f"[STT] name hint not saved ({type(e).__name__})")
+
     # -- Wake word --------------------------------------------------------------
 
     def start_wake_word_detection(self):
@@ -6106,7 +6121,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     # Every listen but push-to-talk answers a question of
                     # Mist's, which the on-PC engine judges more strictly.
                     text = stt.transcribe(rec, audio, answer=not ptt,
-                                          hints=self._speech_hints)
+                                          hints=self._speech_hints,
+                                          people=self._messaged_people)
                     self._voice_mark("stt_done")
                     if diag is not None:
                         diag["result"] = "ok"
@@ -10307,6 +10323,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return False
         pyautogui.press("enter")
 
+        # The name as the open chat shows it (its spelling is the right one),
+        # else as asked for when the header shows this person's other name.
+        shown = shown_chat_name(header) if differs else shown_names(header)[0]
+        Api._note_messaged(self, shown if differs or not recipient_differs(shown, recipient)
+                           else recipient)
+
         if self._qm_open_chat:
             self.last_result_text = (f"Sent to '{self._qm_open_chat}' in {app} (asked for "
                                      f"'{recipient}'; the user approved the shown name)")
@@ -11041,7 +11063,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 with self.microphone as src:
                     self.recognizer.adjust_for_ambient_noise(src, duration=0.4)
                     audio = self.recognizer.listen(src, timeout=5, phrase_time_limit=12)
-                    text = stt.transcribe(self.recognizer, audio, hints=self._speech_hints)
+                    text = stt.transcribe(self.recognizer, audio, hints=self._speech_hints,
+                                          people=self._messaged_people)
                     self._notify_js(f'handleVoiceResult("{esc(text)}")')
             except sr.WaitTimeoutError:
                 self._notify_js('handleVoiceError("No speech detected")')

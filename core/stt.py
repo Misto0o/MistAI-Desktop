@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import types
+import unicodedata
 
 import speech_recognition as sr
 
@@ -370,11 +371,13 @@ HINT_LEAD = "Names that may come up:"
 
 
 # Title: decide what, if anything, was really said
-def judge(segments, speech_s, answer=False):
+def judge(segments, speech_s, answer=False, people=()):
     """(text, None) or (None, reason label). ``segments``: the model's segments
     (text, avg_logprob, no_speech_prob, compression_ratio); ``speech_s``: the
     seconds the voice activity detector found. ``answer``: the text answers a
-    question of Mist's."""
+    question of Mist's. ``people``: contact names the model was given; one of
+    them in a clip that is not clear speech may come from the hint, not the
+    clip, so nothing was heard."""
     if speech_s < MIN_SPEECH_S:
         return None, "no_speech"
     kept = [s for s in segments
@@ -387,15 +390,22 @@ def judge(segments, speech_s, answer=False):
         whole = _tidy(" ".join(s.text.strip() for s in segments))
         if whole and confirmation_answer(whole) == "no":
             return whole, None
-        clear = (speech_s >= ANSWER_MIN_SPEECH_S and len(kept) == len(segments)
-                 and all(s.avg_logprob >= ANSWER_MIN_LOGPROB
-                         and s.no_speech_prob <= ANSWER_MAX_NO_SPEECH for s in segments))
-        if not clear:
+        if not (len(kept) == len(segments) and _clear(segments, speech_s)):
             return None, "low_confidence"
     text = _tidy(" ".join(s.text.strip() for s in kept))
     if not re.search(r"\w", text) or HINT_LEAD.lower() in text.lower():
         return None, "low_confidence"
+    if names_in(text, people) and not _clear(kept, speech_s):
+        return None, "unclear_name"
     return text, None
+
+
+# Title: is every segment clearly speech
+def _clear(segments, speech_s):
+    """The stricter bar: enough speech, and good scores throughout."""
+    return (speech_s >= ANSWER_MIN_SPEECH_S
+            and all(s.avg_logprob >= ANSWER_MIN_LOGPROB
+                    and s.no_speech_prob <= ANSWER_MAX_NO_SPEECH for s in segments))
 
 
 # Title: match the plain style Google returned
@@ -510,51 +520,73 @@ class LocalSpeech:
         return sum(t["end"] - t["start"] for t in found) / SAMPLE_RATE
 
     # Title: the words in a clip, or "nothing heard"
-    def transcribe(self, samples, answer=False, prompt=None):
+    def transcribe(self, samples, answer=False, prompt=None, people=()):
         """Raises LocalUnavailable, or sr.UnknownValueError when judge() finds
-        nothing trustworthy. An answer is decoded without name hints."""
+        nothing trustworthy. An answer is decoded without name hints.
+        ``people``: the contact names that are in ``prompt``."""
         if not self.load():
             raise LocalUnavailable(self.error or "not loaded")
         with self._run_lock:
             speech = self.speech_seconds(samples)
             segments = []
             if speech >= MIN_SPEECH_S:          # noise never reaches the model
-                segments = list(self._model.transcribe(
-                    samples, language="en", beam_size=5, temperature=0.0,
-                    initial_prompt=None if answer else prompt,
-                    without_timestamps=True, condition_on_previous_text=False)[0])
-        text, reason = judge(segments, speech, answer)
+                segments = self._decode(samples, None if answer else prompt)
+            text, reason = judge(segments, speech, answer, people)
+            if text and not answer and only_names(text, people):
+                # Nothing but names is also what an echoed hint looks like:
+                # the clip must be clear speech without the hints too.
+                plain = self._decode(samples, None)
+                if judge(plain, speech)[0] is None or not _clear(plain, speech):
+                    text, reason = None, "only_names"
         if text is None:
             print(f"[STT] nothing heard (reason={reason}, speech={speech:.2f}s)")
             raise sr.UnknownValueError()
         return text
+
+    # Title: the model's segments for a clip
+    def _decode(self, samples, prompt):
+        return list(self._model.transcribe(
+            samples, language="en", beam_size=5, temperature=0.0, initial_prompt=prompt,
+            without_timestamps=True, condition_on_previous_text=False)[0])
 
 
 ENGINE = LocalSpeech()
 
 
 # Title: one clip through whichever engine is selected
-def transcribe(rec, audio, answer=False, hints=None):
-    """Text for a recorded clip. ``hints``: a callable returning names, only
-    used by the on-PC engine. Raises like recognize_google, plus
-    LocalUnavailable."""
+def transcribe(rec, audio, answer=False, hints=None, people=None):
+    """Text for a recorded clip. ``hints``: a callable returning names;
+    ``people``: one returning the people the user messaged (most recent
+    first). Both are only called for the on-PC engine, never for an answer.
+    Raises like recognize_google, plus LocalUnavailable."""
     if selected() == GOOGLE:
         return rec.recognize_google(audio)
-    names = None
-    if hints is not None and not answer:
+
+    def read(source):
+        if source is None or answer:
+            return []
         try:
-            names = hints()
+            return list(source() or ())
         except Exception as e:
             print(f"[STT] name hints unavailable ({type(e).__name__})")
-    return ENGINE.transcribe(to_samples(audio), answer, hint_prompt(names))
+            return []
+
+    contacts = read(people)
+    names = fit_names(contacts + read(hints))
+    return ENGINE.transcribe(to_samples(audio), answer, hint_prompt(names), contacts)
 
 
 # ============================================================
 # NAME HINTS
 # ============================================================
-# Built at run time from this PC's apps and the user's saved facts, so the
-# model can spell names it would otherwise mishear. Nothing is hardcoded about
-# any app or person.
+# Built at run time from the people the user messaged, this PC's apps and the
+# user's saved facts, so the model can spell names it would otherwise mishear.
+# Nothing is hardcoded about any app or person.
+#
+# They go in as initial_prompt, not faster-whisper's hotwords. Measured on
+# base.en (2026-12-28, 6 made-up names, 2 voices): right 6 of 12 times as the
+# prompt, 4 as hotwords beside the app prompt, 0 without; only hotwords put a
+# contact's name in place of another person's.
 
 HINT_MAX_CHARS = 600            # about 160 tokens; the model keeps at most ~220
 HINT_NAME_MAX = 30
@@ -600,8 +632,13 @@ def name_hints(entries=(), used=(), fact_texts=()):
     apps.sort(key=lambda p: (rank.get(p[0].lower(), len(rank)),
                              p[1].lower().startswith(("microsoft.", "windows.", "{")),
                              len(p[0].split()), len(p[0]), p[0].lower()))
+    return fit_names(fact_names(fact_texts) + [n for n, _ in apps])
+
+
+# Title: names without repeats, cut to what the model can take
+def fit_names(names):
     out, seen, size = [], set(), 0
-    for name in fact_names(fact_texts) + [n for n, _ in apps]:
+    for name in names:
         if name.lower() in seen:
             continue
         if size + len(name) + 2 > HINT_MAX_CHARS:
@@ -617,3 +654,46 @@ def hint_prompt(names):
     """None without names. The most useful names go last: an over-long context
     is cut from the front."""
     return f"{HINT_LEAD} {', '.join(reversed(names))}." if names else None
+
+
+# ============================================================
+# PEOPLE THE USER MESSAGED
+# ============================================================
+# The names quick_message really sent to, newest first (memory.db table
+# messaged_people). Only this module's hints read them: never sent anywhere,
+# never logged, never in a prompt to the assistant's model.
+
+PEOPLE_MAX = 10
+
+
+# Title: a contact's name as a hint, or "" when it can't be one
+def person_hint(name):
+    """One plain name of up to three words. Lists, phone numbers, channel
+    names and anything that reads as a yes or no are left out."""
+    name = " ".join(unicodedata.normalize("NFC", str(name or "")).split())
+    name = name.strip("\"'\u201c\u201d\u2018\u2019`").lstrip("@").rstrip(" .")
+    if not (1 < len(name) <= HINT_NAME_MAX and len(name.split()) <= 3 and name[0].isalpha()
+            and re.fullmatch(r"[\w .'\u2019-]+", name)):
+        return ""
+    if name.lower() in _NOT_A_NAME or confirmation_answer(name) in ("yes", "no"):
+        return ""
+    return name
+
+
+# Title: saved names that can be hints
+def people_hints(names):
+    return [n for n in map(person_hint, names or ()) if n][:PEOPLE_MAX]
+
+
+# Title: the names that appear in a text as whole words
+def names_in(text, names):
+    return [n for n in names or ()
+            if re.search(rf"(?<!\w){re.escape(n)}(?!\w)", text, re.I)]
+
+
+# Title: is a text nothing but those names
+def only_names(text, names):
+    found = sorted(names_in(text, names), key=len, reverse=True)
+    for name in found:
+        text = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", " ", text, flags=re.I)
+    return bool(found) and not re.search(r"\w", re.sub(r"\band\b", " ", text, flags=re.I))

@@ -1168,6 +1168,36 @@ class Memory:
         keys = ("id", "kind", "title", "state", "created_at", "started_at", "ended_at")
         return [dict(zip(keys, r)) for r in rows]
 
+    # ------------------------------------------------------------
+    # PEOPLE THE USER MESSAGED
+    # ------------------------------------------------------------
+    # Names only (no app, message or time), as spelling hints for the on-PC
+    # speech engine (core/stt.py, the only reader). Kept out of user_profile,
+    # which never holds a contact's name.
+
+    # Create the table when it is missing (safe on any older database)
+    def _people_table(self):
+        self.conn.execute("CREATE TABLE IF NOT EXISTS messaged_people "
+                          "(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
+
+    # Put one name first; only the newest ``keep`` names stay
+    def add_messaged_person(self, name, keep):
+        with self._lock, self.conn:
+            self._people_table()
+            rows = self.conn.execute("SELECT id, name FROM messaged_people").fetchall()
+            self.conn.executemany("DELETE FROM messaged_people WHERE id=?",
+                                  [(i,) for i, n in rows if n.casefold() == name.casefold()])
+            self.conn.execute("INSERT INTO messaged_people (name) VALUES (?)", (name,))
+            self.conn.execute("DELETE FROM messaged_people WHERE id NOT IN "
+                              "(SELECT id FROM messaged_people ORDER BY id DESC LIMIT ?)", (keep,))
+
+    # The names, newest first
+    def messaged_people(self):
+        with self._lock, self.conn:
+            self._people_table()
+            return [r[0] for r in self.conn.execute(
+                "SELECT name FROM messaged_people ORDER BY id DESC")]
+
 
 # ============================================================
 # TASK MEMORY

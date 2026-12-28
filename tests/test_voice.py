@@ -6416,6 +6416,101 @@ def test_name_hints_come_from_this_pcs_apps_and_saved_facts():
     assert stt.hint_prompt([]) is None
 
 
+# Title: a real Memory on a throwaway database
+@pytest.fixture
+def people_memory(tmp_path, monkeypatch):
+    monkeypatch.setenv("MISTAI_DB_PATH", str(tmp_path / "people.db"))
+    from core.memory import Memory
+
+    mem = Memory()
+    yield mem
+    mem.conn.close()
+
+
+def test_messaged_people_are_hints_for_push_to_talk_only(monkeypatch, capsys, people_memory):
+    calls = _fake_engine(monkeypatch, [_segment(" Message Zorblat saying hi.")])
+    api = Api.__new__(Api)
+    api.memory = people_memory
+    monkeypatch.setattr(people_memory, "list_user_facts", lambda: [])
+    api._note_messaged("Quillby")
+    api._note_messaged("Zorblat")
+    given = dict(hints=api._speech_hints, people=api._messaged_people)
+    assert stt.transcribe(_NoGoogle(), _stt_clip(), **given) == "Message Zorblat saying hi"
+    assert calls[-1]["initial_prompt"] == "Names that may come up: Quillby, Zorblat."
+    with pytest.raises(sr.UnknownValueError):            # an answer: strict, and no hints
+        calls = _fake_engine(monkeypatch, [_segment(" Zorblat", lp=-0.9)])
+        stt.transcribe(_NoGoogle(), _stt_clip(), answer=True, **given)
+    assert calls[-1]["initial_prompt"] is None
+    # With Google the names are not even read.
+    monkeypatch.setattr(stt, "_selected", stt.GOOGLE)
+    unread = lambda: pytest.fail("names read for Google")
+    rec = SimpleNamespace(recognize_google=lambda audio: "ok")
+    assert stt.transcribe(rec, _stt_clip(), hints=unread, people=unread) == "ok"
+    out = capsys.readouterr().out
+    assert "Zorblat" not in out and "Quillby" not in out
+
+
+def test_messaged_people_stay_a_short_list_newest_first(people_memory):
+    api = Api.__new__(Api)
+    api.memory = people_memory
+    assert api._messaged_people() == []
+    for i in range(30):
+        api._note_messaged("Zorblat " + "abcdefghij"[i % 10] * (i // 10 + 1))
+    api._note_messaged("zorblat JJJ")                    # again: moved, not doubled
+    api._note_messaged("Zo\u00eb")
+    assert len(people_memory.messaged_people()) == stt.PEOPLE_MAX      # older ones are deleted
+    names = api._messaged_people()
+    assert len(names) == stt.PEOPLE_MAX and names[:3] == ["Zo\u00eb", "zorblat JJJ", "Zorblat iii"]
+    apps = [f"App number {i}" for i in range(400)]
+    fitted = stt.fit_names(names + apps)
+    assert fitted[:len(names)] == names and len(", ".join(fitted)) <= stt.HINT_MAX_CHARS
+
+
+@pytest.mark.parametrize("name", ["", "A", None, "Alex, Sam", "#general", "+1 555 0100", "Yes", "no",
+                                  "a b c d", "x" * 40, "Sam\u2026", "Sam: hi", "Monday"])
+def test_what_is_not_one_plain_name_is_never_a_hint(name):
+    assert stt.person_hint(name) == "" and stt.people_hints([name, "Zorblat"]) == ["Zorblat"]
+
+
+@pytest.mark.parametrize("segment, speech_s", [
+    (_segment(" Tell Zorblat, oh oh.", lp=-0.9), 3.0),   # doubtful words
+    (_segment(" Zorblat", ns=0.5), 3.0),                 # doubtful that it was speech
+    (_segment(" Message Zorblat"), 0.2),                 # a blip
+])
+def test_a_hinted_name_in_an_unclear_clip_is_nothing_heard(segment, speech_s):
+    assert stt.judge([segment], speech_s, people=["Zorblat"]) == (None, "unclear_name")
+    assert stt.judge([segment], speech_s, people=["Quillby"])[0]       # other text: as before
+
+
+@pytest.mark.parametrize("plain, heard", [
+    ([_segment(" Sore blood.")], "Zorblat and Quillby"),     # clear speech without the hints too
+    ([_segment(" oh oh", lp=-0.8)], None),                   # only the hints made it a name
+    ([], None),
+])
+def test_text_that_is_only_names_must_be_speech_without_the_hints(monkeypatch, plain, heard):
+    _fake_engine(monkeypatch, [])
+    prompts = []
+
+    def run(samples, **kw):
+        prompts.append(kw["initial_prompt"])
+        return iter([_segment(" Zorblat and Quillby.")] if kw["initial_prompt"] else plain), None
+
+    stt.ENGINE._model = SimpleNamespace(transcribe=run)
+    people = lambda: ["Zorblat", "Quillby"]
+    if heard:
+        assert stt.transcribe(_NoGoogle(), _stt_clip(), people=people) == heard
+    else:
+        with pytest.raises(sr.UnknownValueError):
+            stt.transcribe(_NoGoogle(), _stt_clip(), people=people)
+    assert len(prompts) == 2 and prompts[1] is None
+
+
+def test_a_name_inside_another_word_is_not_that_name():
+    assert stt.names_in("Open the sample", ["Sam"]) == []
+    assert stt.judge([_segment(" Open the sample", lp=-0.9)], 2.0, people=["Sam"])[0]
+    assert not stt.only_names("Message Sam", ["Sam"]) and not stt.only_names("and", ["Sam"])
+
+
 @pytest.mark.parametrize("own", [None, "1"])
 def test_the_engine_starts_without_mkl_and_leaves_the_environment_alone(monkeypatch, own):
     names = [name for name, _ in stt.MODEL_START_ENV]
@@ -6487,6 +6582,16 @@ def test_real_model_hears_nothing_in_noise(real_engine, kind, seconds, level):
         with pytest.raises(sr.UnknownValueError):
             real_engine.transcribe(_noise(kind, seconds, level), answer=answer,
                                    prompt=stt.hint_prompt(["Yes", "Proceed"]))
+
+
+@pytest.mark.parametrize("kind", ["silence", "hiss", "chord"])
+def test_real_model_hears_no_messaged_name_in_noise(real_engine, monkeypatch, kind):
+    monkeypatch.setattr(stt, "ENGINE", real_engine)
+    monkeypatch.setattr(stt, "_selected", stt.LOCAL)
+    data = (_noise(kind, 4.0, 0.3) * 32767).astype("<i2").tobytes()
+    with pytest.raises(sr.UnknownValueError):
+        stt.transcribe(_NoGoogle(), sr.AudioData(data, 16000, 2),
+                       people=lambda: ["Zorblat", "Quillby", "Ysolde"])
 
 
 def test_real_model_noise_never_confirms(real_engine, monkeypatch):

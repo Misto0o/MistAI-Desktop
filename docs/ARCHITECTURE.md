@@ -765,7 +765,12 @@ only for that start (`CT2_USE_MKL=0`: with MKL it committed about 1 GB). `judge`
 heard: the Silero detector must find speech (noise never reaches the model), then the model's
 scores; an answer listen (every non-push-to-talk listen) that is not a plain no needs the stricter
 bar, so noise or doubt is never a yes. Name hints (commands only, never answers or the wake loop):
-names from saved facts and installed apps, built at run time, never logged. PyAV is stubbed at
+the people the user messaged, names from saved facts and installed apps, built at run time, never
+logged. The people (`stt.py` PEOPLE THE USER MESSAGED) are the last 10 names `quick_message` sent
+to, as the open chat spells them, in the memory.db table `messaged_people` (never `user_profile`, which
+holds no contact name); nothing but the hints reads it. A clip whose text holds one of them must be clear speech (the answer bar), and text that
+is only such names must be clear speech without the hints too, else nothing was heard. The text is
+never changed afterwards. Hints go in as `initial_prompt`: `hotwords` measured worse. PyAV is stubbed at
 import and excluded from the build. Model files: `MistAI_STTModel/faster-whisper-base.en/`
 (gitignored; CI downloads it) or `~/MistAI/models/`.
 
