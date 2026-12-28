@@ -50,6 +50,7 @@
 #   43. NATIVE CONTROL LIST
 #   44. USER'S OWN FIREFOX
 #   45. USER INPUT WATCH AND TASK PAUSE
+#   46. WATCHING A WINDOW
 # ============================================================
 
 """Windows and input targets, restore after a task, clipboard reliability."""
@@ -3566,3 +3567,195 @@ def test_no_hook_is_installed_in_tests():
     w.start()
     assert w._thread is None
     w.stop()
+
+
+# ============================================================
+# WATCHING A WINDOW
+# ============================================================
+# live_state WATCHING A WINDOW: WatchRules (pure), find_window and the watch
+# loop with a fake desktop. Nothing here says "finished": only what was seen.
+
+def _ww_looks(rules, looks, dt=4.0):
+    """The first outcome over [(title, text)] looks, dt seconds apart."""
+    for title, text in looks:
+        got = rules.step(dt, title, text)
+        if got:
+            return got
+    return None
+
+
+def _ww_busy_then(last, n=5, still=40):
+    return [("App", f"step {i}") for i in range(n)] + [("App", last)] * still
+
+
+def test_activity_then_silence_is_quiet_after_the_quiet_time():
+    r = clip.WatchRules()
+    assert _ww_looks(r, _ww_busy_then("step 4")) == "quiet"
+    assert clip.WATCH_QUIET_S <= r.quiet_s() < clip.WATCH_QUIET_S + 8
+
+
+def test_a_title_that_moves_and_stops_is_enough_without_text():
+    r = clip.WatchRules()
+    assert _ww_looks(r, [(f"{i} building", None) for i in range(6)] + [("ready", None)] * 40) == "quiet"
+    assert not r.text_seen
+
+
+def test_one_change_is_not_taken_for_work_that_ended():
+    r = clip.WatchRules()
+    looks = [("App", "Installing")] * 3 + [("App", "All set")] * 60
+    assert _ww_looks(r, looks) == "still" and r.quiet_s() >= clip.WATCH_STILL_S
+
+
+def test_nothing_ever_changing_is_still_but_only_when_its_text_is_readable():
+    assert _ww_looks(clip.WatchRules(), [("App", "same")] * 60) == "still"
+    assert _ww_looks(clip.WatchRules(limit_s=1000), [("App", None)] * 200) is None    # can't know
+    assert _ww_looks(clip.WatchRules(limit_s=1000), [("App", "")] * 300) == "timeout"
+
+
+def test_something_that_keeps_changing_ends_only_at_the_limit():
+    r = clip.WatchRules(limit_s=600)
+    assert _ww_looks(r, [("App", f"clock {i}") for i in range(1000)]) == "timeout"
+    assert r.quiet_s() == 0
+
+
+@pytest.mark.parametrize("words, before, after, seen", [
+    ("build passed", "running", "ok Build   PASSED now", True),
+    ("build passed", "build\nfailed", "build\npassed", True),         # wrapped lines
+    ("done", "abandoned", "abandoned abandoned", False),               # whole words only
+    ("done", "done", "done", False),                                   # there from the start
+    ("done", "done", "done and done", True),                           # a new one
+    ("c++ (x64)", "", "c++ (x64)", False),                             # first text = the start
+])
+def test_words_count_only_when_they_newly_appear(words, before, after, seen):
+    r = clip.WatchRules(words)
+    r.step(0, "App", before)
+    assert (r.step(4, "App", after) == "words") is seen
+
+
+def test_words_in_the_title_count_and_quiet_only_hints_while_waiting_for_words():
+    r = clip.WatchRules("ready")
+    got = [r.step(4, "App", t) for t in ["a", "b", "c", "d"] + ["d"] * 40]
+    assert got.count("hint") == 1 and set(got) == {None, "hint"}       # told once, goes on
+    assert r.step(4, "App - ready", "d") == "words"
+
+
+def test_a_closed_window_needs_two_looks_and_a_blink_is_forgiven():
+    r = clip.WatchRules()
+    r.step(0, "App", "x")
+    assert r.step(2, None) is None and r.step(2, "App") is None
+    assert r.step(2, None) is None and r.step(2, None) == "closed"
+
+
+def test_a_window_that_stops_answering_or_a_sleeping_pc_is_not_quiet():
+    r = clip.WatchRules()
+    for i in range(5):
+        r.step(4, "App", f"s{i}")
+    assert _ww_looks(r, [("App", None)] * 100) is None                    # the last good look counts
+    r = clip.WatchRules(limit_s=1e6)
+    for i in range(5):
+        r.step(4, "App", f"s{i}")
+    assert r.step(8 * 3600, "App", "s4") is None and r.quiet_s() <= clip.WATCH_STEP_MAX_S
+
+
+def test_the_rules_keep_no_title_text_or_window_words():
+    r = clip.WatchRules()
+    r.step(0, "Zorblax title", "pelican text")
+    r.step(4, "Zorblax title 2", "pelican text 2")
+    assert "orblax" not in repr(vars(r)) and "pelican" not in repr(vars(r))
+
+
+def _ww_fake_desktop(monkeypatch, windows, never=(), front=0):
+    """windows: {hwnd: (title, pid)}; the dict may change while a test runs."""
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        EnumWindows=lambda f, x: [f(h, x) for h in list(windows)],
+        IsWindow=lambda h: h in windows, IsWindowVisible=lambda h: h in windows,
+        IsIconic=lambda h: False, GetWindowLong=lambda h, i: 0,
+        GetClassName=lambda h: "X", GetWindowText=lambda h: windows[h][0]))
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(
+        GetWindowThreadProcessId=lambda h: (0, windows[h][1])))
+    names = {10: "code.exe", 11: "notepad.exe", 12: "discord.exe"}
+    monkeypatch.setattr(clip, "psutil", SimpleNamespace(
+        Process=lambda pid: SimpleNamespace(name=lambda: names.get(pid, "other.exe"))))
+    monkeypatch.setattr(clip, "_is_cloaked", lambda h: False)
+    monkeypatch.setattr(clip, "never_read", lambda h: h in never)
+    monkeypatch.setattr(clip, "foreground_for_reading", lambda: (front, "", False))
+
+
+def test_find_window_never_guesses(monkeypatch):
+    own = os.getpid()
+    windows = {1: ("a.py - Proj - Visual Studio Code", 10), 2: ("b.txt - Notepad", 11),
+               3: ("c.txt - Notepad", 11), 4: ("Claude Code | build", 13), 5: ("MistAI v2", own),
+               6: ("Friends - Discord", 12), 7: ("Report", 14), 8: ("Report", 14)}
+    _ww_fake_desktop(monkeypatch, windows, never={6}, front=2)
+    assert clip.find_window("vscode") == (1, "app")              # the app, by its process
+    assert clip.find_window("claude  CODE") == (4, "")           # part of a title
+    assert clip.find_window("Claude Code | build") == (4, "")
+    assert clip.find_window("notepad") == (0, "many")
+    assert clip.find_window("b.txt") == (2, "")
+    assert clip.find_window("Report") == (7, "")                 # same title: the one used last
+    assert clip.find_window("mistai") == (0, "none")             # never Mist's own
+    assert clip.find_window("discord") == (0, "never-read")
+    assert clip.find_window("Friends") == (0, "none")            # its title is not even compared
+    assert clip.find_window("") == (2, "")                       # the window in front
+    _ww_fake_desktop(monkeypatch, windows, never={6}, front=6)
+    assert clip.find_window("") == (0, "never-read")
+    del windows[4]                                               # no such title: VS Code by one word
+    assert clip.find_window("Claude Code") == (1, "app")         # ... which the result must say
+
+
+def _ww_run_watch(windows, rules, read, on_poll=lambda n: None, **kw):
+    """watch_window on fake time: each sleep moves the clock and calls on_poll."""
+    now, polls = _Now(), []
+
+    def sleep(s):
+        now.t += s
+        polls.append(s)
+        on_poll(len(polls))
+
+    job = SimpleNamespace(sleep=sleep, check=lambda: None)
+    title, text, minimized, blocked = clip.watch_look(1, 13, read)
+    rules.step(0, title, text, minimized)
+    return clip.watch_window(job, 1, 13, rules, read, clock=now, **kw), now, polls
+
+
+def test_the_loop_reads_until_quiet_and_reads_a_slow_window_less_often(monkeypatch):
+    windows = {1: ("App", 13)}
+    _ww_fake_desktop(monkeypatch, windows)
+    reads = []
+    out, _now, polls = _ww_run_watch(windows, clip.WatchRules(),
+                                  lambda: reads.append(1) or f"step {min(len(reads), 6)}")
+    assert out == "quiet" and len(reads) < len(polls)            # titles every look, text less often
+
+
+def test_the_loop_stops_reading_when_the_window_becomes_never_read(monkeypatch):
+    windows, never, reads = {1: ("App", 13)}, set(), []
+    _ww_fake_desktop(monkeypatch, windows, never=never)
+    out, *_ = _ww_run_watch(windows, clip.WatchRules(), lambda: reads.append(1) or f"{len(reads)}",
+                         on_poll=lambda n: never.add(1) if n == 5 else None)
+    after = len(reads)
+    assert out == "never-read"
+    assert clip.watch_look(1, 13, lambda: reads.append(1)) == (None, clip.NOT_READ, False, True)
+    assert len(reads) == after
+
+
+def test_text_read_while_the_window_turned_never_read_is_dropped(monkeypatch):
+    never = set()
+    _ww_fake_desktop(monkeypatch, {1: ("App", 13)}, never=never)
+    assert clip.watch_look(1, 13, lambda: never.add(1) or "private") == (
+        None, clip.NOT_READ, False, True)
+
+
+def test_a_closed_window_or_a_reused_handle_is_closed_even_with_never_read_on(monkeypatch):
+    for change in (lambda w: w.clear(), lambda w: w.update({1: ("Other", 99)})):
+        windows = {1: ("App", 13)}
+        _ww_fake_desktop(monkeypatch, windows)
+        monkeypatch.setattr(clip, "never_read", lambda h: windows.get(h, ("", 0))[1] != 13)
+        out, *_ = _ww_run_watch(windows, clip.WatchRules(), lambda: "x",
+                             on_poll=lambda n: change(windows) if n == 3 else None)
+        assert out == "closed"
+
+
+def test_a_watch_only_hook_leaves_the_mouse_alone_and_a_task_hook_does_not():
+    src = inspect.getsource(clip.InputWatch._run)
+    assert "(WH_KEYBOARD_LL,) if self._keys_only" in src
+    assert clip.InputWatch(None, None, None)._keys_only is False

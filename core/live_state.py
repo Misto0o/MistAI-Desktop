@@ -47,6 +47,7 @@
 #   38. JOB RUNNER
 #   39. TASK PAUSE
 #   40. USER INPUT WATCH
+#   41. WATCHING A WINDOW
 # ============================================================
 
 """
@@ -70,6 +71,7 @@ import pyautogui
 from . import live_state as clipboard, live_state as events
 from .config import (
     log_error,
+    never_read,
     never_read_label,
     window_events_enabled,
     TRACKED_APPS,
@@ -2009,6 +2011,12 @@ class JobRunner:
             job = self._job
             return job.info() if job is not None and job.state in JOB_ACTIVE_STATES else None
 
+    # The active Job itself, or None
+    def active(self):
+        with self._lock:
+            job = self._job
+            return job if job is not None and job.state in JOB_ACTIVE_STATES else None
+
     # Is a job queued or running?
     def busy(self):
         return self.current() is not None
@@ -2225,7 +2233,7 @@ def task_pause(api):
 # ============================================================
 # While a task runs: did the USER touch the mouse or keyboard, and was Esc
 # pressed twice? Windows low-level hooks on this class's own thread, there
-# only from a task's start to its end. Windows marks input a program sent
+# only from a task's start to its end (keyboard only while a window is watched). Windows marks input a program sent
 # (SendInput, mouse_event, keybd_event: everything Mist sends), so Mist's own
 # clicks and typing never count. A key is only ever compared with Esc, the
 # modifiers, the volume keys and the Talk shortcut: nothing is kept, logged or
@@ -2259,14 +2267,16 @@ class InputWatch:
     enabled = True              # tests turn it off (conftest)
 
     def __init__(self, on_input, on_stop, counts, whose_window=None, talk_keys=None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, keys_only=False):
         """on_input(browser): the user used the PC (quick, called on the hook
         thread); browser: a click, the wheel or a key in Mist's own browser.
         on_stop(): Esc twice (called on its own thread). counts(moving):
         whether input matters now. whose_window(point or None): the window
         under the pointer (or, for None, with the keyboard) is "mist" (one of
         Mist's own), "browser" (Mist's browser) or "". talk_keys(): the Talk
-        shortcut as (modifier flags, key)."""
+        shortcut as (modifier flags, key). keys_only: no mouse hook (a
+        watched window needs only Esc twice)."""
+        self._keys_only = keys_only
         self._on_input, self._on_stop, self._counts = on_input, on_stop, counts
         self._whose_window = whose_window or self._window_owner
         self._browser_pids = {}                       # pid -> is it Mist's browser?
@@ -2420,7 +2430,8 @@ class InputWatch:
             msg = wintypes.MSG()
             u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)   # creates this thread's queue
             self._tid = k.GetCurrentThreadId()
-            for kind, proc in zip((WH_KEYBOARD_LL, WH_MOUSE_LL), procs):
+            kinds = (WH_KEYBOARD_LL,) if self._keys_only else (WH_KEYBOARD_LL, WH_MOUSE_LL)
+            for kind, proc in zip(kinds, procs):
                 hook = u.SetWindowsHookExW(kind, proc, module, 0)
                 if hook:
                     hooks.append(hook)
@@ -2451,3 +2462,230 @@ class InputWatch:
                 self._u.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
         except Exception:
             pass
+
+
+# ============================================================
+# WATCHING A WINDOW
+# ============================================================
+# "Tell me when X is finished": Api WATCHING A WINDOW runs watch_window on its
+# own JobRunner. No model call, no screenshot: the title every WATCH_POLL_S,
+# and the window's accessibility text (core/screen.py WatchedText) less often
+# when a read is slow. WatchRules keeps fingerprints and counts only, never a
+# title or text, and says what was seen, never that something is finished:
+#   closed      the window is gone (or hidden)
+#   words       the words to wait for appeared (more of them than before)
+#   quiet       it changed several times, then nothing for WATCH_QUIET_S
+#   still       it changed once or twice or never, and nothing for WATCH_STILL_S
+#   hint        quiet or still while waiting for words: told once, goes on
+#   never-read  the window is a never-read app's or site's now: nothing is read
+#   timeout     the time limit passed
+
+WATCH_POLL_S = 2.0
+WATCH_TEXT_EVERY_S = 4.0
+WATCH_TEXT_SLOWEST_S = 30.0     # a slow window is still read this often
+WATCH_READ_SHARE = 20           # reading takes at most about 1/20 of the time
+WATCH_QUIET_S = 30.0
+WATCH_STILL_S = 120.0
+WATCH_ACTIVE_CHANGES = 3        # fewer: a clock or one repaint, not work going on
+WATCH_GONE_POLLS = 2
+WATCH_STEP_MAX_S = 10.0         # a PC that slept was not "quiet" meanwhile
+NOT_READ = object()             # the text was not read on this look
+
+
+# Title: the windows a watch may look at, front to back
+def _watchable_windows():
+    """[(hwnd, title, cloaked)] of the visible top-level windows that are not
+    MistAI's. The title of a never-read window is None: it is not compared."""
+    import win32gui
+    import win32process
+
+    out = []
+
+    def visit(h, _):
+        if not win32gui.IsWindowVisible(h):
+            return True
+        pid = _window_pid(win32gui, win32process, h)
+        if pid in (None, os.getpid()) or win32gui.GetWindowLong(h, _GWL_EXSTYLE) & _WS_EX_TOOLWINDOW:
+            return True
+        title = None if never_read(h) else win32gui.GetWindowText(h)
+        if title is None or title.strip():
+            out.append((h, title, _is_cloaked(h)))
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    return out
+
+
+# Title: is a window drawn nowhere (a suspended Store app, another desktop)?
+def _is_cloaked(hwnd):
+    value = ctypes.c_int(0)
+    try:
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(ctypes.c_void_p(int(hwnd)), 14,
+                                                   ctypes.byref(value), ctypes.sizeof(value))
+    except Exception:
+        return False
+    return bool(value.value)
+
+
+# Title: which window does the user mean?
+def find_window(name):
+    """(hwnd, "") or (0, why): "none", "many" or "never-read". An exact title,
+    else part of a title, else the app's windows: (hwnd, "app"), to be said,
+    because an app is matched by one word too ("Claude Code" is no window of
+    VS Code's until its title says so). An empty name is the window
+    in front (never MistAI's own). Several different windows = "many", never
+    a guess; several with the same title = the one used last."""
+    want = " ".join(str(name or "").split()).casefold()
+    if not want:
+        hwnd = foreground_for_reading()[0]
+        if not hwnd:
+            return 0, "none"
+        return (0, "never-read") if never_read(hwnd) else (hwnd, "")
+
+    def of_app(h):
+        try:
+            return window_belongs_to(h, want)
+        except Exception:
+            return False
+
+    rows = _watchable_windows()
+    same = lambda t: " ".join(t.split()).casefold()
+    readable = [(h, same(t), c) for h, t, c in rows if t is not None]
+    found = [r for r in readable if r[1] == want] or [r for r in readable if want in r[1]]
+    by_app = not found
+    found = found or [r for r in readable if of_app(r[0])]
+    found = [r for r in found if not r[2]] or found
+    if not found:
+        blocked = any(t is None and of_app(h) for h, t, _c in rows)
+        return 0, "never-read" if blocked else "none"
+    if len({r[1] for r in found}) > 1:
+        return 0, "many"
+    return found[0][0], "app" if by_app else ""
+
+
+# Title: decides from titles and text what there is to tell the user
+class WatchRules:
+    def __init__(self, words="", limit_s=3600.0):
+        words = " ".join(str(words or "").split()).casefold()
+        self._rx = (re.compile(r"(?<!\w)" + re.escape(words) + r"(?!\w)") if words else None)
+        self.limit_s = float(limit_s)
+        self.elapsed = 0.0          # real seconds
+        self.changes = 0
+        self.text_seen = False      # its text could be read at least once
+        self.words_at_start = False
+        self.minimized = False
+        self._now = 0.0             # seconds really watched (see WATCH_STEP_MAX_S)
+        self._marks = {}            # "title"/"text" -> fingerprint
+        self._changed_at = {}
+        self._looked_at = {}
+        self._counts = {}           # "title"/"text" -> fewest times the words were there
+        self._gone = 0
+        self._hinted = False
+
+    # Title: one new title or text; True when the words appeared in it
+    def _note(self, kind, value):
+        value = " ".join(value.split()).casefold()
+        mark, first = hash(value), kind not in self._marks
+        if first or self._marks[kind] != mark:
+            self.changes += 0 if first else 1
+            self._marks[kind], self._changed_at[kind] = mark, self._now
+        self._looked_at[kind] = self._now
+        if self._rx is None:
+            return False
+        count = len(self._rx.findall(value))
+        if first:
+            self._counts[kind] = count
+            self.words_at_start = self.words_at_start or count > 0
+        appeared = count > self._counts[kind]
+        self._counts[kind] = min(self._counts[kind], count)
+        return appeared
+
+    # Title: how long has everything it can see been the same?
+    def quiet_s(self):
+        """Up to the last look: a window that stopped answering is not quiet."""
+        return min((self._looked_at[k] - self._changed_at[k] for k in self._marks), default=0.0)
+
+    # Title: one look at the window
+    def step(self, dt, title, text=NOT_READ, minimized=False):
+        """The outcome (see above) or None. title None = the window is gone;
+        text NOT_READ = not looked at now, None or "" = could not be read."""
+        self.elapsed += dt
+        self._now += min(dt, WATCH_STEP_MAX_S)
+        if title is None:
+            self._gone += 1
+            if self._gone >= WATCH_GONE_POLLS:
+                return "closed"
+        else:
+            self._gone, self.minimized = 0, bool(minimized)
+            appeared = self._note("title", title)
+            if text is not NOT_READ and text:
+                self.text_seen = True
+                appeared = self._note("text", text) or appeared
+            if appeared:
+                return "words"
+            quiet, busy = self.quiet_s(), self.changes >= WATCH_ACTIVE_CHANGES
+            # An unchanged title alone says nothing about a window whose text can't be read.
+            if (self.text_seen or self.changes) and quiet >= (WATCH_QUIET_S if busy else WATCH_STILL_S):
+                if self._rx is None:
+                    return "quiet" if busy else "still"
+                if not self._hinted:
+                    self._hinted = True
+                    return "hint"
+        return "timeout" if self.elapsed >= self.limit_s else None
+
+
+# Title: the window's title now, or None when it is gone
+def _watched_title(hwnd, pid):
+    """(title, minimized); (None, False) for a closed or hidden window, or
+    when Windows gave its handle to another program."""
+    import win32gui
+    import win32process
+
+    try:
+        if (win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)
+                and win32process.GetWindowThreadProcessId(hwnd)[1] == pid):
+            return win32gui.GetWindowText(hwnd), bool(win32gui.IsIconic(hwnd))
+    except Exception:
+        pass
+    return None, False
+
+
+# Title: look once: never-read is asked before and after reading
+def watch_look(hwnd, pid, read=None):
+    """(title, text, minimized, never_read). ``read``() gives the text, None =
+    not now. Nothing read from a window that is never-read by now is kept."""
+    title, minimized = _watched_title(hwnd, pid)
+    if title is None:
+        return None, NOT_READ, False, False
+    blocked = never_read(hwnd)
+    text = NOT_READ if blocked or read is None else read()
+    if blocked or never_read(hwnd):
+        # A window that closed meanwhile can't be looked up: closed, not never-read.
+        gone = _watched_title(hwnd, pid)[0] is None
+        return None, NOT_READ, False, not gone
+    return title, text, minimized, False
+
+
+# Title: watch until there is something to tell (runs as a background job)
+def watch_window(job, hwnd, pid, rules, read, on_hint=lambda: None, clock=time.monotonic):
+    """The outcome. ``read``() returns the window's text or None. The first
+    look (the start of the watch) was already given to ``rules``."""
+    last, next_text = clock(), 0.0
+    while True:
+        job.sleep(WATCH_POLL_S)
+        now = clock()
+        due = now >= next_text
+        title, text, minimized, blocked = watch_look(hwnd, pid, read if due else None)
+        job.check()
+        if blocked:
+            return "never-read"
+        if due:
+            cost = clock() - now
+            next_text = clock() + max(WATCH_TEXT_EVERY_S,
+                                      min(WATCH_TEXT_SLOWEST_S, cost * WATCH_READ_SHARE))
+        outcome = rules.step(now - last, title, text, minimized)
+        last = now
+        if outcome == "hint":
+            on_hint()
+        elif outcome:
+            return outcome

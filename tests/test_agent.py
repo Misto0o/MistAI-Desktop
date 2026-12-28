@@ -2938,14 +2938,17 @@ STATES = {
 # then for one remind_me <when|text> line replacing remind_me + schedule_reminder
 # (reminders fix, 8 chars shorter), then for run_command's menu line naming the
 # [in=folder] prefix (safety batch 2b1, 2 chars shorter), then for open_url's menu
-# line naming local .html files (same length; its Firefox note is in the full entry).
+# line naming local .html files (same length; its Firefox note is in the full entry),
+# then for the watch_window menu line, paid for by tightening nine sentences (no rule
+# dropped; 4 chars shorter in all), then for that line saying "finishes" and "call it first"
+# (the model ran PowerShell instead), paid for by tightening seven sentences.
 PROMPT_HASHES = {
-    "plain": "39a098a29790d37acaa1a5f9f2de86be583d3d551a740fba5c7c55ac82dfb54a",
-    "project": "b608089d17607cab0079a167b1c90e127d6f891316802e3a6079ceb77fae6cd1",
-    "long-screen": "87982099f0a4c04b6363f0d31e78a4ba7ae552bc91644e6e5eebbb2d9d0a8cd0",
-    "hints-and-conversation": "168c2809aa337140516ff6b0cffef28087718ab711050994957be2b18cb2f67f",
+    "plain": "e3336032536f0e8066b7ac94efa0df2d6ea3c1f539fc65492b1b4c4d3fda850b",
+    "project": "2c5961fdc4e7d22ce75e13788e688249d74ceb6b5b46711ee1b279f4192dfc30",
+    "long-screen": "7346384f061ca345751e5bbe66b473261fb76af18214b44b44d47e9db5ed4e51",
+    "hints-and-conversation": "131c976490c007d183df5049516de52d8d4aae20821cafc38e2de8101ea97673",
 }
-PLAIN_LENGTH = 16553            # 16,525 before 'make text files with write_file'; 16,527 before run_command's [in=folder] menu line; 16,535 before remind_me <when|text> replaced remind_me + schedule_reminder; 16,538 before the routine line rewording; 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
+PLAIN_LENGTH = 16549            # 16,549 before the watch_window line said 'finishes'; 16,553 before the watch_window menu line; 16,525 before 'make text files with write_file'; 16,527 before run_command's [in=folder] menu line; 16,535 before remind_me <when|text> replaced remind_me + schedule_reminder; 16,538 before the routine line rewording; 16,451 before the routine menu line; 16,597 before the Electron chat sentence moved to APP_NOTES; 16,534 before the search-result-is-not-ownership clause; 16,333 before the never-make-up-a-URL clause; 16,240 before the PAGE NOT READ evidence clause; 16,071 before the own-Firefox route; 16,016 before the open_url/resolve_video routing rewording; 15,709 before resolve_video and the Google sign-in sentence; 15,468 before the native control list rule; 15,312 before the open_url routing rule; 14,835 before the browser element list rule and actions; 14,783 before the editor rule; 14,751 before the save rule; 14,650 before save_file_as; 14,362 before the dialog-key guidance; 13,924 before move/copy_files; 21,056 originally
 
 
 # ============================================================
@@ -3159,6 +3162,7 @@ def test_the_only_registered_actions_not_dispatched_are_the_meta_ones():
     ("copy_files", "source|||destination folder"),
     ("quick_message", "app|recipient|message"),
     ("remind_me", "when|text"),
+    ("watch_window", "app or part of title|||words the user quoted, if any|||minutes, or stop"),
     ("click_nth", "N|type"),
     ("click_coords", "x,y"),
 ])

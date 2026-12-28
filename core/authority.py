@@ -303,7 +303,7 @@ _SEARCH_ACTIONS = frozenset({"browser_search", "resolve_video"})
 _STAYS_HERE = frozenset({
     "write_file", "patch_json", "patch_file", "save_file_as", "inspect_file", "find_file",
     "move_files", "copy_files", "organize_desktop", "open_project_in_vscode",
-    "screenshot", "mss_screenshot", "remember", "recall", "remind_me", "routine",
+    "screenshot", "mss_screenshot", "remember", "recall", "remind_me", "watch_window", "routine",
     "set_clipboard", "switch_app", "window_activate", "window_close", "window_maximize",
     "window_minimize", "uia_click", "ui_elements", "uia_find_input", "click_on_text",
     "click_nth", "click_coords", "browser_click", "browser_elements", "browser_get_text",

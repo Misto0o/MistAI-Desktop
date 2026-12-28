@@ -76,8 +76,8 @@ $env:PLAYWRIGHT_BROWSERS_PATH = "0"; python -m PyInstaller MistAI.spec --clean -
 - Speech runs on this PC by default. Audio goes to Google only while the user selected Google: no silent fallback. Noise or doubt is never a yes. Push-to-talk audio is never trimmed.
 - There is no general wake word. The listening loop waits only for the Welcome home phrase and claps, and is off unless the user turned it on. Release docs must keep the note: "While listening, loud sounds are sent to the speech service to detect the phrase." (Google engine; clap-only sends nothing).
 - Welcome home is a fixed routine outside the agent (no model call, no shell strings). Work notes hold folder, branch and commit only; git is read with `--no-optional-locks` and no safe.directory override.
-- Background jobs, research and reminders never take `Api._agent_lock`. Research only reads public pages and writes text: no actions, no link following, no private addresses.
-- The input hooks (`live_state.InputWatch`) run only during a task and must return at once: a slow hook delays the whole PC's input.
+- Background jobs, research, reminders and window watching never take `Api._agent_lock`. Watching (`watch_window`) makes no model call, and its notice says what was seen, never that something finished. Research only reads public pages and writes text: no actions, no link following, no private addresses.
+- The input hooks (`live_state.InputWatch`) run only during a task (keyboard only while a window is watched, for Esc twice) and must return at once: a slow hook delays the whole PC's input.
 - Clipboard access goes only through `core/live_state.py`; never pywin32's `SetClipboardData` with a str (heap corruption). Match processes with `process_matches` / `is_self_process`, never substrings.
 
 ## Tests

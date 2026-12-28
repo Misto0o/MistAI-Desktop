@@ -4775,15 +4775,15 @@ def test_every_spoken_line_logs_its_kind_level_and_word_count_only(capsys):
     api.speak(" ".join(_TEN), kind="error")
     api.speak_answer("The weather is sunny and warm today.")
     out = capsys.readouterr().out
-    assert "[Speech] spoke confirmation at brief: 7 words\n" in out
-    assert f"[Speech] spoke error at brief: 16 words (capped from 80)\n" in out
-    assert "[Speech] spoke reply at brief: 7 words\n" in out
+    assert "[Speech] queued confirmation at brief: 7 words\n" in out
+    assert f"[Speech] queued error at brief: 16 words (capped from 80)\n" in out
+    assert "[Speech] queued reply at brief: 7 words\n" in out
     assert "backups" not in out and "weather" not in out and "sentence" not in out
     api = _verb_api("normal")
     api._reset_narration()
     api.speak_narration("Searching for lofi beats", major=True)
     out = capsys.readouterr().out
-    assert "[Speech] spoke narration at normal: 4 words\n" in out and "lofi" not in out
+    assert "[Speech] queued narration at normal: 4 words\n" in out and "lofi" not in out
     assert set(SPEECH_KINDS) >= {"reply", "narration", "question", "confirmation", "error",
                                  "alert", "welcome-home", "briefing", "reminder",
                                  "research-ready"}
@@ -5135,7 +5135,7 @@ def test_preview_speaks_through_the_normal_speech_path(capsys):
     assert spoken == [(config.VOICE_PREVIEW_LINE, True, "other")]
     assert api.tts.said("say") == [config.VOICE_PREVIEW_LINE]
     out = capsys.readouterr().out
-    assert "[Speech] spoke other at brief:" in out and "[Voice] preview said" in out
+    assert "[Speech] queued other at brief:" in out and "[Voice] preview said" in out
     api._agent_lock = threading.Lock()
     api._agent_lock.acquire()
     assert not api.preview_voice()["success"]                        # never cuts a task
@@ -5413,6 +5413,124 @@ def test_a_cut_while_playing_aborts_and_closes_once_on_the_tts_thread(monkeypatc
     assert t.wait_until_done(5)
     assert sd.streams[0].calls == ["start", "abort", "close"]
     _stream_is_clean(t, sd, worker)
+
+
+# -- What became of a line (SpeechReport): "spoken" means the audio played --
+
+# An engine that plays ``data`` (1000 Hz); on_start decides how the stream ends
+def _report_engine(monkeypatch, data, on_start=None):
+    t, sd, worker = _stream_engine(monkeypatch, on_start=on_start)
+    t._speak_one = lambda gen, text: t._play_audio(data, 1000, gen)
+    return t
+
+
+# PortAudio's side: take every block, for about ``share`` of the real length
+def _plays(share=1.0, blocks=None):
+    import numpy as np
+
+    def start(stream):
+        def run():
+            pb, n = stream.callback.__self__, 0
+            time.sleep(len(pb.data) / 1000 * share)
+            try:
+                while blocks is None or n < blocks:
+                    stream.callback(np.zeros((50, 1), dtype="float32"), 50, None, None)
+                    n += 1
+            except tts_mod.sd.CallbackAbort:
+                pass
+            stream.finish()
+
+        _REAL_THREAD(target=run, daemon=True).start()
+
+    return start
+
+
+@pytest.mark.parametrize("level, start, want", [
+    (0.5, dict(), "played"),
+    (0.0, dict(), "silent"),                       # the voice service sent silence
+    (0.5, dict(share=0.0), "failed"),              # the device swallowed it at once
+    (0.5, dict(blocks=1), "failed"),               # the device gave up early
+])
+def test_a_line_is_played_only_when_its_audio_really_went_out(monkeypatch, level, start, want):
+    import numpy as np
+
+    t = _report_engine(monkeypatch, np.full(200, level, dtype="float32"), _plays(**start))
+    report = t.say("Setup closed.")
+    ended = []
+    report.on_end(lambda r: ended.append(r.outcome))
+    assert t.wait_until_done(5) and _until(lambda: ended)
+    assert ended == [want] and report.played is (want == "played")
+
+
+def test_a_cut_line_reports_the_cut_whether_playing_or_queued(monkeypatch):
+    t, sd, _worker = _stream_engine(monkeypatch)           # plays until cut
+    playing, queued = t.say("One."), t.say("Two.")
+    assert _playing(t, sd) and playing.outcome == ""       # queued is not spoken
+    t.interrupt()
+    assert t.wait_until_done(5) and _until(lambda: playing.outcome)
+    assert (playing.outcome, queued.outcome) == ("cut", "cut")
+    assert queued.describe() == "cut before it started"
+
+
+def test_cut_narration_keeps_the_report_of_what_stays_queued(monkeypatch):
+    t, _ = _bare_engine(monkeypatch)
+    dropped, kept = t.say_narration("Working."), t.say("The alert.")
+    t._current_narration = True
+    t._playback = tts_mod._Playback([0.0, 0.0], 1000)
+    t.cut_narration()
+    assert dropped.outcome == "cut" and kept.outcome == ""
+    assert t._q.queue[0].report is kept and t._q.queue[0][0] == t._generation
+
+
+def test_a_line_no_voice_could_say_reports_failed(monkeypatch):
+    t, _sd, _worker = _stream_engine(monkeypatch)
+    t._speak_one = lambda gen, text: 1 / 0
+    report = t.say("Hello.")
+    assert _until(lambda: report.outcome == "failed") and t.dropped == 1
+
+
+@pytest.mark.parametrize("took, stale, want", [(3.0, False, "played"), (0.0, False, "failed"),
+                                               (3.0, True, "cut")])
+def test_the_built_in_voice_reports_too(monkeypatch, took, stale, want):
+    t, _ = _bare_engine(monkeypatch)
+    clock = [100.0]
+    monkeypatch.setattr(tts_mod.time, "monotonic", lambda: clock[0])
+
+    def run():
+        clock[0] += took
+        t._generation += int(stale)
+
+    t._ensure_engine = lambda: True
+    t._engine = SimpleNamespace(say=lambda _t: None, runAndWait=run)
+    t._fallback("one two three four", 0)
+    assert t._ended[0] == want
+
+
+def test_a_line_is_stamped_and_queued_in_one_step(monkeypatch):
+    """A cut between the two left a line that must be heard out of date."""
+    t, _ = _bare_engine(monkeypatch)
+    held = []
+    real = t._q.put
+    t._q.put = lambda item: (held.append(t._cv._is_owned()), real(item))
+    t.say("The alert.")
+    t.say_narration("Working.")
+    assert held == [True, True]
+
+
+def test_spoke_is_logged_after_the_audio_and_never_for_a_cut_line(capsys):
+    api = _verb_api("normal")
+    reports = []
+    api.tts.say = lambda text, interrupt=False: reports.append(tts_mod.SpeechReport()) or reports[-1]
+    assert api.speak("Setup closed.", kind="alert") is reports[0]
+    api.speak("Setup stopped.", kind="alert")
+    out = capsys.readouterr().out
+    assert "[Speech] queued alert at normal: 2 words" in out and "spoke" not in out
+    reports[0].end("played", 1.5, 1.5)
+    reports[1].end("cut", 0.4, 1.5)
+    out = capsys.readouterr().out
+    assert "[Speech] spoke alert at normal: 2 words (1.5s)" in out
+    assert "[Speech] alert NOT spoken in full: cut after 0.4s of 1.5s" in out
+    assert out.count("spoke ") == 1 and "Setup" not in out
 
 
 def test_a_cut_twice_in_a_row_aborts_once(monkeypatch):

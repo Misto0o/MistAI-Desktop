@@ -157,12 +157,12 @@ from . import config
 from .floating_orb import chat_step_label, signal_scope, waiting_scope
 from .memory import (Memory, recall_builtin, TaskStore, parse_fact_lines, FACTS_TEXT_MAX_CHARS,
                      FACT_MAX_CHARS, FACTS_PER_SAVE_MAX, _normalize_fact)
-from .screen import WindowWatch, CohereVision
+from .screen import WindowWatch, CohereVision, WatchedText
 from .tools import (ToolRegistry, command_timeout, command_start_folder,
                     is_active_page, local_file_path, local_page_problem,
                     RUN_COMMAND_MAX_TIMEOUT_S)
 from .live_state import ERROR_HOTKEY_ALREADY_REGISTERED
-from .tts import NeuralTTS, VoiceCatalog, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
+from .tts import NeuralTTS, SpeechReport, VoiceCatalog, VoiceTimer, WakeCalibration, dropped_count as _tts_dropped
 from .tts import (SPEECH_LEVEL_HINT, SPEECH_LEVEL_KEY, SPEECH_LEVELS, SPEECH_WORD_BUDGET,
                   NarrationGate, clean_for_speech, speakable, speech_level_from_saved,
                   spoken_answer_parts, REPLY_WORD_CAP, cap_for_kind, call_speech,
@@ -3586,11 +3586,26 @@ class InitiativeActionsMixin:
         label = speech_kind or (kind if kind in ("alert", "briefing", "job") else "other")
 
         def say_notice():
-            # alert = speak() at every level; others = their short notice form
+            # alert = speak() at every level; others = their short notice form.
+            # Returns the line's SpeechReport, "" when the level says nothing.
             if kind == "alert":
-                call_speech(self.speak, spoken, kind=label)
+                return call_speech(self.speak, spoken, kind=label)
+            reports = []
+            said = call_speech(self.speak_answer, spoken, kind="notice", label=label,
+                               report_to=reports)
+            return reports[0] if reports else (None if said else "")
+
+        def log_spoken(report, waited):
+            # "spoken" only once its audio has played (tts WHAT BECAME OF A LINE)
+            late = f" (waited {waited:.0f}s)" if waited else ""
+            if isinstance(report, SpeechReport):
+                report.on_end(lambda r: print(
+                    f"[Notice] {kind} spoken{late}" if r.played
+                    else f"[Notice] {kind} NOT heard ({r.describe()}){late}"))
+            elif report == "":
+                print(f"[Notice] {kind} shown only (speech level)")
             else:
-                call_speech(self.speak_answer, spoken, kind="notice", label=label)
+                print(f"[Notice] {kind} sent to the voice, not confirmed{late}")
 
         def deliver_now():
             with gate:
@@ -3612,8 +3627,8 @@ class InitiativeActionsMixin:
                 waited, idle = self._notice_wait_idle(limit)
                 if idle:
                     with gate:
-                        say_notice()
-                    print(f"[Notice] {kind} spoken" + (f" (waited {waited:.0f}s)" if waited else ""))
+                        report = say_notice()
+                    log_spoken(report, waited)
                 else:
                     print(f"[Notice] {kind} speech dropped (busy for {waited:.0f}s)")
             if on_shown is not None:
@@ -4134,6 +4149,9 @@ class InitiativeActionsMixin:
         """In this order: the job is cancelled and the runner stopped (it
         waits up to ``timeout``), then the jobs' headless browser and its
         temp profile are closed. The visible browser is not touched."""
+        watcher = self.__dict__.get("_watcher")
+        if watcher is not None:
+            watcher.stop(timeout)
         runner = self.__dict__.get("_jobs")
         if runner is not None:
             runner.stop(timeout)
@@ -4223,6 +4241,216 @@ class InitiativeActionsMixin:
     def cancel_job(self):
         ok = self._cancel_running_job()
         return {"success": ok, **self.get_current_job()}
+
+    # ------------------------------------------------------------
+    # WATCHING A WINDOW
+    # ------------------------------------------------------------
+
+    # watch_window <title|||words|||minutes, or stop> (live_state WATCHING A
+    # WINDOW: the rules and what is looked at). One window at a time, on its
+    # own JobRunner, so a background job and tasks run as before; it never
+    # takes the run gate. No model call and no screenshot. What was seen goes
+    # to the user through notify_user only: never to the model, never an
+    # answer or a permission. It ends by itself, with "stop watching" (the
+    # exact words, or the action), with Esc twice or Stop while no task runs,
+    # and when Mist closes (it is not picked up again). Logs labels, counts
+    # and seconds, never a name, title or word.
+    WATCH_MINUTES, WATCH_MINUTES_MAX = 60, 480
+    WATCH_SPEECH_WAIT_S = 300.0
+    WATCH_PROBLEMS = {
+        "none": "no open window matches that. window_list shows the titles; if none fits, "
+                "ask_user which window.",
+        "many": "several windows match. window_list shows the titles: use more of the right one, "
+                "or ask_user which window.",
+    }
+    WATCH_STOP_WORDS = frozenset({"stop watching", "mist stop watching", "hey mist stop watching"})
+
+    # Title: the watch that is running (a dict), or None
+    def _current_watch(self):
+        runner = self.__dict__.get("_watcher")
+        job = runner.active() if runner is not None else None
+        return None if job is None or job.cancelled() else job.fn.watch
+
+    # Title: stop watching; True when a watch was running
+    def _cancel_watch(self):
+        if self._current_watch() is None:
+            return False
+        return self._watcher.cancel()
+
+    # Title: is the whole message the command that ends a running watch?
+    def _is_stop_watching(self, text):
+        return (self._normalize_utterance(text) in self.WATCH_STOP_WORDS
+                and self._current_watch() is not None)
+
+    # Title: Esc twice while a window is watched (a running task comes first)
+    def _escape_stops_watch(self):
+        since = time.monotonic() - self.__dict__.get("_task_stopped_at", float("-inf"))
+        if self._agent_lock.locked() or since < clip.ESC_GAP_S * 2:
+            return                                   # these presses stopped the task
+        watch = self._current_watch()
+        if watch is not None and self._cancel_watch():
+            print("[Watch] Esc twice -- stopped")
+            self.notify_user("job", f"Stopped watching {watch['name']}.", show_now=True)
+
+    # Title: the watch_window action
+    def _act_watch_window(self, param):
+        raw = str(param or "").strip()
+        if raw.lower() == "stop":
+            stopped = self._cancel_watch()
+            self.last_result_text = ("Stopped watching." if stopped
+                                     else "Nothing was being watched.")
+            return True
+        # Four or more bars in a row = no words between the separators.
+        name, words, minutes = (re.sub(r"\|{4,}", "||||||", raw).split("|||") + ["", ""])[:3]
+        name, words = " ".join(name.split()), " ".join(words.split()).strip("\"'")[:120]
+        unsaid = bool(words) and not self._user_said(words)
+        words = "" if unsaid else words
+        running = self._current_watch()
+        if running is not None:
+            self.last_result_text = (
+                f"NOT WATCHING: already watching {running['name']}, one window at a time. Tell the "
+                "user, or ask_user whether to stop that one (watch_window stop).")
+            return False
+        hwnd, problem = clip.find_window(name)
+        if not hwnd:
+            self.last_result_text = ("NOT WATCHING: " + self.WATCH_PROBLEMS[problem]
+                                     if problem in self.WATCH_PROBLEMS else config.NEVER_READ_RESULT)
+            print(f"[Watch] not started ({problem})")
+            return False
+        import win32process
+
+        digits = re.search(r"\d+", minutes)
+        limit = min(max(int(digits.group()), 1), self.WATCH_MINUTES_MAX) if digits else self.WATCH_MINUTES
+        if limit < self.WATCH_MINUTES and not self._user_said(digits.group()):
+            limit = self.WATCH_MINUTES               # a short limit is the user's to set
+        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+        app = self._watched_app(pid)
+        reader = WatchedText(hwnd)
+        rules = clip.WatchRules(words, limit * 60)
+        title, text, minimized, blocked = clip.watch_look(hwnd, pid, reader.read)
+        if blocked or title is None:
+            self.last_result_text = (config.never_read_result(hwnd) if blocked
+                                     else "NOT WATCHING: that window just closed.")
+            print("[Watch] not started (" + ("never-read" if blocked else "closed") + ")")
+            return False
+        rules.step(0, title, text, minimized)
+        watch = {"name": (name[:60] if name else f"the {app} window" if app
+                          else "the window that was in front"),
+                 "words": words, "rules": rules, "limit": limit}
+        if not self._start_watch(watch, hwnd, pid, reader):
+            self.last_result_text = "NOT WATCHING: the last watch is still ending. Try once more."
+            return False
+        heard = self._say_watch_started(watch)
+        until = (f"shows \"{words}\" or closes" if words
+                 else "closes or goes quiet after changing")
+        self.last_result_text = (
+            f"WATCHING {watch['name']}: the user will be told when it {until}, or after {limit} "
+            "min. Nothing has finished yet. Call done now and say you'll tell them what you see; "
+            "\"stop watching\" or Esc twice ends it."
+            + (f" They already heard \"{heard}\": don't repeat that." if heard else "")
+            + (f" No title has that name; this is the window of the app \"{app}\": say so."
+               if problem == "app" and app and name else
+               f" It is a window of the app \"{app}\": if the user meant another one, stop this "
+               "watch and start the right one." if app and name else "")
+            + (" The user never said the words you gave, so any change counts, not those words."
+               if unsaid else "")
+            + ("" if rules.text_seen else " Only its title can be seen, not its text: say so.")
+            + (" The words are already there now; only a new appearance counts: say so."
+               if rules.words_at_start else ""))
+        print(f"[Watch] started (text={'yes' if rules.text_seen else 'no'}, "
+              f"words={'yes' if words else 'no'}, limit {limit} min)")
+        return True
+
+    # Title: a watch asked for by voice: say what is watched, at once
+    def _say_watch_started(self, watch):
+        """What was said ("" = nothing: a typed request, or Quiet). The
+        model's own done line may be empty, so it is not relied on."""
+        if self.__dict__.get("_task_input_mode") != "voice":
+            return ""
+        line = f"Watching {watch['name']}" + (f" for \"{watch['words']}\"" if watch["words"] else "")
+        return self.speak_answer(config.redact_sites(line) + ".", input_mode="voice")
+
+    # Title: are these words in what the user said in this task?
+    def _user_said(self, words):
+        """Whole words, case and punctuation ignored; True when nothing is
+        known of what they said (no task running)."""
+        said = self.__dict__.get("_user_words")
+        plain = lambda t: " " + " ".join(re.findall(r"\w+", str(t).casefold())) + " "
+        return not said or any(plain(words) in plain(s) for s in said)
+
+    # Title: the program behind a watched window, by its process name
+    @staticmethod
+    def _watched_app(pid):
+        try:
+            import psutil
+
+            return re.sub(r"\.exe$", "", psutil.Process(pid).name(), flags=re.I)
+        except Exception:
+            return ""
+
+    # Title: run a watch beside everything else, with Esc twice as its stop
+    def _start_watch(self, watch, hwnd, pid, reader):
+        runner = self.__dict__.get("_watcher")
+        if runner is None:
+            runner = self.__dict__["_watcher"] = clip.JobRunner(
+                on_finish=self._deliver_watch, name="WindowWatcher")
+        end = time.monotonic() + 2.0                 # a watch just stopped ends within a look
+        while runner.busy() and time.monotonic() < end:
+            time.sleep(0.05)
+
+        def work(job):
+            reader.cancelled = job.cancelled
+            keys = clip.InputWatch(on_input=lambda browser: None, on_stop=self._escape_stops_watch,
+                                   counts=lambda moving: False, keys_only=True)
+            keys.start()
+            try:
+                return clip.watch_window(job, hwnd, pid, watch["rules"], reader.read,
+                                         on_hint=lambda: self._tell_watch(watch, "hint"))
+            finally:
+                keys.stop()
+
+        work.watch = watch
+        return runner.submit("watch", "window", work)["ok"]
+
+    # Title: the watch ended: tell the user, unless they stopped it
+    def _deliver_watch(self, job):
+        if job.state != "cancelled":
+            self._tell_watch(job.fn.watch, job.result if job.state == "done" else "failed")
+
+    # Title: say what was seen, and what it does not prove
+    def _tell_watch(self, watch, outcome):
+        rules, name = watch["rules"], watch["name"]
+        quiet = self._watch_time(rules.quiet_s())
+        unsure = "It may be finished or waiting for you; I can't tell which."
+        text = {
+            "closed": f"{name} closed. I can't tell whether it finished first.",
+            "words": f"\"{watch['words']}\" just appeared in {name}.",
+            "quiet": f"{name} stopped changing {quiet} ago. {unsure} I've stopped watching.",
+            "still": (f"{name} has not changed for {quiet}. It may be finished, waiting for you, "
+                      "or working without showing it. I've stopped watching."),
+            "hint": (f"{name} has not changed for {quiet}, and \"{watch['words']}\" has not "
+                     "appeared. I'm still watching."),
+            "never-read": f"I stopped watching {name}: it is on your never-read list now.",
+            "timeout": (f"I stopped watching {name} after {self._watch_time(rules.elapsed)}. "
+                        + ("It was still changing." if rules.quiet_s() < clip.WATCH_QUIET_S
+                           and rules.changes else "I don't know whether it finished.")),
+        }.get(outcome, f"I had to stop watching {name}. I don't know whether it finished.")
+        if outcome in ("quiet", "still", "hint", "timeout"):
+            if not rules.text_seen:
+                text += " I could only see its title."
+            elif rules.minimized:
+                text += " It is minimized, so I may have missed changes."
+        print(f"[Watch] {outcome} after {rules.elapsed:.0f}s ({rules.changes} changes)")
+        text = config.redact_sites(text[:1].upper() + text[1:])
+        self.notify_user("alert", text, text, show_now=True,
+                         speech_wait_s=self.WATCH_SPEECH_WAIT_S)
+
+    # Title: 45 -> "45 seconds", 600 -> "10 minutes"
+    @staticmethod
+    def _watch_time(seconds):
+        if seconds < 90:
+            return f"{seconds:.0f} seconds"
+        return f"{seconds / 60:.0f} minutes"
 
     # ------------------------------------------------------------
     # BACKGROUND RESEARCH
@@ -4538,13 +4766,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         and cut off speech immediately. The loop cannot be pre-empted
         mid-LLM-call, so `busy` stays true until it actually exits -- the
         UI keeps showing 'Stopping...' until is_agent_busy() flips. With no
-        task running, Stop cancels the background job instead, if one runs
-        (``job_cancelled``); ``was_running`` still means "a task held the
+        task running, Stop ends the background job and the watched window
+        instead (``job_cancelled``, ``watch_cancelled``); ``was_running`` still means "a task held the
         gate"."""
         with self._agent_state_lock:
             was_running = self._agent_lock.locked()
             self.__dict__.pop("_queued_request", None)      # Stop drops a queued request
             if was_running:
+                self._task_stopped_at = time.monotonic()    # _escape_stops_watch
                 self._stop_requested.set()
                 # A text confirmation/question otherwise remains blocked for
                 # up to its UI timeout. Wake it so AgentLoop can observe the
@@ -4554,10 +4783,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                         self._pending_answer = "__mistai_stop_requested__"
                         self._answer_event.set()
         job_cancelled = (not was_running) and self._cancel_running_job()
+        watch_cancelled = (not was_running) and self._cancel_watch()
         self.tts.interrupt()  # drops the queue AND aborts current playback
         out = {"success": True, "was_running": was_running}
         if job_cancelled:
             out["job_cancelled"] = True
+        if watch_cancelled:
+            out["watch_cancelled"] = True
         return out
 
     # -- Speech / Captions ----------------------------------------------------
@@ -4582,9 +4814,11 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         exactly that cleaned line. The chat keeps the original text.
         ``kind`` (tts.SPEECH_KINDS) is logged with the word count; errors,
         alerts and Welcome home lines are cut to whole sentences within
-        their cap (tts.cap_for_kind); confirmations and questions never."""
+        their cap (tts.cap_for_kind); confirmations and questions never.
+        Returns the engine's SpeechReport (None: nothing said, or a stand-in
+        engine): being queued does not mean it was heard."""
         if not text:
-            return
+            return None
         level = self.speech_level()
         said = text if level == "full" else (speakable(text) or text)
         said = self._clean_spoken(said)
@@ -4593,23 +4827,34 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         if not said:
             if interrupt:
                 self.tts.say("", interrupt=True)
-            return
+            return None
         self._log_spoken(kind, level, said, full_words)
         self._last_spoke_at = time.monotonic()  # the heartbeat counts from here
         if not interrupt:
             self._cut_narration()
         self._show_subtitle(said)
-        self.tts.say(said, interrupt=interrupt)
+        return self._log_when_heard(self.tts.say(said, interrupt=interrupt), kind, level, said)
 
     speak_now = speak
 
-    # One content-free line per spoken line: its kind, the level, the words said
+    # One content-free line per queued line: its kind, the level, the words to say
     def _log_spoken(self, kind, level, said, before=None):
         """``before``: the word count before a kind cap (logged only when the
         cap removed words). Never the words themselves."""
         n = len(str(said or "").split())
         cut = f" (capped from {before})" if before is not None and before > n else ""
-        print(f"[Speech] spoke {kind or 'other'} at {level}: {n} words{cut}")
+        print(f"[Speech] queued {kind or 'other'} at {level}: {n} words{cut}")
+
+    # "spoke" is logged when the line's audio has really played, else what happened
+    def _log_when_heard(self, report, kind, level, said):
+        """Returns ``report`` (None for a stand-in engine that gives none)."""
+        if not isinstance(report, SpeechReport):
+            return None
+        kind, n = kind or "other", len(str(said or "").split())
+        report.on_end(lambda r: print(
+            f"[Speech] spoke {kind} at {level}: {n} words ({r.describe()})" if r.played
+            else f"[Speech] {kind} NOT spoken in full: {r.describe()}"))
+        return report
 
     # Clean one line for the voice and log what was dropped (counts only).
     def _clean_spoken(self, text):
@@ -4669,7 +4914,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         self._log_spoken("narration", level, said)
         self._last_spoke_at = now
         self._show_subtitle(said)
-        say(said)
+        self._log_when_heard(say(said), "narration", level, said)
         return said
 
     def _reset_narration(self):
@@ -4786,13 +5031,15 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         return (f"[Spoken reply: at most {REPLY_WORD_CAP[level]} words, no links or paths; "
                 "put it in done's parameter. \"speech\" stays the full answer.]")
 
-    def speak_answer(self, text, short=None, kind="answer", input_mode=None, label=None):
+    def speak_answer(self, text, short=None, kind="answer", input_mode=None, label=None,
+                     report_to=None):
         """Say ``text`` (an answer) cut to the speech level; ``short`` is the
         model's own spoken line. Returns what was said ("" = nothing).
         ``input_mode`` "voice" | "text" names the request it answers (None =
         no request: a notice): a typed request's answer is shown silently
         unless Settings "Speak answers to typed requests" is on. ``label``
-        is the speech kind for the count log (default from ``kind``)."""
+        is the speech kind for the count log (default from ``kind``);
+        ``report_to`` is a list that gets the line's SpeechReport."""
         level = self.speech_level()
         if kind == "answer" and input_mode is not None and not self._reply_speaks(input_mode):
             print(f"[Speech] {level}: said 0 of {len(str(text or '').split())} words "
@@ -4809,7 +5056,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                   + (f" ({', '.join(labels)})" if labels else ""))
         if said:
             label = label or {"answer": "reply", "error": "error"}.get(kind, "other")
-            call_speech(self.speak, said, kind=label)
+            report = call_speech(self.speak, said, kind=label)
+            if report_to is not None and isinstance(report, SpeechReport):
+                report_to.append(report)
         return said
 
     # ------------------------------------------------------------
@@ -6173,6 +6422,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
     # Title: give the user's words to the running task
     def _steer(self, text):
+        if self._is_stop_watching(text) and self._cancel_watch():
+            self._notify_js('handleSystemNote("Stopped watching.")')
+            text = "continue"                        # not meant for the task: it goes on
         kind = self._steer_kind(text)
         print(f"[Control] the user said: {kind} ({len(str(text).split())} words)")
         if kind == "stop":
@@ -7365,9 +7617,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             # filler, when another agent currently owns the desktop.
             if self._normalize_utterance(message) in self._VOICE_STOP_WORDS:
                 stopped = self.stop_current_task()
-                if stopped["was_running"] or stopped.get("job_cancelled"):
+                if (stopped["was_running"] or stopped.get("job_cancelled")
+                        or stopped.get("watch_cancelled")):
                     msg = ("Stopping." if stopped["was_running"]   # stop_current_task cut all speech
-                           else "Cancelling the background job.")
+                           else " ".join(line for key, line in (
+                               ("job_cancelled", "Cancelling the background job."),
+                               ("watch_cancelled", "Stopped watching.")) if stopped.get(key)))
                     call_speech(self.speak_answer, msg, input_mode=input_mode)
                     return {
                         "success": True,
@@ -7375,6 +7630,14 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                         "steps": 0,
                         "error": "",
                     }
+
+            # -- "stop watching": ends the watched window, also during a task.
+            if self._is_stop_watching(message) and self._cancel_watch():
+                if answer_speaks(self, input_mode):
+                    self.speak_answer("Stopped watching.")
+                return {"success": True, "steps": 0, "error": "",
+                        "command": {"action": "done", "parameter": "",
+                                    "speech": "Stopped watching."}}
 
             # -- Welcome home: the user's own trigger phrase (Settings) runs
             # the fixed routine instead of reaching the router or the agent.
@@ -7528,6 +7791,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
             if routine:
                 self._routine_started(routine)
+            self._task_input_mode = input_mode       # _say_watch_started
             if input_mode == "voice" and not resume_rec and task_ack_enabled():
                 self.speak_narration(TASK_ACK_SPEECH, major=True, start=True,
                                      long_task=conversation.expects_long_task(original_goal))
@@ -7956,6 +8220,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 return True
             elif action == "remind_me":
                 return self._act_remind_me(param)
+            elif action == "watch_window":
+                return self._act_watch_window(param)
             elif action == "get_reminders":
                 reminders = self.get_reminders()
                 self.last_result_text = (

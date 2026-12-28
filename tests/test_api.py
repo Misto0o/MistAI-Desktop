@@ -66,6 +66,7 @@
 #   59. BACKGROUND JOBS
 #   60. BACKGROUND RESEARCH
 #   61. FACTS AND REMINDERS POPUPS
+#   62. WATCHING A WINDOW
 # ============================================================
 
 """Api structure, runtime smoke paths, the API manager contract and the UI page."""
@@ -4624,7 +4625,40 @@ def test_reminder_delivery_shows_now_and_speech_waits_then_drops(monkeypatch, ca
     api.notify_user("alert", "Reminder: y", "Reminder: y", show_now=True,
                     speech_wait_s=120.0).join(5)
     assert api.spoken == [("speak", "Reminder: y")]
-    assert "[Notice] alert spoken (waited 4s)" in capsys.readouterr().out
+    # A stand-in voice that reports nothing: never logged as spoken.
+    assert "[Notice] alert sent to the voice, not confirmed (waited 4s)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["alert", "job"])
+@pytest.mark.parametrize("outcome, line", [
+    (("played", 8.4, 8.4), "spoken"), (("cut", 1.2, 8.4), "NOT heard (cut after 1.2s of 8.4s)"),
+    (("cut",), "NOT heard (cut before it started)"), (("silent", 8.4, 8.4), "NOT heard (silent)"),
+    (("failed",), "NOT heard (failed)"),
+])
+def test_a_notice_is_logged_as_spoken_only_once_its_audio_played(capsys, kind, outcome, line):
+    from core.tts import SpeechReport
+
+    api = _notice_api()
+    del api.speak, api.speak_answer                       # the real ones, down to the engine
+    report = SpeechReport()
+    api.tts = SimpleNamespace(speaking=False, say=lambda text, interrupt=False: report)
+    api.memory = SimpleNamespace(get_profile=lambda key, default="": "normal")
+    api._notice_idle = lambda: True
+    api.notify_user(kind, "Setup closed.", "Setup closed.", show_now=True).join(5)
+    out = capsys.readouterr().out
+    assert f"[Notice] {kind} shown now" in out and "spoken" not in out and "heard" not in out
+    report.end(*outcome)
+    assert f"[Notice] {kind} {line}\n" in capsys.readouterr().out
+
+
+def test_a_notice_the_speech_level_keeps_silent_is_not_logged_as_spoken(capsys):
+    api = _notice_api()
+    del api.speak_answer
+    api.memory = SimpleNamespace(get_profile=lambda key, default="": "quiet")
+    api._notice_idle = lambda: True
+    api.notify_user("job", "Report ready.", "Report ready.", show_now=True).join(5)
+    assert "[Notice] job shown only (speech level)" in capsys.readouterr().out
+    assert api.spoken == []
 
 
 def test_missed_reminders_become_one_notice_once(monkeypatch, tmp_path, capsys):
@@ -5937,3 +5971,279 @@ def test_escape_closes_a_list_popup_over_settings_then_settings(tmp_path):
     assert p["esc1"] == [False, True]                       # the popup first...
     assert p["esc2"] == [False, False]                      # ...then Settings
 
+
+# ============================================================
+# WATCHING A WINDOW
+# ============================================================
+# Api WATCHING A WINDOW: the action, who hears about it, and every way to
+# stop it. The rules themselves: tests/test_windows.py.
+
+_WW_TITLE = "Zorblax ledger 77"
+
+
+def _watch_api(monkeypatch, outcome=None, find=(5, ""), look=(_WW_TITLE, "pelican text", False, False)):
+    """An Api whose watch runs until cancelled, or ends with ``outcome``."""
+    api = Api.__new__(Api)
+    api._agent_lock, api._agent_state_lock = threading.Lock(), threading.Lock()
+    api._stop_requested = threading.Event()
+    api._answer_lock, api._awaiting_text_answer = threading.Lock(), threading.Event()
+    api._answer_event, api._pending_answer = threading.Event(), None
+    api.tts = SimpleNamespace(interrupt=lambda: None)
+    api.noticed, api.js, api.last_result_text = [], [], ""
+    api.notify_user = lambda kind, text, spoken="", **k: api.noticed.append((kind, text, spoken))
+    api._notify_js = lambda js: api.js.append(js)
+    api.names = []
+    monkeypatch.setattr(_jobs_ls, "find_window", lambda name: api.names.append(name) or find)
+    monkeypatch.setattr(_jobs_ls, "watch_look", lambda *a: look)
+    monkeypatch.setitem(sys.modules, "win32process",
+                        SimpleNamespace(GetWindowThreadProcessId=lambda h: (0, 13)))
+    api.release = threading.Event()
+
+    def watch(job, hwnd, pid, rules, read, on_hint=None):
+        api.rules, api.hint = rules, on_hint
+        while outcome is None or not api.release.is_set():
+            job.sleep(0.01)
+        return outcome
+
+    monkeypatch.setattr(_jobs_ls, "watch_window", watch)
+    return api
+
+
+def _ww_ended(api):
+    return _job_wait(lambda: not api._watcher.busy())
+
+
+def test_watch_window_starts_and_says_nothing_has_finished(monkeypatch):
+    api = _watch_api(monkeypatch)
+    try:
+        assert api._act_watch_window(" Claude  Code ||| build passed ||| 30 min") is True
+        text = api.last_result_text
+        assert api.names == ["Claude Code"] and api._current_watch()["words"] == "build passed"
+        assert api._current_watch()["rules"].limit_s == 1800
+        assert "Nothing has finished yet" in text and "Call done now" in text
+        assert _WW_TITLE not in text and "pelican" not in text     # window text never reaches the model
+        assert api._act_watch_window("notepad") is False            # one at a time, never replaced
+        assert api.last_result_text.startswith("NOT WATCHING: already watching Claude Code")
+        assert not api._agent_lock.locked()
+    finally:
+        api.stop_job_runner()
+    assert api.noticed == []                                        # closing Mist: no notice
+
+
+@pytest.mark.parametrize("minutes, limit", [("", 60), ("0", 1), ("9999", 480), ("an hour", 60)])
+def test_the_time_limit_is_bounded(monkeypatch, minutes, limit):
+    api = _watch_api(monkeypatch)
+    try:
+        assert api._act_watch_window(f"x||||||{minutes}")
+        assert api._current_watch()["limit"] == limit and f"{limit} min" in api.last_result_text
+    finally:
+        api.stop_job_runner()
+
+
+@pytest.mark.parametrize("find, look, start", [
+    ((0, "none"), None, "NOT WATCHING: no open window"), ((0, "many"), None, "NOT WATCHING: several"),
+    ((0, "never-read"), None, "NOT READ:"), ((5, ""), (None, None, False, True), "NOT READ:"),
+    ((5, ""), (None, None, False, False), "NOT WATCHING: that window just closed"),
+])
+def test_a_watch_that_cannot_start_says_why(monkeypatch, find, look, start):
+    api = _watch_api(monkeypatch, find=find, look=look)
+    assert api._act_watch_window("x") is False
+    assert api.last_result_text.startswith(start) and api._current_watch() is None
+
+
+def test_a_window_without_readable_text_and_words_already_there_are_said(monkeypatch):
+    api = _watch_api(monkeypatch, look=("ready", None, False, False))
+    try:
+        api._act_watch_window("x|||ready")
+        assert "Only its title can be seen" in api.last_result_text
+        assert "already there now" in api.last_result_text
+    finally:
+        api.stop_job_runner()
+
+
+@pytest.mark.parametrize("outcome", ["closed", "words", "quiet", "still", "timeout", "never-read"])
+def test_the_user_is_told_once_what_was_seen_never_that_it_finished(monkeypatch, outcome):
+    api = _watch_api(monkeypatch, outcome=outcome)
+    api._act_watch_window("notepad|||all set")
+    api.release.set()
+    assert _ww_ended(api) and _job_wait(lambda: api.noticed)
+    (kind, text, spoken), = api.noticed
+    assert kind == "alert" and text == spoken and "otepad" in text
+    assert _WW_TITLE not in text and "pelican" not in text
+    if outcome not in ("words", "never-read"):
+        assert re.search(r"can't tell|may be|don't know|still changing", text)
+    assert "is finished" not in text and "is done" not in text
+    api.stop_job_runner()
+
+
+def test_a_watch_that_breaks_is_reported(monkeypatch):
+    api = _watch_api(monkeypatch)
+    monkeypatch.setattr(_jobs_ls, "watch_window", lambda *a, **k: 1 / 0)
+    api._act_watch_window("notepad")
+    assert _job_wait(lambda: api.noticed) and "had to stop watching" in api.noticed[0][1]
+    api.stop_job_runner()
+
+
+def test_waiting_for_words_gets_one_quiet_hint_and_goes_on(monkeypatch):
+    api = _watch_api(monkeypatch)
+    try:
+        api._act_watch_window("notepad|||all set")
+        assert _job_wait(lambda: hasattr(api, "hint"))
+        api.hint()
+        assert "I'm still watching" in api.noticed[0][1] and api._current_watch() is not None
+    finally:
+        api.stop_job_runner()
+
+
+def test_a_window_found_only_by_its_app_is_named(monkeypatch):
+    api = _watch_api(monkeypatch, find=(5, "app"))
+    api._watched_app = lambda pid: "Code"
+    try:
+        api._act_watch_window("Claude Code")
+        assert 'this is the window of the app "Code": say so' in api.last_result_text
+    finally:
+        api.stop_job_runner()
+
+
+@pytest.mark.parametrize("param, words, minutes", [
+    ("setup|||||30", "", 30), ("setup||||30", "", 30), ("setup||||||30", "", 30),
+    ("setup|||||", "", 60), ("setup||||", "", 60), ("setup", "", 60),
+    ('setup|||"All set!"|||30', "All set!", 30),          # the user said these
+    ("setup|||build finished|||30", "", 30),               # ... but never this
+    ("setup||||||10", "", 60), ("setup||||||120", "", 120),   # nor a 10 minute limit
+])
+def test_a_watch_takes_no_words_or_short_limit_the_user_never_said(monkeypatch, param, words, minutes):
+    api = _watch_api(monkeypatch)
+    api._user_words = ["watch the build for 30 minutes and tell me when it says all set"]
+    try:
+        assert api._act_watch_window(param) is True
+        watch = api._current_watch()
+        assert (watch["words"], watch["limit"]) == (words, minutes) and api.names == ["setup"]
+        assert ("never said the words" in api.last_result_text) == ("build finished" in param)
+    finally:
+        api.stop_job_runner()
+
+
+def test_a_watch_says_which_app_the_matched_title_belongs_to(monkeypatch):
+    api = _watch_api(monkeypatch)
+    api._watched_app = lambda pid: "firefox"                # a page title held the name
+    try:
+        api._act_watch_window("claude")
+        assert 'window of the app "firefox": if the user meant another' in api.last_result_text
+        assert _WW_TITLE not in api.last_result_text
+    finally:
+        api.stop_job_runner()
+
+
+@pytest.mark.parametrize("mode, level, param, said", [
+    ("voice", "brief", "Claude Code", ["Watching Claude Code."]),
+    ("voice", "normal", "setup|||all set", ['Watching setup for "all set".']),
+    ("voice", "quiet", "Claude Code", []),
+    ("text", "normal", "Claude Code", []), (None, "normal", "Claude Code", []),
+])
+def test_a_watch_started_by_voice_says_what_it_watches(monkeypatch, mode, level, param, said):
+    api = _watch_api(monkeypatch)
+    api.memory = SimpleNamespace(get_profile=lambda key, default="": level)
+    spoken = []
+    api.speak = lambda text, **_k: spoken.append(text)
+    if mode:
+        api._task_input_mode = mode
+    try:
+        assert api._act_watch_window(param) is True
+        assert spoken == said
+        assert ("They already heard" in api.last_result_text) is bool(said)
+        assert api._act_watch_window("other") is False and spoken == said    # refused: says nothing
+    finally:
+        api.stop_job_runner()
+
+
+def test_a_task_tells_the_watch_how_it_was_asked():
+    import inspect
+
+    src = inspect.getsource(Api.ask_mistai)
+    assert src.index("self._task_input_mode = input_mode") < src.index("self.agent.run_project(")
+
+
+def test_every_way_to_stop_a_watch(monkeypatch):
+    api = _watch_api(monkeypatch)
+    try:
+        api._act_watch_window("notepad")
+        assert api._act_watch_window("stop") and api.last_result_text == "Stopped watching."
+        assert api._current_watch() is None
+        assert api._act_watch_window("notepad") is True             # a new one can start at once
+        assert Api.stop_current_task(api) == {"success": True, "was_running": False,
+                                              "watch_cancelled": True}
+        assert api._act_watch_window("notepad") is True
+        api._escape_stops_watch()                                   # Esc twice, no task
+        assert api._current_watch() is None
+        assert _ww_ended(api) and [n[1] for n in api.noticed] == ["Stopped watching notepad."]
+        api._act_watch_window("stop")
+        assert api.last_result_text == "Nothing was being watched."
+        assert "r.watch_cancelled" in HTML                          # the Stop button's message
+    finally:
+        api.stop_job_runner()
+
+
+def test_stopping_a_task_leaves_the_watch_running(monkeypatch):
+    api = _watch_api(monkeypatch)
+    try:
+        api._act_watch_window("notepad")
+        api._agent_lock.acquire()
+        api._escape_stops_watch()                                   # the task's Esc, not the watch's
+        assert Api.stop_current_task(api) == {"success": True, "was_running": True}
+        api._agent_lock.release()
+        api._escape_stops_watch()                                   # same presses, the task just ended
+        assert api._current_watch() is not None
+        api._task_stopped_at -= 5
+        api._escape_stops_watch()
+        assert api._current_watch() is None
+    finally:
+        api.stop_job_runner()
+
+
+def test_the_words_stop_watching_work_alone_and_during_a_task(monkeypatch):
+    api = _watch_api(monkeypatch)
+    api.current_model = lambda: "m"
+    api.memory = SimpleNamespace(get_profile=lambda *a: "none")
+    api._orb_activity = lambda: None
+    api._speech, api.speak_answer = [], lambda t, **k: api._speech.append(t)
+    steered = []
+    api._task_pause = SimpleNamespace(resolve=steered.append)
+    try:
+        assert not api._is_stop_watching("stop watching")           # nothing watched: a normal message
+        api._act_watch_window("notepad")
+        assert not api._is_stop_watching("stop watching netflix with me")
+        got = Api.ask_mistai(api, "Stop watching.")
+        assert got["command"]["speech"] == "Stopped watching." and api._current_watch() is None
+        api._act_watch_window("notepad")
+        api._steer("stop watching")                                 # said to a running task
+        assert api._current_watch() is None and steered == [""]     # the task goes on
+        assert not api._stop_requested.is_set()
+    finally:
+        api.stop_job_runner()
+
+
+def test_a_watch_leaves_the_background_job_place_free(monkeypatch):
+    api = _watch_api(monkeypatch)
+    api.memory = None
+    try:
+        api._act_watch_window("notepad")
+        assert api._submit_job("test", "Job", lambda job: "x")["ok"]
+    finally:
+        api.stop_job_runner()
+
+
+def test_a_watch_makes_no_model_call_and_logs_no_content(monkeypatch, capsys):
+    from core import config as cfg
+
+    monkeypatch.delenv("MISTAI_VERBOSE_LOGS", raising=False)
+    monkeypatch.setattr(cfg, "backend_post", lambda *a, **k: pytest.fail("model call"))
+    api = _watch_api(monkeypatch, outcome="words")
+    assert Api._exec_sync(api, "watch_window", f"{_WW_TITLE}|||walrus words") is True
+    api.release.set()
+    assert _job_wait(lambda: api.noticed)
+    api.stop_job_runner()
+    out = capsys.readouterr().out
+    assert "[Watch] started" in out and "[Watch] words after" in out
+    for private in (_WW_TITLE, "Zorblax", "pelican", "walrus"):
+        assert private not in out, private

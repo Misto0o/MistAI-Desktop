@@ -4349,7 +4349,7 @@ def test_the_fixed_prompts_did_not_grow():
     text = AgentLoop(api, None)._build_system("none", {"open_apps": []}, "", "", [])
     text = re.sub(r"CURRENT DATE/TIME: [^\n]*",
                   "CURRENT DATE/TIME: Wednesday, September 30, 2026 at 12:00 PM", text)
-    assert len(text) == 16_566   # +28: make text files with write_file; 2b1: run_command's menu line names [in=folder], 2 chars shorter
+    assert len(text) == 16_562   # 16,562 before that line said 'finishes'; 16,566 before the watch_window line (paid for by tighter wording); +28: make text files with write_file; 2b1: run_command's menu line names [in=folder], 2 chars shorter
 
 
 # ============================================================
@@ -6353,6 +6353,72 @@ def test_the_open_app_note_never_replaces_the_command_question(monkeypatch, nf_d
         {"action": "run_command", "parameter": "Start-Process marblewood -Verb RunAs"}],
         ["Open marblewood"], read=False)
     assert len(rec.asked) == 1 and rec.calls == []
+
+
+# The commands Mist ran for "tell me when X is finished" on 2026-12-27.
+PROCESS_LOOKUPS = (
+    "Get-Process -Name *marble*, *node* -ErrorAction SilentlyContinue | "
+    "Select-Object Id, ProcessName, MainWindowTitle",
+    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*marble*' } | "
+    "Select-Object ProcessId, Name, CommandLine",
+    "Get-Process | Where-Object {$_.ProcessName -match 'marble|node'} | Select-Object Id",
+)
+
+
+@pytest.mark.parametrize("command,looks", [(c, True) for c in PROCESS_LOOKUPS] + [
+    ("Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object "
+     "{$_.CommandLine -match 'marble' -or $_.ProcessName -match 'marble'} | Select-Object Id", True),
+    ("Get-Process marblewood", True), ("ps 'marblewood'", True), ("tasklist | findstr marble", True),
+    ('tasklist /FI "IMAGENAME eq marble.exe"', True), ("Wait-Process -Name marblewood", True),
+    ("Get-CimInstance Win32_Process -Filter \"Name='marble.exe'\"", True),
+    ("Get-Process marble; Get-Process wood", True),
+    # Everything, a number, or no name
+    ("Get-Process", False), ("tasklist", False), ("Get-Process -Id 412", False),
+    ("Get-Process -ErrorAction SilentlyContinue", False), ("Get-CimInstance Win32_Process", False),
+    ("Get-Process | Sort-Object CPU -Descending | Select-Object -First 5", False),
+    ("Get-Process | Where-Object {$_.MainWindowTitle -ne ''}", False),
+    ("Get-Process | Where-Object { $_.WorkingSet -gt 100MB }", False),
+    # Something else, or something done with it
+    ("Get-Process marble | Stop-Process", False), ("Get-Process marble; Remove-Item x", False),
+    ("Get-Process marble > a.txt", False), ("Get-Process marble | ForEach-Object { $_.Kill() }", False),
+    ("Get-Service marble", False), ("Get-CimInstance Win32_Service -Filter \"Name='m'\"", False),
+    ("Get-ChildItem *marble*", False), ("", False),
+])
+def test_only_a_look_for_a_named_program_is_sent_back(command, looks):
+    from core.tools import command_looks_for_program
+
+    assert command_looks_for_program(command) is looks
+
+
+@pytest.mark.parametrize("command", PROCESS_LOOKUPS)
+@pytest.mark.parametrize("first", [[], [{"action": "window_list", "parameter": ""}]])
+def test_a_program_look_as_the_first_thing_done_can_become_a_watch(
+        monkeypatch, nf_desktop, capsys, command, first):
+    cmd = {"action": "run_command", "parameter": command}
+    watch = {"action": "watch_window", "parameter": "Marblewood"}
+    rec = _nf_run(monkeypatch, nf_desktop, first + [cmd, watch],
+                  ["tell me when Marblewood is finished"], read=False)
+    assert rec.asked == [] and rec.calls[len(first):] == [("watch_window", "Marblewood")]
+    out = capsys.readouterr().out
+    assert "[WatchRoute]" in out and "marble" not in out.split("[WatchRoute]")[1].splitlines()[0]
+
+
+def test_the_watch_note_never_replaces_the_command_question(monkeypatch, nf_desktop):
+    listed, unlisted = ({"action": "run_command", "parameter": c} for c in PROCESS_LOOKUPS[:2])
+    # Sent again: one on the read-only list runs, any other asks, and a no runs nothing.
+    rec = _nf_run(monkeypatch, nf_desktop, [listed, listed], ["is it running?"], read=False)
+    assert rec.asked == [] and rec.calls == [("run_command", listed["parameter"])]
+    for steps, read in (([unlisted, unlisted], False), ([unlisted], True)):
+        rec = _nf_run(monkeypatch, nf_desktop, steps, ["is it running?"], read=read)
+        assert len(rec.asked) == 1 and _nf_ran(rec, "run_command") == [], (steps, read)
+
+
+def test_a_program_look_after_other_work_is_not_sent_back(monkeypatch, nf_desktop, capsys):
+    look = {"action": "run_command", "parameter": "Get-Process marblewood"}
+    rec = _nf_run(monkeypatch, nf_desktop,
+                  [{"action": "open_app", "parameter": "marblewood"}, look], ["open it"], read=False)
+    assert [a for a, _p in rec.calls] == ["open_app", "run_command"]
+    assert "[WatchRoute]" not in capsys.readouterr().out
 
 
 def test_open_it_uses_the_page_rule_and_never_skips_it(monkeypatch, nf_desktop, capsys):

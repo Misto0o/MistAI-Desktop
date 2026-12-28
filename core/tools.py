@@ -934,6 +934,58 @@ def command_starts_one_app(param):
     return bool(m and _APP_NAME_RX.fullmatch((m["a"] or m["b"] or m["c"]).strip()))
 
 
+# A process list narrowed to a name: a text comparison, a -Name / -Filter
+# value, or a bare name after Get-Process. "-gt 100" or "-ne ''" names nothing.
+_PROCESS_SOURCES = frozenset({"get-process", "gps", "ps", "wait-process", "tasklist", "tasklist.exe"})
+_WMI_SOURCES = frozenset({"get-ciminstance", "gcim", "get-wmiobject", "gwmi"})
+_NAMED_TEXT_RX = re.compile(
+    r"-[ic]?(?:match|like|eq|in|contains)\b\s*[@(]*\s*['\"][^'\"]*\w", re.I)
+_NAMED_ARG_RX = re.compile(
+    r"\s*[\w.]+(?:-\w+)?\s+(?:-(?:name|processname)\s+)?['\"*]*[a-z]"
+    r"|.*\s-(?:name|processname|filter)\s+['\"*]*[a-z]"
+    r"|.*\s/fi\s+['\"]*imagename\b", re.I)
+
+
+# Title: whether a command does nothing but look for a named program among the running ones
+def command_looks_for_program(param):
+    """Get-Process / Win32_Process / tasklist narrowed by name, only filtered
+    and shown (several such statements count too). A list of everything, a
+    sort by CPU, or anything that acts on the result = False. It judges only
+    what the command is for; whether it may run is command_needs_question's."""
+    command = str(command_timeout(param)[1] or "").strip()
+    if not command or len(command) > 1000 or command_is_mutating(command):
+        return False
+    masked, statements, start = _outside_quotes(command), [], 0
+    for i, ch in enumerate(masked + ";"):
+        if ch in ";\n":
+            statements.append(command[start:i])
+            start = i + 1
+    statements = [s for s in statements if s.strip()]
+    for statement in statements:
+        source, *filters = _ro_segments(statement)
+        tokens = _ro_tokens(source)
+        if not tokens:
+            return False
+        name = tokens[0].lower()
+        if name in _WMI_SOURCES:
+            if "win32_process" not in (t.lower() for t in tokens[1:]):
+                return False
+            named = bool(re.search(r"\s-filter\s", source, re.I))
+        elif name in _PROCESS_SOURCES:
+            named = bool(_NAMED_ARG_RX.match(source))
+        else:
+            return False
+        for part in filters:
+            words = _ro_tokens(part)
+            if not words or words[0].lower() not in _RO_READ_FILTERS:
+                return False
+            named = (named or words[0].lower() in ("select-string", "sls", "findstr")
+                     or bool(_NAMED_TEXT_RX.search(part)))
+        if not named:
+            return False
+    return bool(statements)
+
+
 # ============================================================
 # LOCAL PAGES
 # ============================================================
@@ -1663,6 +1715,7 @@ SPECS = dict(
         _T("remember", base_confidence=0.98, categories=("memory",)),
         _T("recall", base_confidence=0.9, categories=("memory",), result_chars=1500),
         _T("remind_me", base_confidence=0.95, categories=("memory",)),
+        _T("watch_window", base_confidence=0.95, categories=("info",)),
         _T(
             "get_reminders",
             base_confidence=0.98,
@@ -1899,6 +1952,18 @@ _PLAYBOOK = {
                   "ask_user when, then call it again. The result gives the time it was set "
                   "for; say that time.",
                   "in 10 minutes|stretch"),
+    "watch_window": (
+        "Tell the user LATER when something finishes, closes or shows words; call it first, "
+        "without looking anything up",
+        "app or part of title|||words the user quoted, if any|||minutes, or stop",
+        "Starts watching a window beside other tasks and returns at once; "
+        "call done next, never wait or read the window yourself. window: its title or part of "
+        "it, or the app's name (window_list has the titles); empty = the window in front. "
+        "words: only words the user said should appear, else leave it empty. minutes: only a "
+        "limit the user gave (60 when empty, at most 480). It only tells the user what it saw; it "
+        "can't tell why a window went quiet and does nothing afterwards. One window at a time; "
+        "stop ends the watch.",
+        "Setup|||installation complete|||30"),
     "get_reminders": ("List pending reminders", ""),
     "routine": ("Save steps the user asked for", "save name|triggers|steps, list, run name",
                 "save: a name (40 chars) | the phrases the user will say, ';' between (up "
@@ -1950,6 +2015,7 @@ _ARG_RX = {
     "click_coords": r"\s*\d+\s*,\s*\d+\s*$",
     "brightness_set": r"\s*(100|\d{1,2})\s*%?\s*$",
     "remind_me": r"[^|]*\|\s*\S",
+    "watch_window": r"(?s)(?:(?!\|\|\|).)*(\|\|\|(?:(?!\|\|\|).)*(\|\|\|\s*\d*\s*(min\w*)?\s*)?)?$",
     "routine": r"(?i)\s*[\"'`]?(?:routine\s+)?(list\b|run\s+\S|save\b[\s:=]*[^|]*\S[^|]*\|.*\S)",
     "scroll": r"(?i)\s*(up|down)\b",
 }
@@ -2021,7 +2087,7 @@ _BACKGROUND_ACTIONS = frozenset({
     "patch_json", "patch_file", "find_file", "move_files", "copy_files", "organize_desktop",
     "get_clipboard", "set_clipboard", "battery_status", "brightness_get", "brightness_set",
     "volume_mute", "volume_unmute", "resolve_video", "remember", "recall", "remind_me",
-    "get_reminders", "routine", "describe_action", "ask_user", "done",
+    "watch_window", "get_reminders", "routine", "describe_action", "ask_user", "done",
 })
 _SENDS_INPUT_RX = re.compile(r"sendkeys|sendinput|keybd_event|mouse_event|setcursorpos", re.I)
 

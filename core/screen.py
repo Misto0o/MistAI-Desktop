@@ -20,6 +20,7 @@
 #   12. VISUAL QUESTIONS
 #   13. SUFFICIENT TEXT CHECK
 #   14. FOREGROUND WINDOW TEXT
+#   15. TEXT OF A WATCHED WINDOW
 # ============================================================
 
 """
@@ -738,3 +739,98 @@ def foreground_uia_text(hwnd=None, budget=1.5, cap=TEXT_CAP):
         print(f"[UIA] withheld the text of {whose}: {reason}")
         return "", title
     return text, title
+
+
+# ============================================================
+# TEXT OF A WATCHED WINDOW
+# ============================================================
+# For live_state WATCHING A WINDOW only: compared in memory, never sent, kept
+# or logged. One cached UIA query (the whole window in one call) instead of
+# the element-by-element walk above, so big windows can be read too. Password
+# fields are left out of the query itself. Terminals show their text only
+# through the text pattern: what is visible of it is read.
+
+WATCH_READ_BUDGET_S = 3.0
+WATCH_TEXT_PANES = 4            # terminal-like panes read per window
+WATCH_PANE_CHARS = 20_000
+_UIA_CONTROL_TYPE, _UIA_NAME = 30003, 30005
+_UIA_FOCUSABLE, _UIA_HAS_TEXT_PATTERN = 30009, 30040
+_UIA_TEXT_PATTERN = 10014
+_UIA_TEXT_TYPES = (50020, 50004, 50030)      # Text, Edit, Document
+_UIA_SUBTREE = 7
+
+
+# Title: all the text a window offers, in one query
+def _watched_text(hwnd):
+    import comtypes
+    from pywinauto.uia_defines import IUIA
+
+    dll, client = IUIA().UIA_dll, IUIA().ui_automation_client
+    uia = comtypes.CoCreateInstance(client.CUIAutomation().IPersist_GetClassID(),
+                                    interface=dll.IUIAutomation,
+                                    clsctx=comtypes.CLSCTX_INPROC_SERVER)
+    kinds = [uia.CreatePropertyCondition(_UIA_CONTROL_TYPE, t) for t in _UIA_TEXT_TYPES]
+    is_text = uia.CreateOrCondition(uia.CreateOrCondition(kinds[0], kinds[1]), kinds[2])
+    not_password = uia.CreatePropertyCondition(UIA_IS_PASSWORD_PROPERTY_ID, False)
+    wanted = uia.CreateCacheRequest()
+    for prop in (_UIA_NAME, UIA_VALUE_PROPERTY_ID, _UIA_FOCUSABLE, _UIA_HAS_TEXT_PATTERN):
+        wanted.AddProperty(prop)
+    found = uia.ElementFromHandle(hwnd).FindAllBuildCache(
+        _UIA_SUBTREE, uia.CreateAndCondition(is_text, not_password), wanted)
+    parts, panes = [], 0
+    for i in range(found.Length):
+        el = found.GetElement(i)
+        value = str(el.GetCachedPropertyValue(UIA_VALUE_PROPERTY_ID) or "")
+        parts += [el.CachedName or "", value]
+        if (not value and panes < WATCH_TEXT_PANES and el.GetCachedPropertyValue(_UIA_FOCUSABLE)
+                and el.GetCachedPropertyValue(_UIA_HAS_TEXT_PATTERN)):
+            panes += 1
+            pattern = el.GetCurrentPattern(_UIA_TEXT_PATTERN).QueryInterface(
+                dll.IUIAutomationTextPattern)
+            shown = pattern.GetVisibleRanges()
+            parts += [shown.GetElement(n).GetText(WATCH_PANE_CHARS) for n in range(shown.Length)]
+    return "\n".join(p for p in parts if p)
+
+
+# Title: reads one watched window, never more than one read at a time
+class WatchedText:
+    """read() returns the text, or None: nothing there, too slow, or a
+    never-read window. A read that hangs with its app is left alone and no
+    new one starts until it ends."""
+
+    def __init__(self, hwnd, cancelled=lambda: False, budget=WATCH_READ_BUDGET_S):
+        self._hwnd, self.cancelled, self._budget = hwnd, cancelled, budget
+        self._thread = None
+        self._failed = ""
+
+    def _note_failure(self, label):
+        if label != self._failed:                  # an exception type, once
+            self._failed = label
+            print(f"[Watch] the window's text could not be read ({label})")
+
+    def read(self):
+        if (self._thread is not None and self._thread.is_alive()) or never_read(self._hwnd):
+            return None
+        box = []
+
+        def run():
+            import comtypes
+
+            try:
+                comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+            except OSError:
+                return
+            try:
+                box.append(_watched_text(self._hwnd))
+            except Exception as e:
+                box.append("")
+                self._note_failure(type(e).__name__)
+            finally:
+                comtypes.CoUninitialize()
+
+        self._thread = threading.Thread(target=run, daemon=True, name="WatchedText")
+        self._thread.start()
+        end = time.monotonic() + self._budget
+        while self._thread.is_alive() and time.monotonic() < end and not self.cancelled():
+            self._thread.join(0.05)
+        return (box[0] or None) if box and not never_read(self._hwnd) else None

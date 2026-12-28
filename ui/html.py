@@ -3051,8 +3051,9 @@ btnStop.onclick = async () => {
     stopping = true;
     setBusy(true);
     addMsg('Stopping after the current step...', 'system');
-  } else if (r && r.job_cancelled) {
-    addMsg('Cancelling the background job...', 'system');
+  } else if (r && (r.job_cancelled || r.watch_cancelled)) {
+    if (r.job_cancelled) addMsg('Cancelling the background job...', 'system');
+    if (r.watch_cancelled) addMsg('Stopped watching.', 'system');
     setBusy(false);
   } else {
     addMsg('Nothing running.', 'system');

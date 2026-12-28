@@ -145,6 +145,80 @@ def rms_envelope(data, samplerate, hz=ENVELOPE_HZ):
 
 STREAM_IDLE_WAIT_S = 1.0
 
+# WHAT BECAME OF A LINE. say() only queues: whether anything was heard is known
+# when the line ends. say() and say_narration() return a SpeechReport that ends
+# exactly once: "played" (all its audio went out, in about its own length),
+# "cut" (interrupted, also while still queued), "silent" (the audio held no
+# sound) or "failed" (no voice, or the sound device took it too fast or gave
+# up). "spoken" is logged only for "played". It cannot tell a muted PC.
+SILENT_PEAK = 0.001            # full scale = 1.0
+MIN_PLAY_SHARE = 0.5           # played in less of its length than this = not played
+MIN_FALLBACK_S_PER_WORD = 0.05  # pyttsx3 returning sooner said nothing
+
+
+# One queued line's outcome, for whoever asked for it
+class SpeechReport:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._waiting = []
+        self.outcome, self.seconds, self.total = "", 0.0, 0.0
+
+    @property
+    def played(self):
+        return self.outcome == "played"
+
+    def on_end(self, fn):
+        """Call ``fn(report)`` when the line has ended (now, if it has)."""
+        with self._lock:
+            if not self.outcome:
+                self._waiting.append(fn)
+                return
+        self._call(fn)
+
+    # The engine: the line ended. Only the first call counts; holds no lock in fn
+    def end(self, outcome, seconds=0.0, total=0.0):
+        with self._lock:
+            if self.outcome:
+                return
+            self.seconds, self.total, self.outcome = seconds, total, outcome
+            waiting, self._waiting = self._waiting, []
+        for fn in waiting:
+            self._call(fn)
+
+    def _call(self, fn):
+        try:
+            fn(self)
+        except Exception as e:
+            print(f"[TTS] speech report failed ({type(e).__name__})")
+
+    # For the log: "8.4s", "cut after 1.2s of 8.4s", "silent", "failed"
+    def describe(self):
+        if self.played:
+            return f"{self.seconds:.1f}s"
+        if self.outcome == "cut":
+            return (f"cut after {self.seconds:.1f}s" + (f" of {self.total:.1f}s" if self.total else "")
+                    if self.seconds else "cut before it started")
+        return self.outcome or "not finished"
+
+
+# A queue entry: a plain (generation, text[, narration number]) tuple + its report
+class _Line(tuple):
+    report = None
+
+    @classmethod
+    def make(cls, fields, report):
+        line = cls(fields)
+        line.report = report
+        return line
+
+
+# Queue entries that will never be spoken; never call it holding a lock
+def _end_dropped(items):
+    for it in items:
+        report = getattr(it, "report", None)
+        if report is not None:
+            report.end("cut")
+
 
 # MISTAI_BISECT_NO_CUT_STOP: narration is never stopped mid-play (bisect only)
 def bisect_no_cut_stop():
@@ -184,6 +258,19 @@ class _Playback:
         if not n:
             raise sd.CallbackAbort
         self.pos += n
+
+    # What became of the line, ``elapsed`` seconds after it started (owner thread)
+    def outcome(self, elapsed):
+        total = len(self._frames) / float(self.samplerate)
+        sent = self.pos / float(self.samplerate)
+        if self.cut:
+            return "cut", min(sent, elapsed), total
+        if sent < total or elapsed < total * MIN_PLAY_SHARE:
+            return "failed", min(sent, elapsed), total
+        top = abs(self._frames).max() if len(self._frames) else 0
+        if self._frames.dtype.kind == "i":
+            top = top / 32768.0
+        return ("played" if top > SILENT_PEAK else "silent"), total, total
 
     # Runs on PortAudio's thread when the stream ends: only wakes the owner
     def finished(self):
@@ -391,30 +478,34 @@ class NeuralTTS:
         is honoured even when `text` is empty, so say("", interrupt=True)
         is a valid "shut up" call (it used to be a silent no-op). The text
         is cleaned for the voice first (clean_for_speech), for edge-tts and
-        the pyttsx3 fallback alike."""
+        the pyttsx3 fallback alike. Returns the line's SpeechReport (None
+        when nothing was queued)."""
         if interrupt:
             self.interrupt()
         text = clean_for_speech(text)
         if not text:
-            return
+            return None
+        report = SpeechReport()
+        # Queued under the lock: a cut between the stamp and the queue would
+        # leave this line with an old generation, dropped without a word.
         with self._cv:
-            gen = self._generation
             self._outstanding += 1
-        self._q.put((gen, text))
+            self._q.put(_Line.make((self._generation, text), report))
+        return report
 
     def say_narration(self, text):
         """Queue ``text`` as narration: spoken like say(), but dropped (or
         cut off mid-word) by the next cut_narration(). Cleaned for the voice
-        first, like say()."""
+        first, and reported, like say()."""
         text = clean_for_speech(text)
         if not text:
-            return
+            return None
+        report = SpeechReport()
         with self._cv:
-            gen = self._generation
             self._seq += 1
-            seq = self._seq
             self._outstanding += 1
-        self._q.put((gen, text, seq))
+            self._q.put(_Line.make((self._generation, text, self._seq), report))
+        return report
 
     def cut_narration(self):
         """Drop queued narration and cut off narration now playing; other
@@ -425,12 +516,14 @@ class NeuralTTS:
             with self._q.mutex:
                 items = list(self._q.queue)
                 keep = [it for it in items if len(it) < 3]
-                dropped = len(items) - len(keep)
+                gone = [it for it in items if len(it) >= 3]
+                dropped = len(gone)
                 if current:
                     # The playing one is stopped by its generation: re-stamp
                     # what stays queued so only that utterance goes stale.
                     self._generation += 1
-                    keep = [(self._generation,) + tuple(it[1:]) for it in keep]
+                    keep = [_Line.make((self._generation,) + tuple(it[1:]),
+                                       getattr(it, "report", None)) for it in keep]
                 self._q.queue.clear()
                 self._q.queue.extend(keep)
             if current and bisect_no_cut_stop():
@@ -440,6 +533,7 @@ class NeuralTTS:
                 # Only a signal: the TTS thread aborts and closes the stream.
                 self._signal_cut()
             self._cv.notify_all()
+        _end_dropped(gone)
         if current:
             try:
                 if self._engine is not None and getattr(self, "_fallback_speaking", False):
@@ -455,13 +549,14 @@ class NeuralTTS:
             # Drain the queue under the queue's own mutex, then correct the
             # outstanding count by however many we discarded.
             with self._q.mutex:
-                dropped = len(self._q.queue)
+                gone = list(self._q.queue)
                 self._q.queue.clear()
-            self._outstanding = max(0, self._outstanding - dropped)
+            self._outstanding = max(0, self._outstanding - len(gone))
             # Cut our own playing line only (never sounddevice's global
             # stop()): a signal; the TTS thread aborts and closes the stream.
             self._signal_cut()
             self._cv.notify_all()
+        _end_dropped(gone)
         try:
             if self._engine is not None:
                 self._engine.stop()
@@ -547,6 +642,9 @@ class NeuralTTS:
         while True:
             item = self._q.get()
             gen, text = item[0], item[1]
+            # Whatever plays the line says how it ended; a line nothing
+            # played was out of date (interrupted).
+            self._ended = ("cut", 0.0, 0.0)
             try:
                 with self._cv:
                     narration = len(item) > 2
@@ -555,6 +653,7 @@ class NeuralTTS:
                     self._current_narration = narration
                 self._speak_one(gen, text)
             except Exception as e:
+                self._ended = ("failed", 0.0, 0.0)
                 self.dropped = getattr(self, "dropped", 0) + 1
                 print(f"[TTS] Utterance dropped ({type(e).__name__})")
             finally:
@@ -564,6 +663,9 @@ class NeuralTTS:
                     if self._outstanding == 0:
                         self.finished_at = time.monotonic()
                     self._cv.notify_all()
+                report = getattr(item, "report", None)
+                if report is not None:
+                    report.end(*self._ended)
                 self._q.task_done()
 
     def _speak_one(self, gen, text):
@@ -673,6 +775,7 @@ class NeuralTTS:
             # plays on PortAudio's thread), so it never delays the voice.
             self._play = (rms_envelope(data, sr_), started)
             pb.wake.wait()  # the audio ended, or a cut woke it
+            self._ended = pb.outcome(time.monotonic() - started)
         finally:
             self._play = None
             self._sounddevice_playing.clear()
@@ -733,11 +836,18 @@ class NeuralTTS:
             if gen != self._generation:
                 return
         self._fallback_speaking = True
+        started = time.monotonic()
         try:
             self._engine.say(text)
             self._engine.runAndWait()
         finally:
             self._fallback_speaking = False
+        took = time.monotonic() - started
+        with self._cv:
+            stale = gen != self._generation
+        self._ended = ("cut" if stale else "played"
+                       if took >= MIN_FALLBACK_S_PER_WORD * len(text.split()) else "failed",
+                       took, 0.0)
 
 
 # ============================================================

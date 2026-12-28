@@ -63,6 +63,7 @@
 #   56. CLICK MARKER AND UIA ACTIONS
 #   57. CLICK MARKER AND UIA ACTIONS TESTS
 #   58. UIA NAME RANKING
+#   59. TEXT OF A WATCHED WINDOW
 # ============================================================
 
 """Screen reads (UIA first, vision modes, frame freshness), vision coordinates and clicking."""
@@ -2745,3 +2746,60 @@ def test_uia_click_fails_with_the_names_when_ambiguous_and_clicks_the_exact_one(
     api.uia_nav.window_signature = lambda w, fresh=True: None
     api.uia_nav.activate_element = lambda el: clicked.append(el.name) or "invoke"
     assert api._act_uia_click("Clear") is True and clicked == ["Clear"]
+
+
+# ============================================================
+# TEXT OF A WATCHED WINDOW
+# ============================================================
+
+def test_watched_text_is_none_when_empty_failing_or_never_read(monkeypatch, capsys):
+    from core import screen
+
+    monkeypatch.setattr(screen, "never_read", lambda h: False)
+    monkeypatch.setattr(screen, "_watched_text", lambda h: "some text")
+    assert screen.WatchedText(1).read() == "some text"
+    monkeypatch.setattr(screen, "_watched_text", lambda h: "")
+    assert screen.WatchedText(1).read() is None
+
+    def boom(_h):
+        raise ValueError("pelican text")
+
+    monkeypatch.setattr(screen, "_watched_text", boom)
+    capsys.readouterr()
+    reader = screen.WatchedText(1)
+    assert reader.read() is None and reader.read() is None
+    out = capsys.readouterr().out
+    assert out.count("ValueError") == 1 and "pelican" not in out       # the type, once
+    calls = []
+    monkeypatch.setattr(screen, "_watched_text", lambda h: calls.append(h) or "x")
+    monkeypatch.setattr(screen, "never_read", lambda h: True)
+    assert screen.WatchedText(1).read() is None and calls == []
+
+
+def test_a_hanging_window_costs_one_thread_and_a_cancel_ends_the_wait(monkeypatch):
+    import threading
+    import time
+
+    from core import screen
+
+    release, started = threading.Event(), []
+    monkeypatch.setattr(screen, "never_read", lambda h: False)
+    monkeypatch.setattr(screen, "_watched_text", lambda h: started.append(1) or release.wait(5) or "x")
+    reader = screen.WatchedText(1, budget=0.1)
+    try:
+        assert reader.read() is None and reader.read() is None and started == [1]
+        t0 = time.monotonic()
+        assert screen.WatchedText(1, cancelled=lambda: True, budget=5).read() is None
+        assert time.monotonic() - t0 < 2
+    finally:
+        release.set()
+
+
+def test_watched_text_leaves_password_fields_out_of_the_query():
+    import inspect
+
+    from core import screen
+
+    src = inspect.getsource(screen._watched_text)
+    assert "CreatePropertyCondition(UIA_IS_PASSWORD_PROPERTY_ID, False)" in src
+    assert "CreateAndCondition(is_text, not_password)" in src

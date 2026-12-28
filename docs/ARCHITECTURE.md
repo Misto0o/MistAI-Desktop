@@ -32,7 +32,7 @@ floating orb has a 4 Hz control thread plus a per-flight animation thread.
 `Api._agent_lock` is the run gate: one task at a time; a second typed request
 is answered "I'm still working on ..." instead of queued. Talk (Alt+M) during
 a task pauses it, and the words stop, continue or correct it. Background jobs
-(`JobRunner`), the reminder checker and the on-PC speech model's loading have
+(`JobRunner`), a watched window, the reminder checker and the on-PC speech model's loading have
 their own threads and never take that lock.
 
 ## A request, end to end
@@ -598,7 +598,11 @@ URLs, paths or list items; a pointer ("I put the links on screen.") only for ans
 `POINTER_MIN_ANSWER_WORDS` 10+ words that do not already say "on screen", or when nothing else is
 said; notices (briefing, research-ready, jobs) keep the older `SPEECH_WORD_BUDGET` form
 (`_notice_parts`). `speak(text, kind=)` (`tts.SPEECH_KINDS`, callers use `call_speech`) logs
-`[Speech] spoke <kind> at <level>: N words` (counts only) and cuts errors, alerts and Welcome home
+`[Speech] queued <kind> at <level>: N words` (counts only), then, when the line has ended,
+`[Speech] spoke <kind> at <level>: N words (8.4s)` or `[Speech] <kind> NOT spoken in full: <what>`
+(tts.py WHAT BECAME OF A LINE: `say()` returns a `SpeechReport` that ends once as played, cut,
+silent or failed; played = all of the audio went to the sound device in about its own length; a
+muted PC is not detected). `speak()` also cuts errors, alerts and Welcome home
 lines to whole sentences within `KIND_WORD_CAP`; confirmations and questions are never cut. The
 full text stays in the chat and the panel. The model's short line is done's parameter (`- done
 <spoken line>: ...`; a done-check caveat replaces it); Brief/Normal add a one-line
@@ -962,7 +966,8 @@ then asks as before; one that only reads one file goes back once for inspect_fil
 ask in a task with no outside text (`command_reads_one_file`, `READ_ROUTE_NOTE`). One that only
 starts one app by name (`command_starts_one_app`: no path, arguments or other switches) goes back
 once for open_app in a task with no outside text, unless open_app was already tried
-(`OPEN_ROUTE_NOTE`, `[OpenRoute]`); sent again it asks as before. One that only
+(`OPEN_ROUTE_NOTE`, `[OpenRoute]`); sent again it asks as before. One that only looks for a named
+running program goes back once for watch_window (Watching a window). One that only
 opens one local page open_url accepts is run as open_url (`command_opened_page`,
 `AgentLoop._page_opened_by`, `[FileRoute]`), so the clean-page rule decides. write_file creates
 new files exclusively (one that just appeared is never replaced) and reports lines and bytes.
@@ -1289,7 +1294,9 @@ task, not speaking, no push-to-talk turn or open question, not fullscreen: `_ful
 orb_behavior rules) every 2 s up to 30 min, else chat only; a closable chat card (`handleNotice`),
 the orb note, speech (`alert` = `speak`, else `speak_answer`); one at a time; logs `[Notice]
 <kind> shown|chat only (waited Ns)`; `show_now` (reminders): card + note at once, only the speech
-waits for idle, at most `speech_wait_s`, then `speech dropped`. *Daily briefing* (greeting.py
+waits for idle, at most `speech_wait_s`, then `speech dropped`; `[Notice] <kind> spoken` only after
+the audio played, else `NOT heard (cut after 1.2s of 8.4s | silent | failed)`, or `shown only
+(speech level)`. *Daily briefing* (greeting.py
 BRIEFING TEXT, pure; `user_profile` `briefing` default off, `last_briefing_date`):
 `start_briefing_when_ready(window)` (main(), on the page's loaded event, once) -> `maybe_brief` 3
 s later: not already today, not fullscreen, Welcome home not started within `MERGE_S` 45 s (read
@@ -1361,6 +1368,58 @@ list ({title, url, snippet}, http/https, <= 8) or [] (older backend, error). Log
 queued|running|done in Xs|failed in Xs (<Exc>)|cancelled`, `refused (...)`, `interrupted N at
 launch`, `[Headless] session opened|closed (<reason>; temp profile removed)`, `[Tavily] results:
 N`.
+
+### Watching a window
+
+(live_state.py WATCHING A WINDOW, screen.py TEXT OF A WATCHED WINDOW, api.py WATCHING A WINDOW;
+tests: `tests/test_windows.py`, `test_screen.py`, `test_api.py`, same section names.) "Tell me when
+X is finished" is the action `watch_window` (title or app|||words|||minutes, or stop). It starts a watch
+and returns at once; no model call, screenshot or window text is sent while it waits. One window at a
+time, on its own `JobRunner` (`Api._watcher`), so a background job and tasks run as before and
+`_agent_lock` is never taken. It is not saved: closing Mist ends it.
+
+- *Which window* (`find_window`): an exact title, else part of a title, else the app (the result then
+  names the app, because one word of a name is enough to match an app); empty = the window in front.
+  Several different windows = refused, never a guess. Never MistAI's own; a never-read window is
+  refused and its title is not compared.
+- *What the model may not add* (`Api._user_said`): words to wait for that the user never said are
+  dropped (any change counts then, and the result says so); a limit under 60 min counts only when the
+  user said that number. Four or more `|` in a row = no words.
+- *The menu line decides whether it is used at all*: it must say "finishes" and "call it first". With
+  "when it closes, goes quiet or shows words" the real model started a watch in 9 of 24 first replies
+  (8 wordings), else PowerShell or `window_list`; with this meaning in 48 of 56, the rest mostly
+  `describe_action` (2026-12-27).
+- *The safeguard in code*: the prompt sends process facts to Get-Process, also "confirm absence", so
+  a name that is not in Open apps still led there (22:18 on 2026-12-27: two commands, then "not
+  running"; no learned hint matched and that answer was not in the history). A run_command that only
+  looks for a named program among the running ones (`tools.command_looks_for_program`), before
+  anything but `window_list`, `describe_action` or a failed watch, goes back once per phase
+  (`WATCH_ROUTE_NOTE`, `[WatchRoute]`); the model says whether now or later was asked. It judges the
+  command, never the user's words. Sent again it meets the ordinary gate, so "is X running" costs
+  one more model call. How often the real model then starts a watch is NOT measured.
+- *What is read*: the title every `WATCH_POLL_S` 2 s; the accessibility text every 4 s, less often
+  when reads are slow (at most about 1/20 of the time, at least every 30 s), in one cached UIA query
+  (100-230 ms on small test windows, 2026-12-27). Password fields are left out of the query.
+  Terminals: the visible part, through the text pattern. `never_read` is asked before and after every
+  read; a window that becomes never-read ends the watch. `WatchRules` keeps hashes and counts only.
+- *At the start*, asked by voice (`_say_watch_started`): "Watching <name>." is said at once at the
+  speech level (Quiet: nothing); the model's done line is not relied on, it can be empty.
+- *What is told* (`Api._tell_watch`, `notify_user("alert")`: card, orb note, voice when idle):
+  `closed`; `words` (more of them than before, whole words, title or text); `quiet` (3 or more
+  changes, then none for 30 s); `still` (fewer changes, none for 120 s); `timeout` (60 min by default,
+  at most 480); `never-read`; `failed`. With words given, quiet or still is only told once (`hint`)
+  and the watch goes on. No notice says that something finished. Title only: an unchanged title is
+  never reported as still. Time the PC slept is not counted as quiet.
+- *Stopping*: the exact words "stop watching" (also said to a running task, which goes on), the
+  action's `stop`, and with no task running Esc twice, Stop or "stop" (`watch_cancelled`). A running
+  task comes first: those presses stop only the task. Esc is seen by a second `InputWatch`
+  (`keys_only`: no mouse hook) that exists only while a window is watched.
+- *Not detected*: why a window went quiet (finished, asking something, a long silent step); text a
+  program does not offer to accessibility tools (games, some canvases, VS Code's terminal unless its
+  screen reader mode is on); windows running as administrator; a terminal's hidden tab or scrolled
+  part. Work on something else in the same window counts as change.
+- Logs: `[Watch] started (text=yes, words=no, limit 60 min)`, `[Watch] quiet after 312s (45
+  changes)`, `not started (<label>)`. The audit line holds the action's parameter like any other.
 
 ### Background research
 

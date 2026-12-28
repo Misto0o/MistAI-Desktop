@@ -2529,7 +2529,8 @@ def test_the_agents_fixed_system_prompt_keeps_its_length():
     text = AgentLoop(api, None)._build_system("none", {"open_apps": []}, "", "", [])
     text = re.sub(r"CURRENT DATE/TIME: [^\n]*",
                   "CURRENT DATE/TIME: Wednesday, September 30, 2026 at 12:00 PM", text)
-    assert len(text) == 16_566, len(text)
+    # ... 16,566 before the watch_window line and the wording that paid for it.
+    assert len(text) == 16_562, len(text)
 
 
 def test_the_local_fallback_keeps_its_fixed_reply_for_an_about_me_question(monkeypatch, capsys):
