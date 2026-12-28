@@ -898,11 +898,16 @@ else `_send_name_state` / `Api._send_name_confirm`; no hook = nothing typed, fai
 exact or case/space/punctuation-only match never shows both. In when_unsure a send is not asked
 about only when one thing the user said (`authority.user_send_words`: the request, an answer, or,
 once the user corrected the task, only that correction) holds both the recipient and the message.
-SECRETS IN OUTGOING TEXT (`authority.outgoing_secret_kinds`, `config.outgoing_secrets`): what
-looks like a password, key or card number in a message, a web form, an address or search, or
-typing into a browser, chat, mail or terminal window always asks (`secret_outgoing`, floor), names
-only the kind, and is skipped only for text the user said themselves (never for a message); a bare
-password has no shape and is not found. `press_key`/`hotkey` Enter, send chords and type_search
+SECRETS IN OUTGOING TEXT (`authority.outgoing_secret_kinds`, `config.outgoing_secrets`): the one
+check for every way text leaves the PC. What looks like a password, key or card number always asks
+(`secret_outgoing`, floor), also when the user gave the value themselves, and the question names
+only the kind. Every action is checked unless `authority._STAYS_HERE` lists it (a new action is
+covered from the start); typing and pasting into the phase's own safe app stays here
+(`enter_target_is_safe`). A paste chord checks the clipboard (unreadable = asks). A run_command
+question keeps its usual text with the value as `[hidden]`. Background research, which has no agent
+step, asks through `Api._secret_may_leave`. Text is also read URL-decoded, and a card number is
+found next to other digits. Not found: a bare password (no shape) and a value split over several
+steps. `press_key`/`hotkey` Enter, send chords and type_search
 name the front window in the question (`Api.input_window_title`, never-read label respected); a
 yes counts only while the same window is in front (`same_window_title`, unread counts ignored;
 else `SEND_WINDOW_CHANGED`). `press_key` Enter/Return asks unless `Api.enter_target_is_safe()`:
@@ -1184,7 +1189,10 @@ the first again through ShellExecute (`os.startfile`), each window wait at most
 `OPEN_APP_TRY_WAIT_S` 3 s, all within `OPEN_APP_BUDGET_S` 7 s from the lookup; a success after an
 earlier no-window try says so; a failure lists every try and up to 3 weaker matches with their
 AppIDs (under the 800-char result cut) (open_app accepts an AppID from the list: exactly that
-entry). Logs `[StartApps] loaded N apps in Xs`, `[OpenApp] attempt N of M showed a window (...)` /
+entry). Once a window is seen, the given name stands for the app it opened
+(`live_state.opened_app_name`, `Api._opened_names`: "calc" = Calculator), for the verifier, the
+settle, the in-front checks and switch_app; an App Paths entry that names another program is
+awaited under that program's name. Logs `[StartApps] loaded N apps in Xs`, `[OpenApp] attempt N of M showed a window (...)` /
 `no window after N attempt(s) (...)`. App notes (`config.APP_NOTES`: normalized name -> (aliases,
 tip under 350 chars); Calculator and the Electron chat apps (Discord, Slack, Teams, WhatsApp,
 Signal, Messenger: `ELECTRON_CHAT_NOTE`, moved out of the system prompt)): a successful

@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 from .config import (
     PROTECTED_KNOWN_FOLDERS, PROTECTED_NAME_PREFIXES, RISKY_CONTROL_RX, SAFE_CONTROL_RX,
-    confirm_card, set_confirm_card,
+    confirm_card, hide_outgoing_secrets, set_confirm_card,
     extra_protected_paths, is_risky_control, is_safe_control, memory_db_path,
     risky_control_effect, sensitive_field_kind, sensitive_field_refusal, unattended_mode,
 )
@@ -1113,7 +1113,7 @@ def hold_card(action, param, d, api=None, again=False):
         return None
     detail, label, folder, folder_label = str(param or "").strip(), "Parameter", "", "Folder"
     if command:
-        detail, label = command_timeout(param)[1].strip(), "Command"
+        detail, label = hide_outgoing_secrets(command_timeout(param)[1].strip()), "Command"
         start, folder, _problem = command_run_folder(
             param, getattr(api, "_resolve_path_placeholders", None))
         folder = folder or f"not certain: the command switches folders (it starts in {start})"

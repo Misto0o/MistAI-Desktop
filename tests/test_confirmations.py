@@ -6638,10 +6638,120 @@ def test_typing_and_addresses_with_a_secret_ask(monkeypatch, tmp_path, step, saf
         assert FAKE_KEY not in got["asked"][0]
 
 
-def test_a_secret_the_user_dictated_for_a_form_is_theirs_to_use(monkeypatch, tmp_path):
-    got = _gm_run(monkeypatch, tmp_path, dict(
-        steps=[("browser_fill", f"3|{FAKE_KEY}")], task=f"put {FAKE_KEY} in the key box"))
-    assert got["asked"] == () and len(got["runs"]) == 1
+FAKE_CARD = "4111 1111 1111 1111"
+SECRET_WAYS_OUT = [
+    ("browser_search", "{s}"), ("resolve_video", "{s}"), ("open_app", "{s}"),
+    ("browser_navigate", "https://example.com/?q={s}"), ("browser_open", "https://example.com/?q={s}"),
+    ("open_url", "https://example.com/?q={s}"), ("browser_fill", "3|{s}"),
+    ("type_text", "{s}"), ("type_search", "{s}"), ("quick_message", "Discord|Sam|{s}"),
+    ("run_command", "curl.exe https://example.com/?q={s}"), ("run_command", "echo '{s}'"),
+]
+
+
+@pytest.mark.parametrize("secret", [FAKE_CARD, FAKE_KEY, "my password is hunter42x"])
+@pytest.mark.parametrize("action, shape", SECRET_WAYS_OUT)
+def test_every_way_out_asks_also_when_the_user_gave_the_secret(monkeypatch, tmp_path, action,
+                                                              shape, secret):
+    """The request holding the value (typed by the user) used to skip the question."""
+    param = shape.format(s=secret)
+    row = dict(steps=[(action, param)] * 2, task=f"use {param} please", mode="never", approved=True)
+    got = _gm_run(monkeypatch, tmp_path, row)
+    assert got["runs"] == () and got["reasons"][:1] == ("secret_outgoing",)
+    value = secret.split()[-1]
+    assert value not in got["asked"][0] and value not in " ".join(got["lines"])
+    got = _gm_run(monkeypatch, tmp_path, dict(row, steps=[(action, param)], answers=["yes"]))
+    assert len(got["runs"]) == 1 and got["runs"][0][:2] == (action, param)
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/?q=4111+1111+1111+1111", "https://example.com/?q=4111%201111%201111%201111",
+    "https://example.com/?q=4111%25201111%25201111%25201111",
+    "https://example.com/?q=my+password+is+hunter42x", "https://example.com/?password=hunter42x"])
+def test_an_encoded_secret_in_an_address_is_found(url):
+    assert config.outgoing_secrets(url, named=False)
+    assert config.outgoing_secrets(f"curl.exe {url}")
+
+
+@pytest.mark.parametrize("text, found", [
+    (f"{FAKE_CARD} 12/27", True), (f"{FAKE_CARD} 123", True), (f"2026 {FAKE_CARD}", True),
+    ("4111-1111-1111-1111", True), ("4111111111111111", True), ("5500 0000 0000 0004", True),
+    ("4111 1111 1111 1112", False), ("1 2 3 4 5 6 7 8 9 10 11 12 13 14", False),
+    ("555 0100 555 0101 555 0102", False)])
+def test_a_card_number_is_found_next_to_other_digits(text, found):
+    assert ([k for k, _v in config.outgoing_secrets(text)] == ["card"]) is found
+
+
+def test_an_action_nobody_listed_is_checked(monkeypatch):
+    from core import authority
+    from core.tools import SPECS
+
+    host = SimpleNamespace(api=SimpleNamespace())
+    assert authority.outgoing_secret_kinds(host, "some_new_action", FAKE_CARD) == ["card"]
+    # Only these known actions keep their text on this PC; the rest are checked.
+    checked = {a for a in SPECS if authority.outgoing_secret_kinds(host, a, f"x|y|{FAKE_CARD}")}
+    assert checked >= {a for a, _shape in SECRET_WAYS_OUT}
+    assert authority._STAYS_HERE <= set(SPECS) and not authority._STAYS_HERE & checked
+    assert authority.outgoing_secret_kinds(host, "write_file", f"a.txt|||{FAKE_CARD}") == []
+
+
+@pytest.mark.parametrize("step, safe, clip, asks", [
+    (("hotkey", "ctrl+v"), False, FAKE_CARD, True), (("hotkey", "shift+insert"), False, FAKE_KEY, True),
+    (("browser_press_key", "Control+V"), True, FAKE_CARD, True),
+    (("hotkey", "ctrl+v"), False, None, True),               # unreadable: asks
+    (("hotkey", "ctrl+v"), True, FAKE_CARD, False),          # Notepad: it stays on this PC
+    (("hotkey", "ctrl+v"), False, "hello", False), (("hotkey", "ctrl+c"), False, FAKE_CARD, False)])
+def test_pasting_a_secret_asks(monkeypatch, tmp_path, step, safe, clip, asks):
+    from core import authority
+
+    monkeypatch.setattr(authority, "live_state", SimpleNamespace(read_text=lambda: clip))
+    got = _gm_run(monkeypatch, tmp_path, dict(steps=[step], safe=safe))
+    assert (got["reasons"] == ("secret_outgoing",)) is asks and (got["runs"] == ()) is asks
+    if asks and clip:
+        assert clip not in got["asked"][0]
+
+
+def test_a_command_with_a_secret_keeps_its_question_and_hides_the_value(monkeypatch, tmp_path):
+    for command in (f"Remove-Item 'C:/x/{FAKE_KEY}.txt'",
+                    "curl.exe -X POST https://example.com/?n=4111%201111%201111%201111"):
+        got = _gm_run(monkeypatch, tmp_path, dict(steps=[("run_command", command)],
+                                                  answers=["yes"]))
+        question = got["asked"][0]
+        assert "[hidden]" in question and command.split()[0] in question
+        assert FAKE_KEY not in question and "%201111" not in question
+        assert len(got["asked"]) == 1 and got["runs"][0][1] == command
+
+
+def test_a_guard_card_hides_a_secret_in_its_command():
+    from core import guard
+
+    card = guard.hold_card("run_command", f"del a.txt; echo {FAKE_KEY}",
+                           SimpleNamespace(warning="", protected="", what="delete files", reason="x"))
+    assert FAKE_KEY not in str(card) and "del a.txt" in card["detail"]
+
+
+@pytest.mark.parametrize("answers, unattended, starts", [
+    (["yes"], False, True), (["no"], False, False), ([None], False, False),
+    (["", "yes"], False, True), (["", ""], False, False), (["yes"], True, False)])
+def test_background_research_asks_before_a_secret_leaves(monkeypatch, capsys, answers, unattended,
+                                                         starts):
+    if unattended:
+        monkeypatch.setenv("MISTAI_UNATTENDED", "1")
+    asked = []
+    api = Api.__new__(Api)
+    api.ask_confirmation = lambda q, mode: (asked.append(q), (answers.pop(0), "typed"))[1]
+    started = []
+    api._job_runner = lambda: SimpleNamespace(current=lambda: None)
+    api._headless_browser = lambda: None
+    api._submit_job = lambda kind, title, work: started.append(kind) or {"ok": True, "id": 1}
+    api.memory = SimpleNamespace(add_conversation=lambda *a, **k: None)
+    api.speak_answer = lambda *a, **k: None
+    api.speech_level = lambda: "quiet"
+    out = api.start_research(f"who owns {FAKE_CARD}", "research it")
+    assert out["success"] is starts and bool(started) is starts
+    assert FAKE_CARD not in " ".join(asked) + capsys.readouterr().out
+    assert bool(asked) is not unattended
+    asked.clear()
+    assert api.start_research("best microphones")["success"] and asked == []
 
 
 @pytest.mark.parametrize("words, corrections, asks", [

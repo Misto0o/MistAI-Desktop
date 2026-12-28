@@ -684,6 +684,22 @@ def window_belongs_to(hwnd, app_lower):
 
 
 # ============================================================
+# THE NAME AN APP WAS OPENED UNDER
+# ============================================================
+# open_app may be given a short name or an AppID ("calc"), start the Start
+# menu entry it stands for ("Calculator") and see that app's window. Every
+# later check of the given name (the verifier, "is it in front", switch_app)
+# must then look for the app that was really opened: Api._opened_names keeps
+# {given name: name whose window was seen} for the session.
+
+# Title: the app name whose window a given name opened, else the name itself
+def opened_app_name(api, name):
+    name = str(name or "").lower().strip()
+    names = getattr(api, "_opened_names", None)
+    return names.get(name, name) if isinstance(names, dict) else name
+
+
+# ============================================================
 # UWP FRAME APPS
 # ============================================================
 

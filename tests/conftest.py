@@ -112,6 +112,21 @@ def _no_input_hooks(monkeypatch):
 
 
 # ============================================================
+# NO REAL CLIPBOARD AT THE GATE
+# ============================================================
+# A paste step reads the clipboard for secrets (core/authority.py). Tests see
+# an empty one; the paste tests put their own text there.
+
+@pytest.fixture(autouse=True)
+def _gate_clipboard_empty(monkeypatch):
+    from types import SimpleNamespace
+
+    from core import authority
+
+    monkeypatch.setattr(authority, "live_state", SimpleNamespace(read_text=lambda: ""))
+
+
+# ============================================================
 # NO SPARE POWERSHELL
 # ============================================================
 # A task keeps one PowerShell ready (core.api spare_shell). Tests start none;

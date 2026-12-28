@@ -217,6 +217,71 @@ def test_open_app_by_aumid_fails_fast_without_start_menu_typing(monkeypatch):
     assert "showed no window within 7s" in api.last_result_text
 
 
+# Title: open_app through the real handler and verifier on a fake desktop
+def _open_by_name(monkeypatch, tmp_path, given, entry, process, window, exe=None):
+    """The app's process and window exist only once it was launched. Returns
+    (api, ExecutionResult)."""
+    from core import live_state, start_apps as sa
+    from core.executor import Executor
+    from core.tools import ToolRegistry
+
+    up = []
+    names = {1: "explorer.exe", 2: process}
+    wins = {5: (1, "Progman", "Program Manager"), 10: (2, "AppWindow", window)}
+    monkeypatch.setattr("win32gui.GetForegroundWindow", lambda: 10 if up else 5)
+    monkeypatch.setattr("win32gui.EnumWindows",
+                        lambda fn, arg: [fn(h, arg) for h in (wins if up else [5])])
+    monkeypatch.setattr("win32gui.IsWindowVisible", lambda h: True)
+    monkeypatch.setattr("win32gui.IsIconic", lambda h: False)
+    monkeypatch.setattr("win32gui.GetWindowText", lambda h: wins[h][2])
+    monkeypatch.setattr("win32gui.GetClassName", lambda h: wins[h][1])
+    monkeypatch.setattr("win32process.GetWindowThreadProcessId", lambda h: (0, wins[h][0]))
+    process_of = lambda pid: SimpleNamespace(name=lambda: names[pid], pid=pid,
+                                             info={"name": names[pid], "pid": pid})
+    fake = SimpleNamespace(Process=process_of,
+                           process_iter=lambda _f: [process_of(p) for p in ([1, 2] if up else [1])])
+    monkeypatch.setattr(live_state, "psutil", fake)
+    monkeypatch.setattr("core.api.psutil", fake)
+    monkeypatch.setattr("core.api.subprocess.Popen", lambda args: up.append(args))
+    monkeypatch.setattr("core.api.os.startfile", lambda t: up.append(t), raising=False)
+    monkeypatch.setattr("core.api.pyautogui.hotkey", lambda *k: None)
+    monkeypatch.setattr("core.api.time.sleep", lambda _s: None)
+    api = Api.__new__(Api)
+    api._BROWSER_APP_NAMES = set()
+    api.last_result_text = ""
+    api._resolve_app_exe = lambda _n: exe
+    api._focus_hwnd = lambda h: (True, "")
+    api.start_apps = sa.StartAppsCache(loader=lambda: [entry] if entry else [])
+    quiet = SimpleNamespace(add_action=lambda *a, **k: None, record=lambda *a, **k: None)
+    api.__dict__.update(memory=quiet, live=SimpleNamespace(snapshot={}),
+                        tools=ToolRegistry(db_path=str(tmp_path / "t.db")))
+    return api, Executor(api).run("open_app", given), up
+
+
+CALC_ID = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+
+
+@pytest.mark.parametrize("given, entry, process, window, exe", [
+    ("calc", ("Calculator", CALC_ID), "CalculatorApp.exe", "Calculator", None),
+    (CALC_ID, ("Calculator", CALC_ID), "CalculatorApp.exe", "Calculator", None),
+    ("obsid", ("Obsidian", "md.obsidian"), "Obsidian.exe", "Vault", None),
+    ("pbrush", None, "mspaint.exe", "Untitled - Paint", "C:\\Windows\\mspaint.exe"),
+])
+def test_open_app_is_verified_by_the_app_it_opened(monkeypatch, tmp_path, given, entry, process, window, exe):
+    """The name given ("calc") is not the process or title of the app it opens."""
+    api, res, launches = _open_by_name(monkeypatch, tmp_path, given, entry, process,
+                                       window, exe)
+    assert res.success and res.verified is True and len(launches) == 1
+    assert api._foreground_process_matches(given) and api.switch_to_app(given)
+    assert api._act_open_app(given) and len(launches) == 1      # already open: not started again
+
+
+def test_open_app_still_fails_when_the_opened_app_has_no_window(monkeypatch, tmp_path):
+    api, res, _up = _open_by_name(monkeypatch, tmp_path, "calc", ("Calculator", CALC_ID),
+                                  "SomethingElse.exe", "Other")
+    assert not res.success and not getattr(api, "_opened_names", None)
+
+
 # Title: an open_app name with nothing to launch, through the Start-menu fallback (keys recorded)
 def _start_menu_fallback(monkeypatch, name):
     from core import start_apps as sa

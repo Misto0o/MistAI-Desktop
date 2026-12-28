@@ -430,7 +430,7 @@ def settle_after(api, action, param, spec, cap):
         time.sleep(cap)
         return
     if action in ("open_app", "switch_app"):
-        app = str(param or "").lower().strip()
+        app = events.opened_app_name(api, param)
         expect = events.foreground_is(lambda hwnd: api._window_belongs_to(hwnd, app))
         label = "window+quiet"
     elif action in BROWSER_NAVIGATION:

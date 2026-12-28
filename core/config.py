@@ -1793,19 +1793,91 @@ def scrub_outbound(text):
 # What Mist is about to send, type into a web page or chat, or put in an
 # address (core/authority.py asks first). The scrub's shapes, plus a named
 # secret with its value ("password: x1y2z3", API_TOKEN=...) and Mist's own
-# keys. A bare password has no shape and is not found.
+# keys. Web-encoded text is read decoded too. A bare password has no shape and
+# is not found.
 
 _NAMED_SECRET_RX = re.compile(
     r"(?:password|passwd|passcode|pwd|secret|token|(?:api|access|private)[ _-]?key)[\w-]*[\"']?"
     r"\s*(?:=|:|\bis\b)\s*[\"']?(?=[^\s\"',;&]*\d)([^\s\"',;&]{6,})", re.I)
 
 
+_DIGIT_RUN_RX = re.compile(r"\d(?:[ -]?\d){12,}")
+_ENCODED_QUERY_RX = re.compile(r"://|\?[\w.-]+=")
+_PASSWORD_NAME_RX = re.compile(r"passw|passcode|pwd", re.I)
+
+
+# Title: the card numbers in a text, also with other digits next to them
+def _card_numbers(text):
+    """scrub_outbound's card test on each run of digits, and on the neighbouring
+    groups of 3+ digits in it, so a date or code after the number does not
+    hide it."""
+    def is_card(digits):
+        return (13 <= len(digits) <= 19 and bool(_CARD_PREFIX_RX.match(digits))
+                and luhn_ok(digits))
+
+    found = []
+    for run in _DIGIT_RUN_RX.finditer(text):
+        whole = run.group(0)
+        if is_card(re.sub(r"[ -]", "", whole)):
+            found.append(whole)
+            continue
+        groups = list(re.finditer(r"\d+", whole))
+        for i, first in enumerate(groups):
+            digits = ""
+            for g in groups[i:]:
+                digits += g.group(0)
+                if len(g.group(0)) < 3 or len(digits) > 19:
+                    break
+                if is_card(digits):
+                    found.append(whole[first.start():g.end()])
+                    break
+    return found
+
+
+# Title: a text as written, and as the site or program at the other end reads it
+def _outgoing_views(text, address):
+    decode = (urllib.parse.unquote_plus if address or _ENCODED_QUERY_RX.search(text)
+              else urllib.parse.unquote)
+    plain = text
+    for _ in range(3):                       # encoded twice is still readable
+        plain = decode(plain)
+    return dict.fromkeys((text, unicodedata.normalize("NFKC", plain)))
+
+
 # Title: the secrets in a text about to leave this PC
 def outgoing_secrets(text, named=True):
     """[(kind, value)] for the gate only: the values are never logged or
-    shown. named=False leaves out the "password: ..." shape (web addresses
-    carry harmless token=... parts)."""
+    shown. named=False: the text is a web address, where a harmless token=...
+    part is not a secret; the values in its query are read like any text, and
+    a password=... part counts."""
     text = str(text or "")
+    found = []
+    for view in _outgoing_views(text, not named):
+        found += _secrets_in(view, named)
+    if not named:
+        try:
+            query = urllib.parse.parse_qsl(urllib.parse.urlsplit(text).query)
+        except ValueError:
+            query = []
+        for name, value in query:
+            said = f"password: {value}" if _PASSWORD_NAME_RX.search(name) else value
+            found += [("password", m.group(1)) for m in _NAMED_SECRET_RX.finditer(said)]
+    return list(dict.fromkeys(found))
+
+
+# Title: a text with its secrets replaced, for a question that shows it
+def hide_outgoing_secrets(text):
+    text = str(text or "")
+    for _kind, value in outgoing_secrets(text):
+        text = text.replace(value, "[hidden]")
+    if outgoing_secrets(text):               # written encoded: hide the whole word
+        text = re.sub(r"\S+", lambda m: "[hidden]" if outgoing_secrets(m.group(0))
+                      else m.group(0), text)
+    return "[hidden]" if outgoing_secrets(text) else text
+
+
+# Title: the secrets in one reading of a text
+def _secrets_in(text, named):
     found = []
 
     def take(kind, value):
@@ -1814,9 +1886,8 @@ def outgoing_secrets(text, named=True):
 
     for kind, rx in _SCRUB_PATTERNS:
         text = rx.sub(lambda m, k=kind: take(k, m.group(0)), text)
-    for m in _CARD_RX.finditer(text):
-        if scrub_outbound(m.group(0))[1]:
-            take("card", m.group(0))
+    for number in _card_numbers(text):
+        take("card", number)
     if named:
         for m in _NAMED_SECRET_RX.finditer(text):
             take("password", m.group(1))

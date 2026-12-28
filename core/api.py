@@ -146,7 +146,8 @@ from .browser_session import NAV_TIMEOUT_MS
 from . import browser_signins
 from .click_handler import CoordinateValidator, ImprovedClickHandler, EnhancedUIANavigator
 from . import planner as conversation, workspace as file_search, live_state as clip
-from .live_state import EventBus, LiveStateTracker, window_belongs_to, FileWatcher, StateWatcher
+from .live_state import (EventBus, LiveStateTracker, window_belongs_to, FileWatcher, StateWatcher,
+                         opened_app_name)
 from .executor import Executor
 from . import greeting
 from . import stt
@@ -4239,6 +4240,32 @@ class InitiativeActionsMixin:
         return conversation._llm(self, prompt, self.current_model(), timeout=timeout,
                                  label=label, system=system)
 
+    # Title: the gate's secret check for text that leaves without an agent step
+    def _secret_may_leave(self, action, text, input_mode):
+        """True when nothing in ``text`` looks secret (authority SECRETS IN
+        OUTGOING TEXT) or the user says yes; unclear twice, no answer, a stop
+        or an unattended run is a no. Logs labels only."""
+        from types import SimpleNamespace
+
+        from . import authority
+        from .agent import CONFIRM_RETRY_QUESTION
+
+        kinds = authority.outgoing_secret_kinds(SimpleNamespace(api=self), action, text)
+        if not kinds:
+            return True
+        print("[Confirm] asked: reason=secret_outgoing decision=floor")
+        if config.unattended_mode():
+            print("[Confirm] answer=no (unattended)")
+            return False
+        verdict = "unclear"
+        for question in (authority.secret_question(action, text, kinds), CONFIRM_RETRY_QUESTION):
+            answer, source = self.ask_confirmation(question, input_mode)
+            verdict = "no" if answer is None else config.strict_confirmation(answer)
+            print(f"[Confirm] answer={verdict} ({source})")     # never the words
+            if verdict != "unclear":
+                break
+        return verdict == "yes"
+
     # Start background research on `topic`; the chat-style reply dict
     def start_research(self, topic, message="", input_mode="text"):
         topic = research.clean_topic(topic)
@@ -4249,6 +4276,8 @@ class InitiativeActionsMixin:
         elif running is not None:
             reply, ok = (f"A background job is already running ({running['title']}). "
                          "Say stop to cancel it, then ask again."), False
+        elif not self._secret_may_leave("research", topic, input_mode):
+            reply, ok = "Okay, I didn't start that research.", False
         else:
             manager = self._headless_browser()
 
@@ -7961,7 +7990,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             elif action == "switch_app":
                 # The app the model wants input to go to, even if the switch
                 # fails -- type_text/keys then warn instead of a silent ok.
-                self._last_opened_app = param.lower().strip()
+                self._last_opened_app = opened_app_name(self, param)
                 return self._with_app_note(param, self.switch_to_app(param))
             elif action == "uia_find_input":
                 return self._act_uia_find_input(param)
@@ -8306,7 +8335,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         Shared by _act_open_app (decides whether to relaunch) and by
         verify._app_visible (decides whether open_app actually worked), so
         the handler and the verifier can't disagree about the same fact."""
-        app_lower = app_name.lower().strip()
+        app_lower = opened_app_name(self, app_name)
         if not self.is_app_running(app_lower):
             return "not_running", ""
         try:
@@ -8334,7 +8363,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             import win32gui
 
             return self._window_belongs_to(
-                win32gui.GetForegroundWindow(), str(app_name or "").lower().strip()
+                win32gui.GetForegroundWindow(), opened_app_name(self, app_name)
             )
         except Exception:
             return False
@@ -8392,7 +8421,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         """Switch to an app by matching its actual PROCESS identity, not
         window-title text. Returns True only if a real match was found and
         focus was verified afterward -- never lies about success."""
-        app_lower = str(app_name or "").lower().strip()
+        app_lower = opened_app_name(self, app_name)
         if len(self._normalize_app_name(app_lower)) < 2:
             print("[SwitchApp] Refusing an empty or one-character app target")
             self.last_result_text = "switch_app needs a specific app name."
@@ -8469,7 +8498,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     
 
     def _act_open_app(self, param):
-        app_lower = str(param or "").lower().strip()
+        app_lower = opened_app_name(self, param)
         if len(self._normalize_app_name(app_lower)) < 2:
             self.last_result_text = "open_app needs a specific app name."
             return False
@@ -8528,6 +8557,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 return self._open_start_app(param, candidates, times, route, started)
 
         route = "path" if exe_path else "start-menu"
+        if exe_path:
+            # App Paths may name another program than the one asked for
+            # (pbrush.exe is mspaint.exe): its window is the one to wait for.
+            program = os.path.basename(exe_path.strip().strip('"')).lower()
+            if program and not process_matches(app_lower, program):
+                app_lower = os.path.splitext(program)[0]
 
         # Start-menu typing is the last resort: only when there was nothing
         # to launch by path or Start-apps ID and no window has appeared. A
@@ -8575,7 +8610,11 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
     def _finish_open(self, param, app_lower, times, how=""):
         """A window appeared: focus and maximize it, set the input target and
-        the result text."""
+        the result text. ``app_lower``: the app whose window it is, which the
+        given name stands for from now on (live_state.opened_app_name)."""
+        given = str(param or "").lower().strip()
+        if given != app_lower:
+            self.__dict__.setdefault("_opened_names", {})[given] = app_lower
         t = time.perf_counter()
         self.switch_to_app(app_lower)
         time.sleep(0.4)

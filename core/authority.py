@@ -31,10 +31,12 @@ import os
 from dataclasses import dataclass, field
 
 from . import guard
-from .config import outgoing_secrets, send_is_grounded, set_confirm_card
+from . import live_state
+from .config import (hide_outgoing_secrets, outgoing_secrets, send_is_grounded,
+                     set_confirm_card)
 from .tools import (FILE_WRITE_ACTIONS, OPEN_PAGE_ACTIONS, command_is_mutating,
                     command_start_folder, command_timeout, is_active_page, is_send_chord,
-                    local_file_path, reason_id, reason_tier, write_verdict)
+                    local_file_path, normalize_chord, reason_id, reason_tier, write_verdict)
 
 
 # ============================================================
@@ -285,47 +287,102 @@ def outside_page(host, action, param):
 # ============================================================
 # SECRETS IN OUTGOING TEXT
 # ============================================================
-# Text that leaves this PC (a message, a web form, a search or address,
-# typing into a browser, chat, mail or terminal window) and holds what looks
-# like a password, key or card number always asks, in every sending mode. The
-# question names the kind only; the value is never shown, spoken or logged.
+# Text that leaves this PC and holds what looks like a password, key or card
+# number always asks, in every sending mode and also when the user gave the
+# value themselves. This is the one check for every way out. An action is
+# checked unless _STAYS_HERE lists it, so a new action is covered from the
+# start. The question names the kind only; the value is never shown, spoken
+# or logged.
 
 _SECRET_WORDS = {"private_key": "a private key", "card": "a card number",
                  "password": "a password or key"}
-_ADDRESS_ACTIONS = frozenset({"browser_navigate", "browser_open", "browser_search", "open_url"})
+_ADDRESS_ACTIONS = frozenset({"browser_navigate", "browser_open", "open_url"})
+_SEARCH_ACTIONS = frozenset({"browser_search", "resolve_video"})
+# The parameter is used on this PC only: a file, a window or control to find,
+# Mist's own memory, the clipboard (pasting it is checked).
+_STAYS_HERE = frozenset({
+    "write_file", "patch_json", "patch_file", "save_file_as", "inspect_file", "find_file",
+    "move_files", "copy_files", "organize_desktop", "open_project_in_vscode",
+    "screenshot", "mss_screenshot", "remember", "recall", "remind_me", "routine",
+    "set_clipboard", "switch_app", "window_activate", "window_close", "window_maximize",
+    "window_minimize", "uia_click", "ui_elements", "uia_find_input", "click_on_text",
+    "click_nth", "click_coords", "browser_click", "browser_elements", "browser_get_text",
+    "describe_action", "ask_user", "done"})
+_KEY_PRESSES = frozenset({"hotkey", "press_key", "browser_press_key"})
+_PASTE_CHORDS = frozenset({"ctrl+v", "ctrl+shift+v", "shift+insert", "ctrl+alt+v",
+                           "ctrl+shift+alt+v"})
+
+
+# Title: whether typing stays in an app on this PC (Notepad and the like)
+def _typing_stays_here(host):
+    safe = getattr(host.api, "enter_target_is_safe", None)
+    return bool(callable(safe) and safe())
 
 
 # Title: the kinds of secret a step would send out
-def outgoing_secret_kinds(host, action, param, request=""):
-    """[] when nothing leaves or nothing looks secret. What the user said
-    themselves is theirs to type or look up; a message still asks."""
-    text, named, own_words = str(param or ""), True, str(request or "")
-    if action == "quick_message":
-        text, own_words = text.split("|", 2)[-1], ""
+def outgoing_secret_kinds(host, action, param):
+    """[] when nothing leaves or nothing looks secret; ["unread"] for a paste
+    whose clipboard could not be read."""
+    if action in _STAYS_HERE:
+        return []
+    text = str(param or "")
+    if action in _KEY_PRESSES:
+        if normalize_chord(text) not in _PASTE_CHORDS:
+            return []
+        if action != "browser_press_key" and _typing_stays_here(host):
+            return []
+        text = live_state.read_text()
+        if text is None:
+            return ["unread"]
     elif action == "browser_fill":
         text = text.split("|", 1)[-1]
-    elif action in _ADDRESS_ACTIONS:
-        named = False
-    elif action in ("type_text", "type_search"):
-        safe = getattr(host.api, "enter_target_is_safe", None)
-        if not outgoing_secrets(text) or (callable(safe) and safe()):
-            return []                      # Notepad and the like: it stays here
-    else:
+    kinds = sorted({kind for kind, _value in outgoing_secrets(
+        text, named=action not in _ADDRESS_ACTIONS)})
+    if kinds and action in ("type_text", "type_search") and _typing_stays_here(host):
         return []
-    return sorted({kind for kind, value in outgoing_secrets(text, named)
-                   if value not in own_words})
+    return kinds
 
 
 # Title: the question for them
 def secret_question(action, param, kinds):
+    where = ("a web address or search" if action in _ADDRESS_ACTIONS | _SEARCH_ACTIONS
+             else "web searches" if action == "research"
+             else "a web page" if action in ("browser_fill", "browser_press_key")
+             else "a command" if action == "run_command"
+             else "the window in front" if action in ("type_text", "type_search", "hotkey",
+                                                      "press_key")
+             else "something outside MistAI")
+    if kinds == ["unread"]:
+        return ("The clipboard could not be checked for passwords and card numbers. "
+                f"Paste it into {where} anyway?")
     what = " and ".join(dict.fromkeys(_SECRET_WORDS.get(k, "an access key") for k in kinds))
     if action == "quick_message":
         parts = [p.strip() for p in str(param).split("|", 2)]
         to = f" to {parts[1]} on {parts[0]}" if len(parts) == 3 else ""
+        to = "" if outgoing_secrets(to) else to
         return f"The message{to} looks like it contains {what}. Send it anyway?"
-    where = ("a web address or search" if action in _ADDRESS_ACTIONS
-             else "a web page" if action == "browser_fill" else "the window in front")
     return f"This would put what looks like {what} into {where}. Proceed?"
+
+
+# Title: the question for a command that holds one: the usual one, value hidden
+def _secret_command_verdict(ctx, host, kinds):
+    """The command stays readable (what it does, its folder, the guard's own
+    warning), so the yes is for the command and not only for the secret."""
+    action, shown = ctx.action, hide_outgoing_secrets(ctx.param)
+    warning = secret_question(action, shown, kinds).replace(" Proceed?", "")
+    guard_reason = ""
+    held = guard.preview(host.api, action, ctx.param)
+    if held.verdict == "confirm" and held.question:
+        own = held.warning or f"Warning: this would {held.what}."
+        warning = f"{hide_outgoing_secrets(own)} {warning}"
+        guard_reason = held.reason
+    question = f"{warning}\n{host._confirmation_question(action, shown, request=ctx.request)}"
+    card_of = getattr(host, "_confirmation_card", None)
+    card = card_of(action, shown, request=ctx.request) if callable(card_of) else None
+    if card:
+        card["warning"] = f"{warning} {card['warning']}".strip()
+    return Verdict(tier=reason_tier("secret_outgoing"), reason_id="secret_outgoing",
+                   ask_now=True, question=question, guard_reason=guard_reason, card=card)
 
 
 # ============================================================
@@ -345,9 +402,11 @@ def decide(ctx, host):
     if page:
         return Verdict(tier=reason_tier("open_outside_page"), reason_id="open_outside_page",
                        ask_now=True, question=host._open_page_question(page))
-    secrets = outgoing_secret_kinds(host, action, param, ctx.request)
+    secrets = outgoing_secret_kinds(host, action, param)
     if secrets:
         print(f"  [Confirm] asking (secret in outgoing text: {', '.join(secrets)})")
+        if action == "run_command":
+            return _secret_command_verdict(ctx, host, secrets)
         return Verdict(tier=reason_tier("secret_outgoing"), reason_id="secret_outgoing",
                        ask_now=True, question=secret_question(action, param, secrets),
                        deferred_hook=(host._send_name_state(param, ctx.input_mode, ctx.on_step,
