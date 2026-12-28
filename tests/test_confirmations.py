@@ -5083,7 +5083,8 @@ GM_ROWS = {
     "cmd_read_clean": dict(steps=[("run_command", "Get-Content notes.txt")]),
     "cmd_read_flagged": dict(steps=[("run_command", "Get-Content notes.txt")], flagged=True),
     "cmd_plain_flagged": dict(steps=[("run_command", "Get-ChildItem")], flagged=True),
-    "cmd_not_allowlisted": dict(steps=[("run_command", "Start-Process notepad")]),
+    # sent back once for open_app (OPEN_ROUTE_NOTE); sent again it asks as recorded
+    "cmd_not_allowlisted": dict(steps=[("run_command", "Start-Process notepad")] * 2),
     "cmd_not_allowlisted_flagged": dict(steps=[("run_command", "Start-Process notepad")],
                                         flagged=True),
     "cmd_in_missing": dict(steps=[("run_command",
@@ -6312,6 +6313,46 @@ def test_only_a_plain_read_of_one_file_is_sent_back(command, reads):
     from core.tools import command_reads_one_file
 
     assert command_reads_one_file(command) is reads
+
+
+@pytest.mark.parametrize("command,starts", [
+    ("Start-Process notepad", True), ("start obsidian.exe", True), ("saps 'Paint 3D';", True),
+    ('Start-Process -FilePath "notepad++" -ErrorAction SilentlyContinue', True),
+    ("Start-Process notepad C:\\a.txt", False), ("Start-Process notepad -ArgumentList x", False),
+    ("Start-Process notepad -Verb RunAs", False), ("Start-Process notepad; calc", False),
+    ("Start-Process notepad | Out-Null", False), ("Start-Process notepad\nRemove-Item x", False),
+    ("Start-Process C:\\a\\x.exe", False), ("Start-Process x.bat", False),
+    ("Start-Process report.docx", False), ("Start-Process https://a.com", False),
+    ("Start-Process ms-settings:", False), ("Start-Process $env:X", False),
+    ("Start-Process $(calc)", False), ("Start-Process", False), ("notepad", False), ("", False),
+])
+def test_only_a_plain_start_of_one_app_is_sent_back(command, starts):
+    from core.tools import command_starts_one_app
+
+    assert command_starts_one_app(command) is starts
+
+
+def test_starting_an_app_goes_to_open_app_without_a_question(monkeypatch, nf_desktop, capsys):
+    cmd = {"action": "run_command", "parameter": "Start-Process marblewood -ErrorAction Stop"}
+    opened = {"action": "open_app", "parameter": "marblewood"}
+    rec = _nf_run(monkeypatch, nf_desktop, [cmd, opened], ["Open marblewood"], read=False)
+    assert rec.asked == [] and rec.calls == [("open_app", "marblewood")]
+    out = capsys.readouterr().out
+    assert "[OpenRoute]" in out and "marblewood" not in out.split("[OpenRoute]")[1].splitlines()[0]
+
+
+def test_the_open_app_note_never_replaces_the_command_question(monkeypatch, nf_desktop):
+    cmd = {"action": "run_command", "parameter": "Start-Process marblewood"}
+    opened = {"action": "open_app", "parameter": "marblewood"}
+    # Sent again, after open_app was tried, or with outside text: it asks, and a no runs nothing.
+    for steps, read in (([cmd, cmd], False), ([opened, cmd], False), ([cmd], True)):
+        rec = _nf_run(monkeypatch, nf_desktop, steps, ["Open marblewood"], read=read)
+        assert len(rec.asked) == 1 and _nf_ran(rec, "run_command") == [], (steps, read)
+    # More than a plain start is asked at once.
+    rec = _nf_run(monkeypatch, nf_desktop, [
+        {"action": "run_command", "parameter": "Start-Process marblewood -Verb RunAs"}],
+        ["Open marblewood"], read=False)
+    assert len(rec.asked) == 1 and rec.calls == []
 
 
 def test_open_it_uses_the_page_rule_and_never_skips_it(monkeypatch, nf_desktop, capsys):

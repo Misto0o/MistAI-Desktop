@@ -960,6 +960,9 @@ page still asks. A run_command that only writes its own text to a file
 (`tools.command_writes_text_file`) goes back once per phase (`WRITE_ROUTE_NOTE`, `[WriteRoute]`),
 then asks as before; one that only reads one file goes back once for inspect_file when it would
 ask in a task with no outside text (`command_reads_one_file`, `READ_ROUTE_NOTE`). One that only
+starts one app by name (`command_starts_one_app`: no path, arguments or other switches) goes back
+once for open_app in a task with no outside text, unless open_app was already tried
+(`OPEN_ROUTE_NOTE`, `[OpenRoute]`); sent again it asks as before. One that only
 opens one local page open_url accepts is run as open_url (`command_opened_page`,
 `AgentLoop._page_opened_by`, `[FileRoute]`), so the clean-page rule decides. write_file creates
 new files exclusively (one that just appeared is never replaced) and reports lines and bytes.

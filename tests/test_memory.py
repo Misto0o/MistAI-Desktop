@@ -583,6 +583,24 @@ def test_memory_database_target_is_usable_without_a_parent_directory():
         memory.conn.close()
 
 
+def test_a_stored_open_failure_never_stops_a_new_try_and_a_success_clears_it():
+    """2026-12-27: two wrongly recorded failures told the model to report the
+    failure without trying, so no success could ever correct them."""
+    memory = TaskMemory(":memory:")
+    try:
+        for _ in range(2):
+            memory.record("open_app", "Marblewood", False)
+
+        hint, = memory.get_hints_for_task("Open marblewood")
+        assert "call open_app once" in hint
+        assert "report this directly" not in hint and "Don't re-investigate" not in hint
+
+        memory.record("open_app", "Marblewood", True)
+        assert memory.get_hints_for_task("Open marblewood") == []
+    finally:
+        memory.conn.close()
+
+
 def test_task_memory_matches_signature_keys_as_words_not_substrings():
     memory = TaskMemory(":memory:")
     try:

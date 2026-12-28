@@ -877,10 +877,11 @@ def command_writes_text_file(param):
 # ============================================================
 # COMMANDS THAT ONLY OPEN A PAGE OR READ A FILE
 # ============================================================
-# A run_command that is nothing but one open verb and one local page, or one
-# file read. The loop runs the first as open_url (same effect; its rule asks
-# for a page with outside text) and sends the second back once for
-# inspect_file. One statement, one path; anything more asks as a command.
+# A run_command that is nothing but one open verb and one local page, one
+# file read, or one app started by name. The loop runs the first as open_url
+# (same effect; its rule asks for a page with outside text) and sends the
+# others back once for inspect_file / open_app. One statement, one path or
+# name; anything more asks as a command.
 _ONE_PATH = r"""(?:'(?P<a>[^'\r\n]+)'|"(?P<b>[^"\r\n]+)"|(?P<c>[^\s'"|;&<>(),]+))"""
 _OPENS_PAGE_RX = re.compile(
     r"\s*(?:(?:start-process|start|saps|invoke-item|ii|explorer(?:\.exe)?)\s+"
@@ -915,6 +916,22 @@ def command_opened_page(param, resolve=None):
 # Title: whether a command does nothing but read one file
 def command_reads_one_file(param):
     return bool(_READS_FILE_RX.fullmatch(str(command_timeout(param)[1] or "")))
+
+
+# An app's name: no path, address, variable or wildcard, and no file type
+# other than .exe (a document or script is not an app).
+_APP_NAME_RX = re.compile(r"[^\W_][\w +&-]*(?:\.exe)?", re.I)
+_STARTS_APP_RX = re.compile(
+    r"\s*(?:start-process|start|saps)\s+(?:-filepath\s+)?" + _ONE_PATH
+    + r"(?:\s+-(?:erroraction|ea)\s+\w+)*\s*;?\s*", re.I)
+
+
+# Title: whether a command does nothing but start one app by its name
+def command_starts_one_app(param):
+    """False with arguments, a path, elevation (-Verb) or any other switch:
+    open_app can't do those, so the command keeps its question."""
+    m = _STARTS_APP_RX.fullmatch(str(command_timeout(param)[1] or ""))
+    return bool(m and _APP_NAME_RX.fullmatch((m["a"] or m["b"] or m["c"]).strip()))
 
 
 # ============================================================

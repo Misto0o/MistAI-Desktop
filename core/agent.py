@@ -81,7 +81,7 @@ from .tools import (CLICK_FAMILY, FILE_WRITE_ACTIONS, READ_RESULT_CHARS, RUN_COM
                     SPECS, WRITE_PROBLEM_TEXT, action_entry, action_menu, arg_problem,
                     command_is_mutating, command_opens_something, command_read_only_tier,
                     command_needs_question, command_opened_page, command_reads_one_file,
-                    command_writes_text_file, user_asked_new_file,
+                    command_starts_one_app, command_writes_text_file, user_asked_new_file,
                     command_timeout, describe_command, is_send_chord, local_file_path,
                     normalize_chord, reason_id, reason_tier, step_input,
                     write_target, write_verdict)
@@ -690,6 +690,13 @@ WRITE_ROUTE_NOTE = (
 READ_ROUTE_NOTE = (
     "NOT RUN: this command only reads one file. Use inspect_file with its full path instead "
     "(a placeholder such as {desktop}\\notes.txt works). If inspect_file cannot do it, send "
+    "the same command again.")
+
+# Likewise for one that only starts an app by name, once per phase and only
+# before open_app was tried.
+OPEN_ROUTE_NOTE = (
+    "NOT RUN: this command only starts an app. Use open_app with the app's name instead: it "
+    "needs no confirmation and checks that the window appeared. If open_app cannot do it, send "
     "the same command again.")
 
 
@@ -3052,6 +3059,7 @@ class AgentLoop:
         declined_questions = []   # ask_user questions the user said no to
         write_route_noted = False  # WRITE_ROUTE_NOTE given once
         read_route_noted = False   # READ_ROUTE_NOTE given once
+        open_route_noted = False   # OPEN_ROUTE_NOTE given once, or open_app already tried
         url_warned = set()        # URL CHECK: unverified addresses already flagged once
         cycle_guard = CycleGuard()
         scrub_cache = {}  # text -> scrubbed text, so each text is scanned and logged once
@@ -3722,6 +3730,16 @@ class AgentLoop:
                       "sent back once for inspect_file")
                 history.append({"role": "assistant", "content": json.dumps(cmd)})
                 history.append({"role": "user", "content": f"[OBSERVATION] {READ_ROUTE_NOTE}"})
+                continue
+            if (action == "run_command" and not open_route_noted
+                    and command_starts_one_app(param) and not task_untrusted(self.api)):
+                # Nothing runs here. As above: a task with outside text keeps
+                # the question, and so does the command when it is sent again.
+                open_route_noted = True
+                print("  [OpenRoute] a command that only starts an app -- "
+                      "sent back once for open_app")
+                history.append({"role": "assistant", "content": json.dumps(cmd)})
+                history.append({"role": "user", "content": f"[OBSERVATION] {OPEN_ROUTE_NOTE}"})
                 continue
             # The user is using what this step needs: wait before asking
             # anything about it (checked once more right before it runs).
@@ -4421,6 +4439,8 @@ class AgentLoop:
                 and getattr(res, "confidence", 1.0) < Executor.CONFIDENCE_THRESHOLD
             ):
                 unconfirmed_click = executed_action
+            if action == "open_app":
+                open_route_noted = True
             # Its effect (even a failed one's partial effect) is unknown until a
             # read-only command or file read runs after it.
             if executed_action == "run_command" and command_is_mutating(executed_param):

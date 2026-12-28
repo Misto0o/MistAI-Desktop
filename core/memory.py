@@ -1382,11 +1382,12 @@ class TaskMemory:
                 continue
 
             if category == "open_app" and fc > 0 and sc == 0:
+                # Never "don't try": a stored failure can be wrong or out of
+                # date, and without a new try no success could ever clear it.
                 hints.append(
-                    f"- You've tried to open something matching '{key}' before and it "
-                    f"FAILED every time ({note or 'not found on this system'}). "
-                    f"Don't re-investigate from scratch -- report this directly unless "
-                    f"the user gives new information."
+                    f"- Opening '{key}' FAILED every time ({note or 'not found on this system'})"
+                    f", but that may be out of date: to open it, call open_app once. If it "
+                    f"fails again, report that; don't investigate."
                 )
             elif category == "messaging" and sc > 0:
                 hints.append(
