@@ -63,6 +63,11 @@ from core.config import (  # noqa: E402
     VERSION, configure_comtypes_cache, enable_crash_log, get_resource_path, setup_tesseract,
 )
 
+try:
+    import core.phone_link as phone_link  # noqa: E402  (private: not in git or the EXE)
+except ModuleNotFoundError:
+    phone_link = None
+
 
 def main():
     # A native crash leaves every thread's stack in ~/MistAI/crash.log, next to
@@ -121,12 +126,19 @@ def main():
     # Reminders with a due time (remind_me): a daemon checker fires them and,
     # once the page loads, shows the ones missed while Mist was closed.
     api.start_reminder_checker(window)
+    # Optional private module: most copies of MistAI do not have it.
+    phone = phone_link.start() if phone_link is not None else None
     def _cleanup():
         # Signal all background loops to stop before interpreter teardown.
         # The background job first: cancel it, then close its headless browser
         # and temp profile.
         try:
             api.stop_job_runner()
+        except Exception:
+            pass
+        try:
+            if phone is not None:
+                phone.stop()             # frees the place for the other laptop
         except Exception:
             pass
         try:

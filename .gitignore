@@ -49,6 +49,10 @@ MistAI_STTModel/
 handtracking/
 node_modules/
 
+# Private optional module and its tests (assistant.py starts without them)
+core/phone_link.py
+tests/test_phone_link.py
+
 # tools/live_checks.py personal settings (contact names)
 tools/live_checks.local.json
 plan.md

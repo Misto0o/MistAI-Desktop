@@ -125,6 +125,7 @@ a = Analysis(
         # stands in for it, so it is never bundled.
         'av',
         'hf_xet',   # model downloads only; the model ships with the app
+        'core.phone_link',   # private, optional: never in a build
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
