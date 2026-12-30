@@ -2983,6 +2983,25 @@ def unattended_mode():
     return os.environ.get(UNATTENDED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+# ask_mistai's input_mode for a task whose user is not at this PC: nobody can
+# answer here, so every question it asks gets no answer (never a yes) and
+# remembered approvals don't count (core/api.py AWAY TASKS).
+AWAY_MODE = "away"
+
+
+def away_task(api):
+    """An away task holds the run gate now (_task_input_mode outlives its task)."""
+    lock = getattr(api, "_agent_lock", None)
+    return (getattr(api, "_task_input_mode", None) == AWAY_MODE
+            and lock is not None and lock.locked())
+
+
+def away_no_answer(api):
+    """Counts a question an away task asked."""
+    api._away_unanswered = getattr(api, "_away_unanswered", 0) + 1
+    print("[Confirm] no answer: the user is away")
+
+
 def extra_protected_paths():
     """MISTAI_PROTECTED_PATHS entries (";"-separated), expanded."""
     raw = os.environ.get(PROTECTED_PATHS_ENV, "")

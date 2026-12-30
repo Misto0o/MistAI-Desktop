@@ -5099,6 +5099,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     def _reply_speaks(self, input_mode):
         if input_mode == "voice":
             return True
+        if input_mode == config.AWAY_MODE:
+            return False                        # not read out to whoever is there
         try:
             return str(self.memory.get_profile(self.SPEAK_TYPED_KEY, "0")) == "1"
         except Exception:
@@ -7262,6 +7264,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         return bool(h)
 
     def is_send_approved(self, app, recipient):
+        if config.away_task(self):
+            return False                        # asked instead, so not sent
         h = self._approval_id(app, recipient)
         try:
             return bool(h) and self.memory.get_profile(APPROVED_PREFIX + h, None) is not None
@@ -7333,6 +7337,15 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return {"success": False, "ignored": True}
         return {"success": True}
 
+    # ------------------------------------------------------------
+    # AWAY TASKS
+    # ------------------------------------------------------------
+    # A task run with input_mode config.AWAY_MODE: its user is not at this PC.
+    # Every yes/no and ask_user question it asks is answered "nothing came" at
+    # once, which every caller already treats as not approved. Nothing is shown
+    # or spoken, so nobody else here can say yes for them. _away_unanswered
+    # counts the questions (config away_task, away_no_answer).
+
     CONFIRM_LISTEN_TIMEOUT = 10
     CONFIRM_TEXT_TIMEOUT = 60
 
@@ -7344,7 +7357,11 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         "button", "typed" or "voice"; answer None when nothing came. A stop
         request wakes it (stop_current_task). Never logs the question.
         offer_remember: also show "Always for this person" (its click answers
-        "remember" from the button)."""
+        "remember" from the button). An away task gets no answer (AWAY TASKS)."""
+        if input_mode == config.AWAY_MODE or config.away_task(self):
+            take_confirm_card(self, question)
+            config.away_no_answer(self)
+            return None, "typed"
         nonce = secrets.token_hex(16)           # this prompt's id: only its page answer counts
         with self._answer_lock:
             self._pending_answer = self._pending_source = None
@@ -7449,6 +7466,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             self._awaiting_text_answer.clear()
 
     def _get_text_answer(self, question, timeout=60):
+        if config.away_task(self):
+            config.away_no_answer(self)
+            return None
         with self._answer_lock:
             self._pending_answer = None
             self._answer_event.clear()
@@ -7792,6 +7812,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     self._agent_generation += 1
                     my_gen = self._agent_generation
                     self._agent_task = message
+                    self._task_input_mode = input_mode   # config.away_task, _say_watch_started
                     self._start_user_words(original_goal, said, resume_rec, continued)
                     self._agent_started_at = time.time()
                     self._reset_narration()
@@ -7832,7 +7853,6 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
             if routine:
                 self._routine_started(routine)
-            self._task_input_mode = input_mode       # _say_watch_started
             if input_mode == "voice" and not resume_rec and task_ack_enabled():
                 self.speak_narration(TASK_ACK_SPEECH, major=True, start=True,
                                      long_task=conversation.expects_long_task(original_goal))

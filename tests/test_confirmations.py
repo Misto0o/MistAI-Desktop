@@ -90,6 +90,7 @@
 #   83. CONFIRMATION CARD (LONG DETAILS)
 #   84. NEW FILES THE USER ASKED FOR, AND LOCAL PAGES
 #   85. SECRETS AND THE RECIPIENT BEFORE A SEND
+#   86. AWAY TASKS
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -7311,3 +7312,74 @@ def test_recalling_a_fact_from_outside_text_flags_the_task():
     assert api._exec_sync("recall", "cat") and not config.task_untrusted(api)
     facts["My dog is called Rex."] = "outside"
     assert api._exec_sync("recall", "dog") and config.task_untrusted(api)
+
+
+# ============================================================
+# AWAY TASKS
+# ============================================================
+# A task whose user is not at this PC (config.AWAY_MODE): every question gets
+# no answer at once, which is never a yes, and nothing is shown or spoken.
+
+def _away_api(running=True):
+    api = _confirmation_buttons_api(listen="yes")
+    api._task_input_mode = config.AWAY_MODE
+    if running:
+        api._agent_lock.acquire()
+    return api
+
+
+@pytest.mark.parametrize("mode", ["away", "text", "voice"])
+def test_an_away_task_gets_no_answer_and_shows_nothing(mode):
+    """Also when a caller inside the task names another input mode."""
+    api = _away_api()
+    api.CONFIRM_TEXT_TIMEOUT = 60                      # it would hang if it waited
+    for offer in (False, True):
+        answer = api.ask_confirmation("Delete it?", mode, offer_remember=offer)
+        assert answer == (None, "typed")
+        assert config.strict_confirmation(answer[0]) != "yes"
+    assert api._get_text_answer("Which file?") is None
+    assert api._away_unanswered == 3
+    assert api.rec == {"js": [], "spoken": [], "listens": [], "window": []}
+
+
+def test_a_yes_sent_during_an_away_question_is_not_taken():
+    api = _away_api()
+    api._confirm_nonce = None
+    api.ask_confirmation("Delete it?", "away")
+    assert api.submit_answer("yes")["success"] is False
+    assert api.submit_answer("yes", "button", "0" * 32)["success"] is False
+
+
+def test_an_away_question_before_the_run_gate_is_not_answered_either():
+    api = _away_api(running=False)                     # _secret_may_leave, no task yet
+    assert api.ask_confirmation("Send it?", "away") == (None, "typed")
+    assert api.rec["js"] == []
+
+
+def test_questions_at_the_pc_are_asked_again_once_the_away_task_ended():
+    api = _away_api()
+    api._agent_lock.release()                          # the mode is still "away"
+    api.ask_confirmation("Delete it?", "text")
+    assert any(js.startswith("showConfirmPrompt(") for js in api.rec["js"])
+
+
+def test_an_away_task_stops_a_plan_that_asks_to_continue():
+    runner = PlanRunner.__new__(PlanRunner)
+    runner.api = _away_api()
+    assert runner._confirm("Continue with the independent phases?", "away") is False
+
+
+def test_a_remembered_approval_does_not_count_in_an_away_task(memory):
+    api = _remembered_approvals_api(memory)
+    api._remember_send_approval("discord", REMEMBERED_APPROVALS_CONTACT)
+    api._agent_lock, api._task_input_mode = threading.Lock(), config.AWAY_MODE
+    assert api.is_send_approved("discord", REMEMBERED_APPROVALS_CONTACT)
+    with api._agent_lock:
+        assert not api.is_send_approved("discord", REMEMBERED_APPROVALS_CONTACT)
+    assert api.is_send_approved("discord", REMEMBERED_APPROVALS_CONTACT)
+
+
+def test_an_away_answer_is_not_read_out():
+    api = Api.__new__(Api)
+    api.memory = SimpleNamespace(get_profile=lambda *_a: "1")      # speak typed answers: on
+    assert api._reply_speaks("text") and not api._reply_speaks(config.AWAY_MODE)

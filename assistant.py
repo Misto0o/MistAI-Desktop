@@ -127,7 +127,7 @@ def main():
     # once the page loads, shows the ones missed while Mist was closed.
     api.start_reminder_checker(window)
     # Optional private module: most copies of MistAI do not have it.
-    phone = phone_link.start() if phone_link is not None else None
+    phone = phone_link.start(api) if phone_link is not None else None
     def _cleanup():
         # Signal all background loops to stop before interpreter teardown.
         # The background job first: cancel it, then close its headless browser
