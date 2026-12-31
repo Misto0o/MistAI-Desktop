@@ -37,6 +37,13 @@ for name in ('config.json', 'model.bin', 'tokenizer.json', 'vocabulary.txt'):
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Speech model file not found: {path}")
     stt_files.append((path, STT_MODEL))
+# "Hey Mist" (core/hey_mist.py): exactly these files, no ready-made wake words.
+for name in ('hey_mist.onnx', 'melspectrogram.onnx', 'embedding_model.onnx', 'silero_vad.onnx',
+             'NOTICE.txt'):
+    path = os.path.join(SPEC_DIR, 'MistAI_WakeModel', name)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Wake word file not found: {path}")
+    stt_files.append((path, 'MistAI_WakeModel'))
 # The voice activity detector that ships inside faster-whisper.
 stt_files += collect_data_files('faster_whisper')
 
@@ -109,6 +116,7 @@ a = Analysis(
         'ctranslate2',
         'tokenizers',
         'onnxruntime',
+        'winsound',
     ] + playwright_hiddenimports,
     hookspath=[],
     hooksconfig={},

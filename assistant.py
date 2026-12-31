@@ -111,6 +111,8 @@ def main():
     # Settings > Voice & Listening "Start listening when MistAI starts" (off
     # by default): runtime listening starts on now; otherwise it starts off.
     api.start_listening_at_launch()
+    # Settings > Speech "Hey Mist" (Beta, off by default).
+    api.start_hey_mist_if_enabled()
     # The Talk shortcut (default Alt+M; Settings can change or turn it off):
     # Windows RegisterHotKey on its own thread; a failure leaves Talk working.
     api.start_talk_shortcut()

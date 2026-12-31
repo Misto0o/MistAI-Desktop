@@ -3474,8 +3474,10 @@ def test_ask_confirmation_sets_and_clears_waiting():
 
 def test_the_loop_and_api_publish_at_their_choke_points():
     src = inspect.getsource(AgentLoop._loop_steps)
-    i = src.index('waiting_scope(self.api, "ask", input_mode, question)')
-    block = src[i:i + 1400]
+    ask = inspect.getsource(AgentLoop._put_question)
+    assert src.count("self._put_question(question, input_mode)") == 2
+    i = ask.index('waiting_scope(self.api, "ask", input_mode, question)')
+    block = ask[i:i + 1400]
     assert "_get_text_answer(question" in block and "_listen_once(" in block
     j = src.index('with signal_scope(self.api, "reading"):   # vision or UIA')
     assert "self._get_screen_context()" in src[j:j + 200]

@@ -1110,6 +1110,15 @@ class TriggerGate:
                 return True
             return False
 
+    def extend(self, kind, at, now):
+        """Combo mode: the half noted at ``at`` waits a whole new window from
+        ``now``. False when it is not the pending half any more."""
+        with self._lock:
+            if self.pending != (kind, at):
+                return False
+            self.pending = (kind, now)
+            return True
+
     def cancel(self, token):
         """A run that was claimed but could not start (a task or a voice turn
         was busy) does not hold the window."""

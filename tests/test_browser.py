@@ -1924,6 +1924,145 @@ def test_refresh_forces_a_seed_and_an_old_seed_has_its_storage_moved_out(tmp_pat
     assert "refreshed (refresh)" in capsys.readouterr().out
 
 
+# A profile last used by a newer Firefox (the .exe's) is set aside, never deleted.
+
+def _used_by(profile, version, build="20261217113456"):
+    profile.mkdir(parents=True, exist_ok=True)
+    (profile / "compatibility.ini").write_text(
+        f"[Compatibility]\nLastVersion={version}_{build}/{build}\nLastOSABI=x\n", encoding="utf-8")
+
+
+def _firefox(tmp_path, version="151.0", build="20260611193205"):
+    d = tmp_path / "firefox"
+    d.mkdir(exist_ok=True)
+    (d / "application.ini").write_text(
+        f"[App]\nName=Firefox\nVersion={version}\nBuildID={build}\n[Gecko]\nMinVersion={version}\n",
+        encoding="utf-8")
+    return str(d / "firefox.exe")
+
+
+@pytest.mark.parametrize("used, build, newer", [
+    ("162.0.1", "20261217113456", True), ("151.0.1", "20260611193205", True),
+    ("151.0", "20260611193206", True),                      # same version, later build
+    ("151.0", "20260611193205", False), ("99.0", "20270101000000", False),
+    ("151.0b9", "20270101000000", False), ("152.0a1", "20260101000000", True),
+    ("junk", "20270101000000", False),                      # unknown: never on a guess
+])
+def test_only_a_newer_firefox_makes_a_profile_unusable(tmp_path, used, build, newer):
+    _used_by(tmp_path / "p", used, build)
+    got = bs.newer_profile_versions(str(tmp_path / "p"), _firefox(tmp_path))
+    assert got == ((used, "151.0") if newer else None)
+
+
+def test_unreadable_versions_never_set_a_profile_aside(tmp_path):
+    exe = _firefox(tmp_path)
+    assert bs.newer_profile_versions(str(tmp_path / "missing"), exe) is None
+    _used_by(tmp_path / "p", "162.0.1")
+    assert bs.newer_profile_versions(str(tmp_path / "p"), str(tmp_path / "gone" / "firefox.exe")) is None
+    assert bs.newer_profile_versions(str(tmp_path / "p"), None) is None
+
+
+def _start_worker(tmp_path, monkeypatch, signins, exe):
+    """One real _spawn_start/_run with a fake Playwright; -> (session, launches),
+    each launch the folder it got and the names in it at that moment."""
+    import contextlib
+    launches = []
+
+    def launch(folder, **_k):
+        launches.append((folder, sorted(os.listdir(folder))))
+        return SimpleNamespace(pages=[SimpleNamespace(is_closed=lambda: False)], close=lambda: None)
+
+    fake = SimpleNamespace(firefox=SimpleNamespace(executable_path=exe, launch_persistent_context=launch))
+    monkeypatch.setattr(bs, "PLAYWRIGHT_AVAILABLE", True)
+    monkeypatch.setattr(bs, "sync_playwright", lambda: contextlib.nullcontext(fake), raising=False)
+    monkeypatch.setattr(os.path, "expanduser", lambda p: str(tmp_path) if p == "~" else p)
+    s = bs.BrowserSession(firefox_signins=lambda: signins, publish_page=False)
+    s.ensure_started()
+    s._req_q.put(None)
+    s._thread.join(10)
+    assert not s._thread.is_alive()
+    return s, launches
+
+
+@pytest.mark.parametrize("signins", [True, False])
+def test_a_newer_firefoxs_profile_is_set_aside_and_a_new_one_started(tmp_path, monkeypatch, capsys, signins):
+    src, keep = _daily(tmp_path, monkeypatch)
+    keep.close()
+    before = {n: (src / n).read_bytes() for n in os.listdir(src) if (src / n).is_file()}
+    name = bs.SEEDED_PROFILE_NAME if signins else bs.CLEAN_PROFILE_NAME
+    profile = tmp_path / "MistAI" / name
+    _used_by(profile, "162.0.1")
+    (profile / "prefs.js").write_text("mine", encoding="utf-8")
+    s, launches = _start_worker(tmp_path, monkeypatch, signins, _firefox(tmp_path))
+    assert s._start_error == ""
+    fresh = ["cookies.sqlite", "mist_seed.json", "permissions.sqlite"] if signins else []
+    assert launches == [(str(profile), fresh)]                       # new, seeded again when on
+    (moved,) = (tmp_path / "MistAI" / bs.QUARANTINE_NAME).iterdir()
+    assert moved.name.startswith(name + "-")
+    assert (moved / "prefs.js").read_text(encoding="utf-8") == "mine"        # kept whole
+    assert (moved / "compatibility.ini").is_file()
+    assert {n: (src / n).read_bytes() for n in before} == before             # daily untouched
+    out = capsys.readouterr().out
+    assert "newer Firefox (162.0.1, this one is 151.0) -- set aside" in out
+    assert str(tmp_path) not in out
+
+
+def test_a_same_or_older_profile_is_started_as_it_is(tmp_path, monkeypatch):
+    profile = tmp_path / "MistAI" / bs.CLEAN_PROFILE_NAME
+    _used_by(profile, "150.0")
+    _s, launches = _start_worker(tmp_path, monkeypatch, False, _firefox(tmp_path))
+    assert launches == [(str(profile), ["compatibility.ini"])]
+    assert not (tmp_path / "MistAI" / bs.QUARANTINE_NAME).exists()
+
+
+def test_a_newer_profile_in_use_is_a_plain_error_and_never_launched(tmp_path, monkeypatch):
+    profile = tmp_path / "MistAI" / bs.CLEAN_PROFILE_NAME
+    _used_by(profile, "162.0.1")
+
+    def locked(*_a):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(bs.os, "rename", locked)
+    s, launches = _start_worker(tmp_path, monkeypatch, False, _firefox(tmp_path))
+    assert launches == [] and (profile / "compatibility.ini").is_file()
+    assert "Close any other running MistAI" in s._start_error
+
+
+def test_only_mists_own_profiles_are_ever_set_aside(tmp_path, monkeypatch):
+    monkeypatch.setattr(os.path, "expanduser", lambda p: str(tmp_path) if p == "~" else p)
+    exe = _firefox(tmp_path)
+    daily = tmp_path / "Mozilla" / "Profiles" / "abc.default-release"
+    _used_by(daily, "162.0.2")
+    assert bs.set_aside_newer_profile(str(daily), exe) is False and daily.is_dir()
+    s = bs.BrowserSession(profile_dir=str(daily))                    # a caller's own folder
+    s._replace_newer_profile(exe)
+    assert daily.is_dir() and not (tmp_path / "MistAI").exists()
+
+
+def test_two_profiles_set_aside_in_the_same_second_both_stay(tmp_path, monkeypatch):
+    monkeypatch.setattr(os.path, "expanduser", lambda p: str(tmp_path) if p == "~" else p)
+    monkeypatch.setattr(bs.time, "strftime", lambda *_a: "-20261230-010000")
+    exe = _firefox(tmp_path)
+    for _ in range(2):
+        _used_by(tmp_path / "MistAI" / bs.CLEAN_PROFILE_NAME, "162.0.1")
+        assert bs.set_aside_newer_profile(bs.clean_profile_dir(), exe) is True
+    assert len(os.listdir(tmp_path / "MistAI" / bs.QUARANTINE_NAME)) == 2
+
+
+def test_playwright_is_pinned_so_every_build_uses_the_same_firefox():
+    """The .exe, source and the release build share one profile: an unpinned
+    Playwright gives them different Firefox versions."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "requirements.txt"), encoding="utf-8") as f:
+        lines = [l.split("#")[0].strip() for l in f]
+    pins = [l for l in lines if re.match(r"playwright\b", l)]
+    assert len(pins) == 1 and re.fullmatch(r"playwright==\d+\.\d+\.\d+", pins[0])
+    with open(os.path.join(root, ".github", "workflows", "build.yml"), encoding="utf-8") as f:
+        flow = f.read()
+    assert "install -r requirements.txt" in flow
+    assert not re.search(r"pip install[^\n]*\bplaywright\b", flow)       # never its own version
+
+
 def test_use_daily_profile_copy_closes_then_forces_the_seed(tmp_path, monkeypatch):
     calls = []
     s = bs.BrowserSession(profile_dir=str(tmp_path / "p"), firefox_signins=lambda: True)

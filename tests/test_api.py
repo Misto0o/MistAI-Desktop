@@ -1216,7 +1216,8 @@ SETTING_CONTROL_IDS = frozenset((
     "sw-wh-vscode", "useBackend", "voice-search", "wh-add-input", "wh-phrase", "wh-response",
     # UI stage 3 (2026-12-16), added on purpose: Settings > Memory's buttons
     # that open the Facts and Reminders popups (the sidebar tiles open them too).
-    "btn-manage-facts", "btn-manage-reminders"))
+    "btn-manage-facts", "btn-manage-reminders",
+    "sw-hey-mist"))                                      # added 2026-12-30
 # The lists Settings fills from Python (rows built with textContent).
 SETTING_LIST_IDS = frozenset(("routines-list", "reminders-list", "wh-open-list"))
 
@@ -1344,7 +1345,8 @@ SETTING_CATEGORY_OF = {
     "general": ("sel-gender", "btn-talk-change", "btn-talk-reset", "btn-talk-off", "sw-briefing",
                 "sw-send", "btn-forget-approvals"),
     "speech": ("sel-speech", "sw-typed-speech", "voice-search", "rng-voice-rate",
-               "rng-voice-pitch", "btn-voice-preview", "btn-voice-reset", "sel-stt"),
+               "rng-voice-pitch", "btn-voice-preview", "btn-voice-reset", "sel-stt",
+               "sw-hey-mist"),
     "screen": ("sw-orb", "sw-orb_panels", "sw-cap"),
     "memory": ("btn-add-facts", "btn-routines-clear", "btn-unfinished-forget", "btn-job-cancel",
                "btn-manage-facts", "btn-manage-reminders"),          # UI stage 3
@@ -1776,6 +1778,22 @@ def test_agent_run_gate_rejects_concurrent_task_until_owner_callback_releases_it
     assert third["error"] == "still_running"
     assert len(api.agent.runs) == 2
     api.agent.callbacks["on_done"]({"success": True, "steps": 1})
+
+
+@pytest.mark.parametrize("stop, result, said", [
+    (True, {"success": False, "error": "Stopped -- progress saved", "paused": True}, True),
+    (True, {"success": True, "speech": "Hi."}, False),              # finished before it landed
+    (False, {"success": False, "error": "loop"}, False)])
+def test_the_result_says_when_the_task_was_stopped(stop, result, said):
+    api = _locked_api()
+
+    def run_project(*_args, on_done, **_kwargs):
+        if stop:
+            api._stop_requested.set()
+        on_done(result)
+
+    api.agent.run_project = run_project
+    assert Api.ask_mistai(api, "open calculator")["stopped"] is said
 
 
 def test_typed_stop_interrupts_an_active_agent_instead_of_becoming_filler():
@@ -3076,28 +3094,101 @@ def _combo_timers(monkeypatch, api):
     return timers
 
 
-def test_clap_without_the_phrase_logs_and_notes_once_per_session(monkeypatch, capsys):
-    from core.greeting import COMBO_EXPIRE_GRACE_S
-
+def _combo_feedback_api(monkeypatch):
+    """Combo mode while listening: sounds, status notes and lines said."""
     api, clock = _gate_api(monkeypatch, saved={"clap_and_phrase": True})
     timers = _combo_timers(monkeypatch, api)
-    assert api._on_clap(_HIT) is False
-    (delay, fn), = timers
-    assert delay == pytest.approx(6.0 + COMBO_EXPIRE_GRACE_S)   # the window + the late-transcript grace
+    api.wake_word_active = True
+    api.sounds = []
+    monkeypatch.setattr(api_mod.hey_mist, "play_sound", api.sounds.append)
+
+    def spoken(timeout=None):
+        clock.t += 2                                  # Mist talks for 2 s
+        return True
+
+    api.tts = SimpleNamespace(speaking=False, wait_until_done=spoken)
+    return api, clock, timers
+
+
+def _fire(timers, clock, index=-1):
+    delay, fn = timers[index]
     clock.t += delay
-    assert fn() is True
-    out = capsys.readouterr().out
-    assert "[WelcomeHome] phrase not heard within 6s (clap only), no run" in out
-    assert api.notes == [f'handleSystemNote("{api_mod.WELCOME_CLAP_ONLY_NOTE}")']
-    assert api_mod.WELCOME_CLAP_ONLY_NOTE == "Heard the clap but not the phrase"
-    assert api.rec["spoken"] == [] and api.opened == []          # never spoken, nothing run
-    # A second lone clap: logged again, but the chat line only the first time.
-    clock.t += 30
+    return fn()
+
+
+def test_clap_without_the_phrase_says_so_and_resets(monkeypatch, capsys):
+    from core.greeting import COMBO_EXPIRE_GRACE_S
+
+    api, clock, timers = _combo_feedback_api(monkeypatch)
+    for _ in range(2):                                          # every time, not once
+        del timers[:], api.notes[:], api.sounds[:], api.rec["spoken"][:]
+        assert api._on_clap(_HIT) is False
+        assert api.sounds == ["clap"]
+        assert api.notes == [f'showPttNote("{api_mod.WELCOME_SAY_PHRASE}")']
+        assert timers[0][0] == pytest.approx(6.0 + COMBO_EXPIRE_GRACE_S)
+        assert _fire(timers, clock, 0) is True
+        assert api.rec["spoken"] == [api_mod.WELCOME_CLAP_ONLY_NOTE]
+        assert "phrase not heard within 6s (clap only), no run" in capsys.readouterr().out
+        assert api._welcome_gate_state.pending is None and api.opened == []
+        clock.t += 30
+
+
+def test_clap_then_silence_asks_for_the_phrase_and_waits_a_new_window(monkeypatch):
+    api, clock, timers = _combo_feedback_api(monkeypatch)
     api._on_clap(_HIT)
-    clock.t += 9
-    assert timers[-1][1]() is True
-    assert "phrase not heard within 6s" in capsys.readouterr().out
-    assert len(api.notes) == 1
+    clap_at = clock.t
+    assert _fire(timers, clock, 1) is True
+    assert api.rec["spoken"] == [api_mod.WELCOME_SAY_PHRASE] == ["Say the phrase."]
+    assert timers[0][1]() is False                              # the old window no longer ends it
+    clock.t += 5                                                # 8.2 s after the clap
+    assert clock.t - clap_at > 6
+    assert api._welcome_trigger("wake", "preset", heard_at=clock.t) is True
+    assert len(api.opened) == 1
+
+
+@pytest.mark.parametrize("busy", ["talking", "reading", "phrase came", "listening off", "task"])
+def test_mist_does_not_ask_for_the_phrase_over_the_user(monkeypatch, busy):
+    api, clock, timers = _combo_feedback_api(monkeypatch)
+    api._on_clap(_HIT)
+    clock.t += timers[1][0]
+    if busy == "talking":
+        api._loop_stream = SimpleNamespace(loud_at=clock.t - 0.3)
+    elif busy == "reading":
+        api._wake_clips_reading = 1
+    elif busy == "phrase came":
+        assert api._welcome_trigger("wake", "preset", heard_at=clock.t) is True
+        del api.rec["spoken"][:]
+    elif busy == "listening off":
+        api.wake_word_active = False
+    else:
+        api._agent_lock.acquire()
+    assert timers[1][1]() is False and api.rec["spoken"] == []
+
+
+def test_phrase_without_a_clap_needs_only_the_claps_again(monkeypatch):
+    api, clock, timers = _combo_feedback_api(monkeypatch)
+    assert api._welcome_trigger("wake", "preset", heard_at=clock.t - 1) is False
+    assert api.sounds == [] and api.opened == []
+    assert _fire(timers, clock) is True
+    assert api.rec["spoken"] == [api_mod.WELCOME_MISSED_CLAP] == ["Missed the clap, clap again."]
+    clock.t += 5                                                # 9 s after the phrase
+    assert api._on_clap(_HIT) is True and len(api.opened) == 1
+
+
+def test_a_clap_right_after_the_phrase_is_not_told_it_was_missed(monkeypatch):
+    api, clock, timers = _combo_feedback_api(monkeypatch)
+    api._welcome_trigger("wake", "preset", heard_at=clock.t)
+    clock.t += 1
+    assert api._on_clap(_HIT) is True
+    del api.rec["spoken"][:]
+    assert timers[0][1]() is False and api.rec["spoken"] == []
+
+
+def test_clap_sensitivity_is_unchanged():
+    from core import greeting
+
+    assert greeting.CLAP_SENSITIVITY == {"low": (10.0, -14.0), "medium": (6.0, -20.0),
+                                         "high": (4.0, -26.0)}
 
 
 def test_a_clap_completed_by_the_phrase_never_expires(monkeypatch, capsys):

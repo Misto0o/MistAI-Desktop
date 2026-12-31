@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 
 from . import guard
 from . import live_state
+from . import spoken
 from .config import (hide_outgoing_secrets, outgoing_secrets, send_is_grounded,
                      set_confirm_card)
 from .tools import (FILE_WRITE_ACTIONS, OPEN_PAGE_ACTIONS, command_is_mutating,
@@ -83,6 +84,7 @@ class Verdict:
     gate_label: str = ""
     guard_reason: str = ""
     card: dict = None          # display parts of a long detail (config CONFIRMATION CARD DATA)
+    spoken: object = None      # what the voice says: builds a core/spoken.py SpokenQuestion
 
 
 # ============================================================
@@ -381,8 +383,12 @@ def _secret_command_verdict(ctx, host, kinds):
     card = card_of(action, shown, request=ctx.request) if callable(card_of) else None
     if card:
         card["warning"] = f"{warning} {card['warning']}".strip()
+    what = " and ".join(dict.fromkeys(_SECRET_WORDS.get(k, "an access key") for k in kinds))
     return Verdict(tier=reason_tier("secret_outgoing"), reason_id="secret_outgoing",
-                   ask_now=True, question=question, guard_reason=guard_reason, card=card)
+                   ask_now=True, question=question, guard_reason=guard_reason, card=card,
+                   spoken=lambda: spoken.command(ctx.param, untrusted=ctx.untrusted,
+                                                 hold=held if guard_reason else None,
+                                                 secret=what))
 
 
 # ============================================================
@@ -401,7 +407,8 @@ def decide(ctx, host):
     page = outside_page(host, action, param)
     if page:
         return Verdict(tier=reason_tier("open_outside_page"), reason_id="open_outside_page",
-                       ask_now=True, question=host._open_page_question(page))
+                       ask_now=True, question=host._open_page_question(page),
+                       spoken=lambda: spoken.open_page(page))
     secrets = outgoing_secret_kinds(host, action, param)
     if secrets:
         print(f"  [Confirm] asking (secret in outgoing text: {', '.join(secrets)})")
@@ -409,6 +416,7 @@ def decide(ctx, host):
             return _secret_command_verdict(ctx, host, secrets)
         return Verdict(tier=reason_tier("secret_outgoing"), reason_id="secret_outgoing",
                        ask_now=True, question=secret_question(action, param, secrets),
+                       spoken=lambda: spoken.secret(action, param, secret_question, secrets),
                        deferred_hook=(host._send_name_state(param, ctx.input_mode, ctx.on_step,
                                                             ctx.step)
                                       if action == "quick_message" else None))
@@ -448,6 +456,9 @@ def decide(ctx, host):
     card_of = getattr(host, "_confirmation_card", None)
     card = card_of(action, gate_param, request=ctx.request) if callable(card_of) else None
     guard_reason = ""
+    say_of = getattr(host, "_spoken_question", None)
+    say = ((lambda: say_of(action, gate_param, request=ctx.request)) if callable(say_of)
+           else None)
     # The destructive guard's own wording ("Delete 'x' and its contents?")
     # when it would hold this step too: one question. For run_command its
     # warning goes above the card, which keeps the command and the folder.
@@ -462,7 +473,8 @@ def decide(ctx, host):
             question = held.question
             card = guard.hold_card(action, param, held, api)
         guard_reason = held.reason
+        say = lambda: spoken.for_hold(action, param, held)       # noqa: E731
     return Verdict(tier=reason_tier(reason), reason_id=reason, ask_now=True,
                    deferred_hook=deferred, question=question,
                    offer_remember=offer_remember, gate_label=label,
-                   guard_reason=guard_reason, card=card)
+                   guard_reason=guard_reason, card=card, spoken=say)

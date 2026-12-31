@@ -70,7 +70,9 @@ def _guard_and_audit_isolated(monkeypatch, tmp_path):
     # Welcome home clap window starts a real timer: neither runs in tests
     # unless a test patches them back in. "" = no check (the screen is read).
     # The real methods stay reachable as API_ORIGINALS[name].
+    # Folder names are never looked up on the real disk or in VS Code's record.
     stubs = {"launch_window_check": lambda self, app: ("", ""),
+             "_named_folder_places": lambda self: ({}, [], []),
              "_welcome_after": lambda self, delay, fn: None}
     for name, stub in stubs.items():
         if api_mod is not None and hasattr(api_mod.Api, name):
@@ -96,6 +98,18 @@ def _speech_engine_isolated(monkeypatch):
     monkeypatch.setattr(stt, "_selected", stt.GOOGLE)
     monkeypatch.setattr(stt, "ENGINE", stt.LocalSpeech())
     monkeypatch.setattr(stt, "VOICE", stt.VoiceFinder())     # not loaded: loudness decides
+
+
+# ============================================================
+# NO SOUNDS
+# ============================================================
+# The wake and clap chimes (core/hey_mist.py) are never played in tests.
+
+@pytest.fixture(autouse=True)
+def _no_sounds(monkeypatch):
+    from core import hey_mist
+
+    monkeypatch.setattr(hey_mist, "play_sound", lambda name: None)
 
 
 # ============================================================

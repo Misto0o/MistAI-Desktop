@@ -103,9 +103,14 @@ Read [Limits](#limits) before trusting it with anything important.
   persists.
 - Push-to-talk (the Talk button, the orb or Alt+M) and "Listen for Welcome
   home" depend on microphone quality and the speech engine, which hears
-  English only on your PC and can misspell unusual names. There is no general wake
-  word: listening is opt-in, waits only for the Welcome home phrase and
-  double claps, and turns itself off after the greeting.
+  English only on your PC and can misspell unusual names. "Listen for Welcome
+  home" is opt-in, waits only for its phrase and double claps, and turns
+  itself off after the greeting.
+- **"Hey Mist" (Beta, off by default)**, in Settings > Speech, keeps the
+  microphone open and starts one listen, like Alt+M. The wake word is
+  recognized on your PC and nothing is saved; the request after it goes to the
+  speech engine you chose. It rests while Mist talks or works on a task, and
+  similar words ("Hey Miss") can wake it.
 
 ## Safety model
 

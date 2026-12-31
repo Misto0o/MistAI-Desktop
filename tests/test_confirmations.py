@@ -91,6 +91,7 @@
 #   84. NEW FILES THE USER ASKED FOR, AND LOCAL PAGES
 #   85. SECRETS AND THE RECIPIENT BEFORE A SEND
 #   86. AWAY TASKS
+#   87. SPOKEN PERMISSION QUESTIONS
 # ============================================================
 
 """Confirmations (typed, spoken, buttons), ask before sending, remembered approvals and quick_message checks."""
@@ -458,7 +459,12 @@ def test_other_questions_are_unchanged(action, param, expected):
 @pytest.mark.parametrize("mode", ["voice", "text"])
 def test_the_question_is_asked_but_never_logged(monkeypatch, capsys, mode):
     rec = _confirmation_answers_run(monkeypatch, [CONFIRMATION_ANSWERS_SEND, CONFIRMATION_ANSWERS_DONE], ["yes"], mode=mode)
-    assert rec.asked == [f"Send '{CONFIRMATION_ANSWERS_MESSAGE}' to {CONFIRMATION_ANSWERS_CONTACT} on Discord?"]
+    if mode == "voice":                            # no window here: the message is read out
+        assert rec.asked == [f"I need to send a message to {CONFIRMATION_ANSWERS_CONTACT} on Discord. "
+                             f"It says: {CONFIRMATION_ANSWERS_MESSAGE}. I can't show it on screen. "
+                             "Send it?"]
+    else:
+        assert rec.asked == [f"Send '{CONFIRMATION_ANSWERS_MESSAGE}' to {CONFIRMATION_ANSWERS_CONTACT} on Discord?"]
     _no_content(capsys.readouterr().out)
 
 
@@ -6184,7 +6190,8 @@ def test_the_pressed_key_is_the_models_own_text(monkeypatch):
 # ============================================================
 # A confirmation whose detail (a command, path or message) is long is shown as
 # parts: a short question, warning, folder, and the whole detail in its own
-# box. The question string itself (spoken, typed, golden) is unchanged.
+# box. The question string itself (typed, golden) is unchanged; the voice has
+# its own short line (SPOKEN PERMISSION QUESTIONS).
 
 from core import authority, guard
 from core.api import prompt_nonce
@@ -7383,3 +7390,200 @@ def test_an_away_answer_is_not_read_out():
     api = Api.__new__(Api)
     api.memory = SimpleNamespace(get_profile=lambda *_a: "1")      # speak typed answers: on
     assert api._reply_speaks("text") and not api._reply_speaks(config.AWAY_MODE)
+
+
+# ============================================================
+# SPOKEN PERMISSION QUESTIONS
+# ============================================================
+# The voice says the kind of action, what it may do and who a message goes to
+# (core/spoken.py); never a command, code, path or link. The box is unchanged.
+
+from core import spoken
+
+SPOKEN_LEAKS = ("\\", "://", "$", "|", "zebra", "Remove-Item", "-Recurse", "curl")
+
+
+def _both(q):
+    for said in (q.shown, q.unseen):
+        assert said.endswith("?")
+    assert "Check the screen." in q.shown and len(q.shown.split()) <= 24
+    assert "I can't show it on screen." in q.unseen and "Check the screen" not in q.unseen
+    return q
+
+
+@pytest.mark.parametrize("command, kinds", [
+    ("Get-Zebra", set()),
+    ("Remove-Item C:\\zebra\\a -Recurse", {"delete"}),
+    ("powershell -c \"Remove-Item C:\\zebra\"", {"delete"}),
+    ("Get-Date > C:\\zebra\\s.txt", {"overwrite"}),
+    ("sc C:\\zebra\\a.txt $x", {"overwrite"}),
+    ("[IO.File]::WriteAllText('C:\\zebra','b')", {"overwrite"}),
+    ("curl -o C:\\zebra\\a https://zebra.example/a", {"overwrite"}),
+    ("del C:\\zebra; curl -X POST -d @b https://zebra.example", {"delete", "send"}),
+    ("git push origin zebra", {"send"}),
+    ("git reset --hard zebra", {"delete"}),
+    ("Stop-Process -Name zebra", {"close"}),
+    ("(Get-Process zebra).Kill()", {"close"}),
+    ("Move-Item C:\\zebra D:\\", {"move"}),
+    ("ri zebra; sc b 1; kill 3", {"delete", "overwrite", "close"}),
+    ("reg delete HKCU\\zebra", {"delete"}),
+    ("iex $zebra", {"delete", "overwrite", "change"}),            # unknown: never less
+    ("powershell -enc WgBlAGIAcgBh", {"delete", "overwrite", "change"}),
+])
+def test_a_command_is_named_by_kind_and_effects_only(command, kinds):
+    assert spoken.command_kinds(command) == kinds
+    q = _both(spoken.command(command, folder="C:\\Users\\me\\Projects"))
+    for kind in kinds:
+        assert kind in q.shown and kind in q.unseen
+    for leak in SPOKEN_LEAKS:
+        assert leak not in q.shown and leak not in q.unseen
+    assert "folder Projects" in q.unseen
+
+
+def test_a_plain_command_gets_the_short_line():
+    assert spoken.command("Get-Zebra").shown == (
+        "I need to run a PowerShell command. Check the screen. Go ahead?")
+
+
+def test_every_mutating_verb_names_an_effect():
+    from core.tools import MUTATING_COMMAND_VERBS
+
+    for verb in MUTATING_COMMAND_VERBS:
+        assert spoken.command_kinds(f"{verb} zebra"), verb
+
+
+@pytest.mark.parametrize("action, param, facts, words", [
+    ("quick_message", "discord|Ada|see https://zebra.example/x", {}, ["send a message to Ada on discord"]),
+    ("write_file", "x", {"path": "C:\\zebra\\docs\\b.txt", "exists": True}, ["overwrite a file"]),
+    ("save_file_as", "x", {"path": "C:\\zebra\\docs\\b.txt", "exists": True}, ["overwrite a file"]),
+    ("press_key", "delete", {}, ["delete"]),
+    ("hotkey", "shift+delete", {}, ["permanently delete"]),
+    ("press_key", "enter", {"window": "Ada - Discord"}, ["send", "Ada - Discord"]),
+    ("hotkey", "ctrl+enter", {"window": "Ada - Discord"}, ["send", "Ada - Discord"]),
+    ("type_search", "hello", {"window": "Ada - Discord"}, ["send", "Ada - Discord"]),
+    ("browser_press_key", "enter", {}, ["buy", "send"]),
+    ("uia_click", "Send and delete", {}, ["delete or send"]),
+    ("browser_click", "Place order", {}, ["buy"]),
+    ("hotkey", "alt+f4", {}, ["close"]),
+    ("window_close", "Discord", {}, ["close Discord"]),
+    ("move_files", "C:\\zebra\\a.txt|||D:\\b", {}, ["move files", "undone"]),
+    ("routine", "save x", {"routine": {"name": "Morning", "steps": 2, "exists": True}},
+     ["overwrite a saved routine"]),
+])
+def test_the_effect_and_the_recipient_are_always_said(action, param, facts, words):
+    q = _both(spoken.for_step(action, param, **facts))
+    for word in words:
+        assert word in q.shown and word in q.unseen
+    for said in (q.shown, q.unseen):
+        assert "zebra" not in said.lower() or action == "quick_message"
+        assert "\\" not in said and "://" not in said
+
+
+def test_every_asking_action_has_a_spoken_line():
+    for action in SPECS:
+        _both(spoken.for_step(action, "a|b|c"))
+
+
+def test_a_message_is_read_out_only_without_a_box_and_code_never():
+    q = spoken.message("discord|Ada|lunch at noon")
+    assert "lunch" not in q.shown and "It says: lunch at noon." in q.unseen
+    for text in ("run Remove-Item x -Recurse", "f(x) { return 1 }", "open C:\\zebra\\a.txt | more"):
+        said = spoken.message(f"discord|Ada|{text}").unseen
+        assert "It says" not in said and "can't be read aloud" in said and "Ada" in said
+    secret = spoken.message(f"discord|Ada|{FAKE_KEY}")
+    assert FAKE_KEY not in secret.unseen
+    other = spoken.message("discord|Ada|hi", open_chat="Bea")
+    assert "You said Ada, but the open chat is Bea." in other.shown
+    assert "You said Ada, but the open chat is Bea." in other.unseen
+
+
+@pytest.mark.parametrize("action, param, d, words", [
+    ("press_key", "enter", guard.Decision("confirm", "delete dialog in front",
+                                          "permanently delete 'C:\\zebra' and its contents"),
+     ["permanently delete"]),
+    ("press_key", "enter", guard.Decision("confirm", "delete dialog in front",
+                                          "overwrite 'zebra'"), ["overwrite"]),
+    ("uia_click", "5", guard.Decision("confirm", "destructive control", "click 'Pay now'",
+                                      control="Pay now"), ["buy"]),
+    ("run_command", "git clean -fd", guard.Decision(
+        "confirm", "mistai folder", "delete files inside C:\\zebra", protected="C:\\x"),
+     ["delete", "MistAI's own folder"]),
+    ("write_file", "C:\\x\\b.txt|||x", guard.Decision(
+        "confirm", "protected location", "overwrite C:\\x\\b.txt", protected="C:\\x"),
+     ["overwrite", "protected location"]),
+])
+def test_a_guard_hold_says_what_could_be_lost(action, param, d, words):
+    for again in (False, True):
+        q = _both(spoken.for_hold(action, param, d, again=again))
+        for word in words if not (again and "permanently delete" in words) else ["delete"]:
+            assert word in q.shown and word in q.unseen
+        assert "zebra" not in q.shown + q.unseen and "\\" not in q.shown + q.unseen
+
+
+# Title: ask one question by voice; the page calls and the spoken line
+def _spoken_ask(question, said, visible):
+    api = _confirmation_buttons_api(listen="yes")
+    api._confirm_box_visible = lambda: visible
+    spoken.set_spoken_question(api, question, said)
+    assert Api.ask_confirmation(api, question, "voice") == ("yes", "voice")
+    return api
+
+
+def test_the_box_keeps_the_whole_question_and_the_voice_takes_the_right_form():
+    said = spoken.command("Remove-Item C:\\zebra")
+    question = "Run a command to delete files: Remove-Item C:\\zebra. Proceed?"
+    api = _spoken_ask(question, said, True)
+    assert api.rec["spoken"] == [said.shown] and "zebra" in "".join(api.rec["js"])
+    assert _spoken_ask(question, said, False).rec["spoken"] == [said.unseen]
+    # The next question never gets the last one's line.
+    Api.ask_confirmation(api, CONFIRM_RETRY_QUESTION, "voice")
+    assert api.rec["spoken"][-1] == CONFIRM_RETRY_QUESTION
+
+
+def test_a_question_without_a_spoken_form_still_hides_code_and_names_the_risk():
+    said = spoken.spoken_line("This will run: delete C:\\zebra\\a.txt -- it can't be undone. "
+                              "Do you really want me to go on?", None, True)
+    assert "delete" in said and "zebra" not in said and "Check the screen" in said
+
+
+def test_a_failed_builder_is_not_fatal(capsys):
+    api = SimpleNamespace()
+    spoken.set_spoken_question(api, "q?", lambda: 1 / 0)
+    assert spoken.take_spoken_question(api, "q?") is None
+    assert "ZeroDivisionError" in capsys.readouterr().out
+
+
+def test_the_gate_the_guard_and_the_plan_attach_a_spoken_form():
+    asked = []
+    api = SimpleNamespace(_resolve_path_placeholders=lambda p: p)
+    api._guard_ask = lambda q, reason="": asked.append(spoken.take_spoken_question(api, q)) or "yes"
+    own = str(config.__file__).rsplit("core", 1)[0]
+    guard.gate(api, "run_command", f"Remove-Item '{own}zebra.txt'")
+    assert len(asked) == 2 and all(a and "delete" in a.shown for a in asked)
+
+    loop = _card_loop()
+    said = loop._spoken_question("run_command", CARD_COMMAND)
+    assert "delete" in said.shown and "folder-1" not in said.unseen
+    question = loop._send_question("discord|Ada|hi")
+    assert "to Ada on discord" in spoken.take_spoken_question(loop.api, question).shown
+
+    runner = PlanRunner.__new__(PlanRunner)
+    runner.api = _confirmation_buttons_api(listen="yes")
+    assert runner._confirm("Phase 'open C:\\zebra' failed. Continue?", "voice") is True
+    assert runner.api.rec["spoken"] == ["One part of the task failed. Continue with the other parts?"]
+
+
+@pytest.mark.parametrize("iconic, on_top, orb, panels, expected", [
+    (False, True, False, False, True), (True, True, False, False, False),
+    (False, False, False, False, False), (False, False, True, True, True),
+    (False, False, True, False, False)])
+def test_when_the_box_counts_as_visible(monkeypatch, iconic, on_top, orb, panels, expected):
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        IsWindowVisible=lambda h: True, IsIconic=lambda h: iconic,
+        GetWindowRect=lambda h: (0, 0, 100, 100), WindowFromPoint=lambda p: 7 if on_top else 9,
+        GetAncestor=lambda h, _k: 5 if h == 7 else h))
+    api = Api.__new__(Api)
+    api._own_window_handle = lambda: 5
+    api._orb = SimpleNamespace(visible=orb)
+    api.orb_option = lambda name: panels
+    assert api._confirm_box_visible() is expected

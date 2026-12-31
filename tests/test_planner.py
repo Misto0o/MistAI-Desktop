@@ -1957,6 +1957,24 @@ def test_ask_mistai_runs_the_kept_goal_when_the_router_says_continue(monkeypatch
     _finish(api)
 
 
+@pytest.mark.parametrize("said_folder", [True, False])
+def test_continue_reads_the_folder_from_what_the_user_said_never_from_the_summary(
+        monkeypatch, tmp_path, said_folder):
+    from core.workspace import Workspace
+
+    mine, other = tmp_path / "mine", tmp_path / "other"
+    mine.mkdir(), other.mkdir()
+    api = _continue_routing_api(monkeypatch, '{"route": "continue", "reply": ""}')
+    api.workspace = Workspace(SimpleNamespace(subscribe=lambda *a: None, publish=lambda *a: None))
+    monkeypatch.setattr(Api, "_vscode_workspace_path", lambda self: None)
+    api._task_goal = "Add three JS elements to the website"
+    api._remember_unfinished(f'I did 1 step. Last window: "{other}".')   # a title is outside text
+    Api.ask_mistai(api, mine.as_uri() if said_folder else "pick up where we left off")
+    assert api.workspace.project_root == (str(mine) if said_folder else None)
+    assert api._workspace_required_for_task is (not said_folder)
+    _finish(api)
+
+
 def test_ask_mistai_drops_the_unfinished_task_when_another_task_starts(monkeypatch):
     api = _continue_routing_api(monkeypatch, '{"route": "task", "reply": ""}')
     Api.ask_mistai(api, "open notepad")

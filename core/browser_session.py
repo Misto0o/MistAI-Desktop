@@ -52,6 +52,8 @@ in its dropdown, core/browser_signins.py):
   passwords); reused at each start unless the source cookies are newer than
   the last seed (mist_seed.json) or Settings "Refresh sign-ins" is pressed.
 The choice is read when a session starts; a change applies to the next one.
+A profile last used by a newer Firefox than the one about to start is moved to
+~/MistAI/browser_profile_quarantine/ and a new one made (set_aside_newer_profile).
 
 Threading: Playwright's sync API must stay on the thread that created it, so
 one daemon thread runs the whole session and every public method queues a
@@ -299,6 +301,74 @@ def _quarantine_old_storage(dest_dir):
     os.replace(old, target)
     print("[Browser] seed: moved the old seed's copied site storage out of MistAI's "
           "profile (it broke localStorage/IndexedDB)")
+    return True
+
+
+# A profile remembers the Firefox that last opened it (compatibility.ini) and
+# an older Firefox refuses it: it waits on a "newer version" dialog and never
+# starts. Measured 2026-12-30: the .exe's bundled Firefox 162.0.1 had used the
+# profile, then `python assistant.py` started Playwright's Firefox 151 on it.
+# (Seeding is not involved: it never copies compatibility.ini.)
+def _ini_value(path, key):
+    """The first ``key=`` value of a small ini file ("" when unreadable)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = re.search(rf"^{key}=(.*)$", f.read(65536), re.M)
+        return m.group(1).strip() if m else ""
+    except OSError:
+        return ""
+
+
+def _firefox_version_key(version, build):
+    """A comparable (version, build id), or None when either is not understood.
+    Alphas and betas sort before their release (162.0a1 < 162.0b3 < 162.0)."""
+    m = re.fullmatch(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:([ab])(\d+))?(?:esr)?", version)
+    if not m or not re.fullmatch(r"\d+", build):
+        return None
+    major, minor, patch, pre, n = m.groups()
+    return (int(major), int(minor or 0), int(patch or 0),
+            {"a": 0, "b": 1, None: 2}[pre], int(n or 0), int(build))
+
+
+def newer_profile_versions(profile_dir, firefox_exe):
+    """(profile's version, this Firefox's version) when ``profile_dir`` was last
+    used by a newer Firefox than ``firefox_exe``, else None (also when either
+    is unknown: a profile is never set aside on a guess)."""
+    last = _ini_value(os.path.join(profile_dir, "compatibility.ini"), "LastVersion")
+    m = re.match(r"([^_/]+)_(\d+)", last)             # 162.0.1_<app build>/<platform build>
+    app_ini = os.path.join(os.path.dirname(firefox_exe or ""), "application.ini")
+    mine = _ini_value(app_ini, "Version")
+    ours = _firefox_version_key(mine, _ini_value(app_ini, "BuildID"))
+    theirs = _firefox_version_key(*m.groups()) if m else None
+    if ours is None or theirs is None or theirs <= ours:
+        return None
+    return m.group(1), mine
+
+
+def set_aside_newer_profile(profile_dir, firefox_exe):
+    """Move MistAI's own profile to ~/MistAI/browser_profile_quarantine/ (whole,
+    never deleted) when a newer Firefox used it last; the caller makes a new
+    one. True when moved. Refuses any folder but MistAI's two profiles, and
+    raises when the folder is in use (another MistAI has it open)."""
+    versions = newer_profile_versions(profile_dir, firefox_exe)
+    if versions is None or profile_dir not in (seeded_profile_dir(), clean_profile_dir()):
+        return False
+    qdir = os.path.join(os.path.dirname(profile_dir), QUARANTINE_NAME)
+    os.makedirs(qdir, exist_ok=True)
+    base = os.path.join(qdir, os.path.basename(profile_dir) + time.strftime("-%Y%m%d-%H%M%S"))
+    target, n = base, 1
+    while os.path.exists(target):
+        n += 1
+        target = f"{base}-{n}"
+    try:
+        os.rename(profile_dir, target)
+    except OSError as e:
+        raise RuntimeError(
+            f"Mist's browser profile was last used by a newer Firefox ({versions[0]}; this one is "
+            f"{versions[1]}) and could not be set aside ({type(e).__name__}). Close any other "
+            "running MistAI and its browser, then try again.") from e
+    print(f"[Browser] profile last used by a newer Firefox ({versions[0]}, this one is "
+          f"{versions[1]}) -- set aside, starting a new one")
     return True
 
 
@@ -1655,15 +1725,30 @@ class BrowserSession:
             self.profile_dir = seeded_profile_dir() if seed else clean_profile_dir()
         print("[Browser] profile: " + ("seeded from Firefox (opt-in)" if seed else "clean"))
         if seed and not self._explicit_dir:
-            try:
-                source, copied = clone_daily_profile(self.profile_dir)
-                if copied:
-                    print(f"[Browser] Auto-seeded profile ({len(copied)} item(s))"
-                          + (f" from {source}: {', '.join(copied)}" if verbose_logs() else ""))
-            except Exception as e:
-                print("[Browser] Could not auto-seed from daily Firefox "
-                      f"({e if verbose_logs() else type(e).__name__}) -- starting with a "
-                      "fresh profile instead")
+            self._seed_profile()
+
+    def _seed_profile(self):
+        """Seed the chosen profile; a failure is logged and the start goes on."""
+        try:
+            source, copied = clone_daily_profile(self.profile_dir)
+            if copied:
+                print(f"[Browser] Auto-seeded profile ({len(copied)} item(s))"
+                      + (f" from {source}: {', '.join(copied)}" if verbose_logs() else ""))
+        except Exception as e:
+            print("[Browser] Could not auto-seed from daily Firefox "
+                  f"({e if verbose_logs() else type(e).__name__}) -- starting with a "
+                  "fresh profile instead")
+
+    def _replace_newer_profile(self, firefox_exe):
+        """Worker thread, before the launch (the Firefox to start is known only
+        once the driver runs): a profile this Firefox would refuse is set aside
+        and a new one made, seeded again when the setting is on. An explicit
+        profile folder is the caller's and is never moved."""
+        if self._explicit_dir or not set_aside_newer_profile(self.profile_dir, firefox_exe):
+            return
+        if self.seeded:
+            self._seed_profile()
+        os.makedirs(self.profile_dir, exist_ok=True)
 
     def ensure_started(self):
         """Lazy start -- an app with no browser task pays zero cost. Two
@@ -1920,6 +2005,8 @@ class BrowserSession:
                 t1 = time.perf_counter()
                 self._phase_s["driver"] = t1 - t0
                 self._start_phase = "launch"
+                if gen == self._gen and not self._explicit_dir:
+                    self._replace_newer_profile(p.firefox.executable_path)
                 ctx = p.firefox.launch_persistent_context(
                     self.profile_dir,
                     headless=self.headless,

@@ -391,6 +391,12 @@ _PURPOSE_RULES = (
 )
 
 
+# Title: every purpose found in a command, quoted parts included
+def command_purposes(command):
+    text = str(command or "").lower()
+    return [purpose for rx, purpose in _PURPOSE_RULES if re.search(rx, text)]
+
+
 def describe_command(command):
     """The plain purpose of a shell command for the confirm card, e.g.
     "delete files or folders"; "run a PowerShell command" when unknown."""

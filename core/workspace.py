@@ -15,6 +15,7 @@
 #   7. RESULT RANKING
 #   8. FILENAME SEARCH
 #   9. SEARCH RESULT TEXT
+#   10. FOLDER THE USER NAMES
 # ============================================================
 
 """
@@ -40,6 +41,7 @@ analyze_screen / read_screen_text / run_command.
 import os
 import hashlib
 import json
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -98,6 +100,8 @@ class Workspace:
         # ``path -> snapshot`` stores that evidence without creating another
         # project-state system beside Workspace.
         self.file_snapshots = {}
+        # Folders Mist itself wrote in through the gate (note_worked_in).
+        self.worked_folders = OrderedDict()
 
         # Keep fresh via events. Handlers must stay FAST (bus dispatch thread).
         bus.subscribe(events.WINDOW_FOCUSED, self._on_focus)
@@ -129,6 +133,7 @@ class Workspace:
             self.known_files.clear()
             self.browser = {"last_url": ""}
             self.file_snapshots.clear()
+            self.worked_folders.clear()
 
     # -- Event handlers ------------------------------------------------------
 
@@ -237,6 +242,27 @@ class Workspace:
             if isinstance(value, dict) and value:
                 parts.append(f"{key}: {', '.join(sorted(map(str, value))[:10])}")
         return "; ".join(parts)
+
+    # -- Folders Mist worked in ----------------------------------------------
+
+    def note_worked_in(self, folder):
+        """Mist wrote a file in (or made) this folder and the gate let it.
+        Kept until the app closes; never becomes the project root by itself."""
+        folder = os.path.abspath(folder)
+        with self._lock:
+            self.worked_folders[os.path.normcase(folder)] = folder
+            self.worked_folders.move_to_end(os.path.normcase(folder))
+            while len(self.worked_folders) > 20:
+                self.worked_folders.popitem(last=False)
+
+    def worked_in(self, path):
+        """The noted folder ``path`` is, or is inside of; else ""."""
+        n = os.path.normcase(os.path.abspath(path))
+        with self._lock:
+            for key, folder in self.worked_folders.items():
+                if n == key or n.startswith(key.rstrip("\\") + "\\"):
+                    return folder
+        return ""
 
     # -- Files ---------------------------------------------------------------
 
@@ -612,3 +638,124 @@ def describe(query, matches, info):
         kind = "dir" if os.path.isdir(path) else "file"
         lines.append(f"[{_RANK_LABEL[rank]} {kind}] {path}")
     return "\n".join(lines)
+
+
+# ============================================================
+# FOLDER THE USER NAMES
+# ============================================================
+# "the hello world project" -> C:\...\hello_world_project. The text is only
+# ever the user's own (the request or an ask_user answer). A name counts when
+# it matches exactly one real folder; anything else is not a match.
+
+NAMED_DEPTH = 3
+NAMED_BUDGET = 3.0        # seconds; an unfinished listing proves nothing
+NAMED_MAX_FOLDERS = 20_000
+_NAMED_WINDOW = 8         # words a folder name may be spoken as
+
+_WORD_RX = re.compile(r"[^\W_]+")
+_URL_RX = re.compile(r"\b[a-z][a-z0-9+.\-]*://\S+|\bwww\.\S+", re.I)
+_DRIVE_PATH_RX = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]")
+_NOT_THAT_RX = re.compile(r"\b(?:not|don'?t|isn'?t|except|without)\b", re.I)
+_FOLDER_NOUNS = frozenset({"folder", "project", "repo", "repository", "codebase",
+                           "workspace", "directory"})
+# Words that say nothing about WHICH folder is meant.
+_GENERIC_WORDS = _FOLDER_NOUNS | frozenset(
+    "a an the my this that it on in to new website site web app page html code file files".split())
+
+
+# Title: the real folders near the top of these roots, and whether all were seen
+def list_folders(roots, depth=NAMED_DEPTH, time_budget=NAMED_BUDGET,
+                 max_folders=NAMED_MAX_FOLDERS):
+    """([paths], complete). Skips dependency/build folders, dot-folders and
+    junctions; the roots themselves are not listed."""
+    deadline = time.monotonic() + time_budget
+    level = [os.path.abspath(r) for r in roots if r and os.path.isabs(r) and os.path.isdir(r)]
+    seen = {}
+    for _ in range(depth):
+        below = []
+        for folder in level:
+            if time.monotonic() > deadline or len(seen) > max_folders:
+                return list(seen.values()), False
+            try:
+                with os.scandir(folder) as entries:
+                    names = [e for e in entries if e.is_dir(follow_symlinks=False)]
+            except OSError:
+                continue
+            for e in names:
+                key = os.path.normcase(e.path)
+                if (key in seen or e.name.startswith(".") or is_excluded_dir(e.name)
+                        or _is_junction(e.path)):
+                    continue
+                seen[key] = e.path
+                below.append(e.path)
+        level = below
+    return list(seen.values()), True
+
+
+def _words(text):
+    return [m.group(0).casefold() for m in _WORD_RX.finditer(text)]
+
+
+def _inside(path, folder):
+    a, b = os.path.normcase(path), os.path.normcase(folder).rstrip("\\")
+    return a.startswith(b + "\\")
+
+
+# Title: the real folders a piece of the user's text names
+def match_named_folders(text, folders, places=None, answer=False):
+    """Every folder ``text`` can mean ([] none; more than one = unclear).
+    ``places``: {"desktop": path, ...}, which narrow the match ("the
+    portfolio on my desktop"). ``answer``: a reply to "which folder?", where
+    a bare name, a place or the start of one name is enough; in a request
+    the name must be written as it is on disk or stand next to a word like
+    "project"."""
+    text = _URL_RX.sub(" ", str(text or ""))
+    # A full path that did not resolve is never swapped for a similar name.
+    if _DRIVE_PATH_RX.search(text) or _NOT_THAT_RX.search(text):
+        return []
+    words = list(_WORD_RX.finditer(text))
+    low = [m.group(0).casefold() for m in words]
+    index = {}
+    for path in folders:
+        index.setdefault("".join(_words(os.path.basename(path))), []).append(path)
+    hits, spots = [], []                   # (start, end, path)
+    for i in range(len(low)):
+        if places and low[i] in places:
+            spots.append((i, i + 1, places[low[i]]))
+        for j in range(i + 1, min(len(low), i + _NAMED_WINDOW) + 1):
+            found = index.get("".join(low[i:j]))
+            if not found:
+                continue
+            whole = answer and i == 0 and j == len(low)
+            if not whole and all(w in _GENERIC_WORDS for w in low[i:j]):
+                continue
+            near = set(low[max(0, i - 1):j + 1]) & _FOLDER_NOUNS
+            raw = text[words[i].start():words[j - 1].end()]
+            for path in found:
+                name = os.path.basename(path)
+                as_written = raw.casefold() == name.casefold() and (
+                    re.search(r"[_\-.\d]", name)
+                    or (raw == name and re.search(r"[a-z][A-Z]", name)))
+                if answer or near or as_written:
+                    hits.append((i, j, path))
+    if not hits and answer:
+        core = list(low)
+        while core and core[0] in _GENERIC_WORDS:
+            core.pop(0)
+        while core and core[-1] in _GENERIC_WORDS:
+            core.pop()
+        if len("".join(core)) >= 4:
+            for path in folders:
+                name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", os.path.basename(path))
+                if _words(name)[:len(core)] == core:
+                    hits.append((0, len(low), path))
+    # "hello world project" is not also the folder "hello world".
+    hits = [h for h in hits if not any(
+        o[0] <= h[0] and h[1] <= o[1] and o[1] - o[0] > h[1] - h[0] for o in hits)]
+    if spots:
+        within = [h for h in hits if any(_inside(h[2], s[2]) for s in spots)]
+        hits = within or ([] if hits else (spots if answer else []))
+    # "src in portfolio": the inner one.
+    hits = [h for h in hits if not any(
+        o[:2] != h[:2] and _inside(o[2], h[2]) for o in hits)]
+    return list({os.path.normcase(h[2]): os.path.abspath(h[2]) for h in hits}.values())

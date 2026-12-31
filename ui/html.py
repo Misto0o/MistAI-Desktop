@@ -211,6 +211,7 @@ select{background:var(--surface2);color:var(--text);border:1px solid var(--borde
 .set-row-wide .set-ctrls{flex:1 1 280px;max-width:420px;min-width:0}
 .set-name{font-size:.84em;color:var(--text)}
 .set-hint{font-size:.7em;color:var(--muted2);line-height:1.4}
+.set-beta{font-size:.72em;border:1px solid currentColor;border-radius:4px;padding:0 4px;opacity:.75}
 .set-hint:empty,.set-reason:empty{display:none}
 .set-disclosure{font-size:.7em;color:var(--amber);line-height:1.4}
 .set-reason{font-size:.7em;color:var(--amber)}
@@ -454,6 +455,10 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
           <div class="set-row" data-label="Speech engine hearing recognition on this PC Google microphone voice private offline">
             <div class="set-text"><label class="set-name" for="sel-stt">Speech engine</label><span class="set-hint">On this PC keeps your voice here. Google sends it to Google.</span><span class="card-note" id="stt-note" role="status"></span></div>
             <select id="sel-stt" class="set-select"><option value="local">On this PC</option><option value="google">Google</option></select>
+          </div>
+          <div class="set-row" data-label="Hey Mist wake word beta hands free microphone listening voice">
+            <div class="set-text"><span class="set-name">"Hey Mist" <span class="set-beta">Beta</span></span><span class="set-hint">Say "Hey Mist", then your request. Talk and its shortcut always work too.</span><span class="set-disclosure">Keeps the microphone open. "Hey Mist" is recognized on this PC and nothing is saved; your request then goes to the speech engine above.</span><span class="card-note" id="hey-mist-note" role="status"></span></div>
+            <div class="sw" id="sw-hey-mist"></div>
           </div>
           <h3 class="set-group">Voice</h3>
           <div class="set-row set-row-wide" data-label="Voice picker neural edge-tts accent language search speech">
@@ -757,7 +762,7 @@ button:active:not(:disabled),.sw:active,.hint-chip:active,.res-link:active{trans
 </div>
 
 <script>
-let busy=false,wakeOn=false,capOn=false,ready=false,clapMode=false;
+let busy=false,wakeOn=false,heyMist=false,capOn=false,ready=false,clapMode=false;
 // sendInFlight: a UI-initiated ask_mistai() promise is pending. While true,
 // the periodic agent_busy poll must not flip the UI idle -- the promise's own
 // finally() is the authority for UI-initiated tasks. For VOICE-initiated tasks
@@ -796,7 +801,7 @@ const SETTING_SWITCHES=[['sw-wake','Listen for Welcome home'],['sw-cap','Subtitl
   ['sw-wh-vscode','Open my list and recap'],['sw-wh-details','Speak recap details'],
   ['sw-wh-launch','Listen at launch'],['sw-wh-clap','Clap-only mode'],
   ['sw-wh-combo','Require clap AND phrase'],['sw-briefing','Briefing at first launch'],
-  ['sw-typed-speech','Speak answers to typed requests']];
+  ['sw-typed-speech','Speak answers to typed requests'],['sw-hey-mist','Hey Mist (Beta)']];
 for(const [id,label] of SETTING_SWITCHES){
   const sw=document.getElementById(id);if(sw)makeSwitch(sw,label);
 }
@@ -838,6 +843,7 @@ window.addEventListener('pywebviewready',()=>{
   runStep('orb',loadOrbSetting);
   runStep('subtitles',loadSubtitles);
   runStep('wake',loadWakeState);
+  runStep('heymist',loadHeyMist);
   runStep('talk',loadTalkShortcut);
 });
 
@@ -871,7 +877,7 @@ function restoreStatus(){
   if(pttState==='waiting') setMistStatus('notice','Waiting for mic...');
   else if(pttState==='listening') setMistStatus('listening','Listening...');
   else if(busy) setMistStatus('listening', stopping ? 'Stopping...' : 'Working...');
-  else if(!wakeOn) setMistStatus('ready','Ready');
+  else if(!wakeOn) setMistStatus('ready',heyMist?'Ready: say "Hey Mist"':'Ready');
   else setMistStatus('listening',clapMode?'Listening for a double clap...':'Listening for Welcome home...');
 }
 
@@ -1319,7 +1325,7 @@ function openAPIModal(){
   openPopup(apiModal,{close:closeAPIModal,items:settingsFocusables});
   showCategory(settingsCat);
   setSearch.focus();
-  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('sttengine',loadSpeechEngine);runStep('voice',loadVoice);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('typedspeech',loadTypedSpeech);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
+  if(ready){runStep('sending',loadSendSetting);runStep('signins',loadSignins);runStep('prestart',loadPrestart);runStep('runlog',loadRunLog);runStep('welcome',loadWelcome);runStep('speech',loadSpeechLevel);runStep('sttengine',loadSpeechEngine);runStep('heymist',loadHeyMist);runStep('voice',loadVoice);runStep('talk',loadTalkShortcut);runStep('wake',loadWakeState);runStep('clip',loadClipHint);runStep('routines',loadRoutines);runStep('reminders',loadReminders);runStep('job',loadJob);runStep('briefing',loadBriefing);runStep('typedspeech',loadTypedSpeech);runStep('unfinished',loadUnfinished);runStep('neverread',loadNeverRead);}
 }
 function closeAPIModal(){
   if(!popupOpen(apiModal))return;
@@ -1681,6 +1687,21 @@ selStt.onchange=async()=>{
   if(!ready)return;
   try{showSpeechEngine(await pywebview.api.set_speech_engine(selStt.value));await loadWakeState();}
   catch(e){console.error('[speech engine] save failed:',e);await loadSpeechEngine();}
+};
+// SPEECH > HEARING "Hey Mist" (Api.get_hey_mist / set_hey_mist).
+const swHeyMist=document.getElementById('sw-hey-mist'),heyMistNote=document.getElementById('hey-mist-note');
+function showHeyMist(on){heyMist=!!on;setSw(swHeyMist,heyMist);if(pttNoteTimer===null)restoreStatus();}
+async function loadHeyMist(){
+  if(typeof pywebview.api.get_hey_mist!=='function')return;
+  try{const r=await pywebview.api.get_hey_mist();showHeyMist(r&&r.on);heyMistNote.textContent='';}
+  catch(e){console.error('[hey mist] could not load:',e);heyMistNote.textContent='Could not load this setting';}
+}
+swHeyMist.onclick=async()=>{
+  if(!ready)return;
+  try{
+    const r=await pywebview.api.set_hey_mist(!swHeyMist.classList.contains('on'));
+    showHeyMist(r&&r.on);heyMistNote.textContent=(r&&!r.success)?String(r.error||'Could not save this setting'):'';
+  }catch(e){console.error('[hey mist] save failed:',e);await loadHeyMist();}
 };
 // ASSISTANT > ANSWERS (Api.get_speak_typed_answers / set_speak_typed_answers).
 const swTypedSpeech=document.getElementById('sw-typed-speech'),typedSpeechNote=document.getElementById('typed-speech-note');
@@ -2873,6 +2894,7 @@ async function syncBusy(){
     const s=await pywebview.api.is_agent_busy();
     speaking=!!s.speaking;
     if(typeof s.listening==='boolean'&&s.listening!==wakeOn)setListening(s.listening);
+    if(typeof s.hey_mist==='boolean'&&s.hey_mist!==heyMist)showHeyMist(s.hey_mist);
     setOrb();
     if(s.busy||s.speaking)kickFastSync(0);
     if(s.busy){

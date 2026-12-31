@@ -36,7 +36,7 @@ keyboard
 pynput
 mouse
 selenium
-playwright
+playwright==1.66.1   # one version everywhere: it decides the Firefox (162.0.1) that the .exe, source and CI share a profile with
 browser-cookie3
 watchdog
 pystray

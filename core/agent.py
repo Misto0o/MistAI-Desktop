@@ -17,7 +17,7 @@ import time
 
 import requests
 
-from . import authority, guard, planner
+from . import authority, guard, planner, spoken
 from .config import (
     backend_post,
     with_owner,
@@ -815,6 +815,29 @@ ASK_REPEAT_REFUSAL = (
     "REFUSED: the user already said no to this question in this phase. Do not ask it "
     "again; choose a different approach, or call done with an honest report of what "
     "was and wasn't done.")
+
+
+# The project folder of an editing task that is not known yet (Api
+# _workspace_required_for_task): said before anything is written, asked once.
+FOLDER_UNKNOWN_NOTE = (
+    "[WORKSPACE] The project folder for this task is not known yet. Do not write file "
+    "contents before it is: ask_user once for the folder.")
+FOLDER_WORKED_NOTE = " Files in folders you already worked in may be edited: {folders}."
+FOLDER_ANSWER_HINT = "Please say the folder's name or its full path."
+FOLDER_KNOWN_NOTE = (
+    "[WORKSPACE] The user gave the project folder: {folder}. Inspect the target file "
+    "there before editing it.")
+FOLDER_ELSEWHERE_NOTE = (
+    "[OBSERVATION] '{action}' was NOT run: its target is not in that folder.")
+FOLDER_UNCLEAR_NOTE = (
+    "[WORKSPACE] That answer {why}, so the project folder is still not known. Do not ask "
+    "for it again and do not write files; do what else you can, or call done and say so.")
+FOLDER_ASKED_REFUSAL = (
+    "REFUSED: the user was already asked for the project folder. Do not ask again; call "
+    "done and say the folder is still needed.")
+FOLDER_UNKNOWN_SPEECH = (
+    "I don't know which folder the project is in, so I didn't change its files. "
+    "Tell me the folder's exact name or its full path.")
 
 
 def is_decline_answer(answer):
@@ -1717,6 +1740,8 @@ class AgentLoop:
                 kept = getattr(self.api, name, None)
                 if isinstance(kept, list):
                     kept.append(words)
+            if getattr(self.api, "_workspace_required_for_task", False):
+                self._take_folder_answer("", words)      # a path they gave counts
             self.api.memory.add_conversation("user", words)
             return STEP_IN_CORRECTION.format(words=words, dropped=dropped)
         return None if done else STEP_IN_CONTINUE.format(dropped=dropped)
@@ -1830,6 +1855,8 @@ class AgentLoop:
             card = self._confirmation_card("quick_message", parameter)
             question = self._confirmation_question("quick_message", parameter)
         set_confirm_card(self.api, question, card)
+        spoken.set_spoken_question(self.api, question,
+                                   lambda: spoken.message(parameter, open_chat=seen))
         return question
 
     # ---- _send_name_state: ask when the open chat's name differs (every send mode) ----
@@ -2441,11 +2468,125 @@ class AgentLoop:
             return False
         # Opening an *already trusted* project is not a file mutation.  Its
         # own handler validates the existing folder and trust evidence.
-        if action in {"write_file", "patch_json", "patch_file", "move_files", "copy_files"}:
+        if action in {"write_file", "patch_json", "patch_file"}:
+            # A file where Mist already wrote with the gate's leave; every
+            # later check (inspection, overwrite) still applies.
+            return not self._worked_folder_of(self._write_path(action, parameter))
+        if action in {"move_files", "copy_files"}:
             return True
         return action == "run_command" and bool(
             self._PROJECT_MUTATING_COMMAND_RX.search(str(parameter or ""))
         )
+
+    def _worked_folder_of(self, path):
+        worked_in = getattr(getattr(self.api, "workspace", None), "worked_in", None)
+        return worked_in(path) if path and callable(worked_in) else ""
+
+    # Title: the folders a command names that do not exist yet
+    def _folders_to_be_made(self, action, param):
+        if action != "run_command":
+            return []
+        try:
+            text = self.api._resolve_path_placeholders(str(param or ""))
+            _start, folder, _problem = guard.command_run_folder(text)
+            paths = guard.command_paths(command_timeout(text)[1], folder)
+            return [p for p in paths if not os.path.exists(p)]
+        except Exception:
+            return []
+
+    # Title: remember where Mist worked with the gate's leave
+    def _note_worked_folder(self, action, param, to_be_made, allowed):
+        """After a step that ran: the folder of a written file, or the folders
+        an approved command made. ``allowed``: the user said yes, or no
+        question was needed in a task without outside text. Broad folders
+        (home, Desktop, a drive) and protected ones are never noted."""
+        note = getattr(getattr(self.api, "workspace", None), "note_worked_in", None)
+        if not allowed or not callable(note):
+            return
+        try:
+            folders = [p for p in to_be_made if os.path.isdir(p)]
+            if action in {"write_file", "patch_json", "patch_file"}:
+                path = self._write_path(action, param)
+                folders = [os.path.dirname(os.path.abspath(path))] if path else []
+            entries = guard.protected_entries(self.api) if folders else ()
+            for folder in folders:
+                if not guard.protected_hit(folder, entries):
+                    note(folder)
+        except Exception as e:
+            print(f"  [Workspace] worked folder not noted ({type(e).__name__})")
+
+    # Title: ask the user something and wait for the answer
+    def _put_question(self, question, input_mode):
+        """The answer's text, or None (nothing heard or typed)."""
+        t_wait = time.monotonic()
+        with waiting_scope(self.api, "ask", input_mode, question):  # the orb waits
+            if input_mode == "voice":
+                dropped = tts_dropped_count(self.api.tts)
+                call_speech(self.api.speak, question, kind="question")
+                while self.api.tts.speaking:
+                    time.sleep(0.05)
+                profile = confirm_listen_profile()   # MISTAI_CONFIRM_LISTEN A/B
+                listen_kw = {} if profile == "shared" else {"profile": profile}
+                unheard = getattr(self.api, "_answer_unheard_question", None)
+                deaf = getattr(self.api, "_speech_unavailable", None)
+                if ((tts_dropped_count(self.api.tts) != dropped
+                     or (callable(deaf) and deaf())) and callable(unheard)):
+                    # No voice spoke it, or nothing can hear the answer:
+                    # on screen, with the full wait.
+                    answer = unheard(question, timeout=60, listen_timeout=10, **listen_kw)
+                else:
+                    answer = self.api._listen_once(timeout=10, **listen_kw)
+            else:
+                answer = self.api._get_text_answer(question, timeout=60)
+        self.note_user_wait(time.monotonic() - t_wait)
+        return answer
+
+    # Title: the one question for an unknown project folder
+    def _folder_question(self, action, param):
+        """Names the folder the held step would use, when it is a real and
+        ordinary one, so a plain yes is an answer too."""
+        folder = ""
+        if action in {"write_file", "patch_json", "patch_file"}:
+            path = self._write_path(action, param)
+            folder = os.path.dirname(os.path.abspath(path)) if path else ""
+        if folder and os.path.isdir(folder) and not guard.protected_hit(
+                folder, guard.protected_entries(self.api)):
+            return (f"Is the project folder {folder} ? Please say yes, or say the right "
+                    "folder's name or its full path.")
+        return f"Which folder is the project in? {FOLDER_ANSWER_HINT}"
+
+    # Title: is the held step's target in the folder the user gave?
+    def _targets_folder(self, action, param, folder):
+        root = os.path.normcase(os.path.abspath(folder)).rstrip("\\") + "\\"
+        if action in {"write_file", "patch_json", "patch_file"}:
+            path = self._write_path(action, param)
+            return bool(path) and os.path.normcase(os.path.abspath(path)).startswith(root)
+        if action != "run_command":
+            return False
+        text = self.api._resolve_path_placeholders(str(param or ""))
+        paths = guard.command_paths(command_timeout(text)[1],
+                                    guard.command_run_folder(text)[1])
+        return bool(paths) and all(
+            (os.path.normcase(os.path.abspath(p)) + "\\").startswith(root) for p in paths)
+
+    # Title: what an ask_user answer says about the project folder
+    def _take_folder_answer(self, question, answer):
+        """The folders it can mean (Api._note_folder_answer)."""
+        take = getattr(self.api, "_note_folder_answer", None)
+        if not callable(take):
+            return []
+        try:
+            return list(take(question, answer) or [])
+        except Exception as e:
+            print(f"  [Workspace] answer not read ({type(e).__name__})")
+            return []
+
+    def _folder_unknown_end(self, steps_taken, step_times):
+        print("  [Workspace] project folder still unknown; the phase ends")
+        call_speech(self.api.speak, FOLDER_UNKNOWN_SPEECH, kind="error")
+        self._print_step_times(steps_taken, step_times)
+        return {"success": False, "error": "project folder unknown",
+                "speech": FOLDER_UNKNOWN_SPEECH, "steps": steps_taken}
 
     def _existing_file_needs_inspection(self, action, parameter):
         if action not in {"write_file", "patch_json", "patch_file"} or "|||" not in str(parameter):
@@ -2696,6 +2837,26 @@ class AgentLoop:
             path = self.api._resolve_path_placeholders(text.strip('"').strip())
             return boxed("This file already exists. Save over it and replace it?", path, "File")
         return boxed(f"This will run: {action}. Proceed?", text, "Parameter", warning=undo)
+
+    # Title: what the voice says for a confirmation (core/spoken.py)
+    def _spoken_question(self, action, parameter, request=""):
+        """The kind of step, its risks and a message's recipient; the box
+        keeps the details. The facts are the ones _confirmation_question uses."""
+        untrusted = (write_untrusted(self.api) if action in FILE_WRITE_ACTIONS
+                     else task_untrusted(self.api))
+        facts = {"untrusted": untrusted}
+        if action in FILE_WRITE_ACTIONS:
+            path = self._write_path(action, parameter)
+            exists = bool(path) and os.path.exists(path)
+            facts.update(path=path, exists=exists, reason=write_verdict(
+                path, self._work_dirs() or (), untrusted, exists, request)[1])
+        elif action == "run_command":
+            facts["folder"] = guard.command_run_folder(
+                parameter, getattr(self.api, "_resolve_path_placeholders", None))[1] or ""
+        elif action == "routine":
+            facts["routine"] = self._routine_preview(parameter)
+        return spoken.for_step(action, parameter, window=self._send_window(action, parameter),
+                               **facts)
 
     # Title: the window a sending key would go to, for the question and the check after it
     def _send_window(self, action, parameter):
@@ -3016,6 +3177,12 @@ class AgentLoop:
 
     def _loop_steps(self, task, model, gender, input_mode, on_step, hint_text=None):
         history = []
+        if getattr(self.api, "_workspace_required_for_task", False):
+            note = FOLDER_UNKNOWN_NOTE
+            worked = getattr(getattr(self.api, "workspace", None), "worked_folders", None)
+            if worked:
+                note += FOLDER_WORKED_NOTE.format(folders="; ".join(list(worked.values())[-3:]))
+            history.append({"role": "user", "content": note})
         # READ-type observations still shown in full: (history index,
         # full result text as shown, shrunk form). Only the newest
         # KEEP_FULL_READS stay full when history is resent.
@@ -3522,18 +3689,40 @@ class AgentLoop:
             # read-only inspection and ask_user available, but refuses the
             # blank-template path when VS Code/project state is unknown.
             if self._workspace_mutation_is_blocked(action, param):
-                refuse = (
-                    "REFUSED: this is a project/file mutation task but no workspace "
-                    "root was established from an explicit path or reliable VS Code "
-                    "evidence. Do not create a template or write project files. Use "
-                    "ask_user for the project folder, then inspect existing files."
-                )
-                print(f"  [Refused] {refuse}")
+                # Asked here, with the step held: once the folder is known the
+                # same step goes on and its contents are not written again.
+                print("  [Workspace] step held: the project folder is not known")
                 if on_step:
                     on_step(steps_taken, "workspace_required", str(param), "")
-                history.append({"role": "assistant", "content": json.dumps(cmd)})
-                history.append({"role": "user", "content": f"[OBSERVATION] {refuse}"})
-                continue
+                if getattr(self.api, "_folder_asked", False):
+                    return self._folder_unknown_end(steps_taken, step_times)
+                self.api._folder_asked = True
+                question = self._folder_question(action, param)
+                print("  [AskUser] asked")
+                answer = self._put_question(question, input_mode)
+                if (self.api._stop_requested.is_set() or self.api._normalize_utterance(answer)
+                        in self.api._VOICE_STOP_WORDS):
+                    return {"success": False, "error": "Stopped by user"}
+                if not answer:
+                    print("  [AskUser] No response heard -- pausing, not guessing")
+                    self.api.memory.add_action("ask_user", False)
+                    return {"success": False, "error": "No response to question -- task paused",
+                            "speech": ""}
+                print(f"  [AskUser] answered ({len(str(answer).split())} words)")
+                if getattr(self.api, "_user_words", None):
+                    self.api._user_words.append(str(answer))
+                found = self._take_folder_answer(question, answer)
+                self.api.memory.add_action("ask_user", len(found) == 1)
+                if len(found) != 1:
+                    return self._folder_unknown_end(steps_taken, step_times)
+                acted = True
+                history.append({"role": "user", "content":
+                                FOLDER_KNOWN_NOTE.format(folder=found[0])})
+                if not self._targets_folder(action, param, found[0]):
+                    history.append({"role": "assistant", "content": json.dumps(cmd)})
+                    history.append({"role": "user", "content":
+                                    FOLDER_ELSEWHERE_NOTE.format(action=action)})
+                    continue
 
             if self._existing_file_needs_inspection(action, param):
                 refuse = (
@@ -3805,6 +3994,7 @@ class AgentLoop:
                 confirm_q = gate.question
                 send_window = self._send_window(action, param)
                 set_confirm_card(self.api, confirm_q, gate.card)
+                spoken.set_spoken_question(self.api, confirm_q, gate.spoken)
                 self._log_ask(confirm_reason)
                 verdict = self._ask_confirmation(confirm_q, input_mode,
                                                  offer_remember=offer_remember)
@@ -4035,30 +4225,23 @@ class AgentLoop:
                     history.append({"role": "user",
                                     "content": f"[OBSERVATION] {ASK_REPEAT_REFUSAL}"})
                     continue
+                folder_question = (getattr(self.api, "_workspace_required_for_task", False)
+                                   and callable(getattr(self.api, "_is_folder_question", None))
+                                   and self.api._is_folder_question(question))
+                if folder_question and getattr(self.api, "_folder_asked", False):
+                    print("  [AskUser] refused: the project folder was already asked for")
+                    if on_step:
+                        on_step(steps_taken, "refused", "", "")
+                    history.append({"role": "assistant", "content": json.dumps(cmd)})
+                    history.append({"role": "user",
+                                    "content": f"[OBSERVATION] {FOLDER_ASKED_REFUSAL}"})
+                    continue
+                if folder_question:
+                    self.api._folder_asked = True
+                    question = f"{question} {FOLDER_ANSWER_HINT}"
                 print("  [AskUser] asked")             # never the question's text
 
-                t_wait = time.monotonic()
-                with waiting_scope(self.api, "ask", input_mode, question):  # the orb waits
-                    if input_mode == "voice":
-                        dropped = tts_dropped_count(self.api.tts)
-                        call_speech(self.api.speak, question, kind="question")
-                        while self.api.tts.speaking:
-                            time.sleep(0.05)
-                        profile = confirm_listen_profile()   # MISTAI_CONFIRM_LISTEN A/B
-                        listen_kw = {} if profile == "shared" else {"profile": profile}
-                        unheard = getattr(self.api, "_answer_unheard_question", None)
-                        deaf = getattr(self.api, "_speech_unavailable", None)
-                        if ((tts_dropped_count(self.api.tts) != dropped
-                             or (callable(deaf) and deaf())) and callable(unheard)):
-                            # No voice spoke it, or nothing can hear the answer:
-                            # on screen, with the full wait.
-                            answer = unheard(question, timeout=60, listen_timeout=10,
-                                             **listen_kw)
-                        else:
-                            answer = self.api._listen_once(timeout=10, **listen_kw)
-                    else:
-                        answer = self.api._get_text_answer(question, timeout=60)
-                self.note_user_wait(time.monotonic() - t_wait)
+                answer = self._put_question(question, input_mode)
 
                 if self.api._stop_requested.is_set():
                     return {"success": False, "error": "Stopped by user"}
@@ -4086,20 +4269,12 @@ class AgentLoop:
                 if getattr(self.api, "_user_words", None):
                     self.api._user_words.append(str(answer))
                 acted = True   # the user's answer may itself settle the task
-                # A user can supply the missing project path in response to
-                # this question.  Re-run only the evidence-based discovery
-                # path on that user answer; never derive a workspace from a
-                # model-selected action parameter.
-                established = False
-                if getattr(self.api, "_workspace_required_for_task", False):
-                    establish_workspace = getattr(
-                        self.api, "_establish_workspace_for_task", None
-                    )
-                    if callable(establish_workspace):
-                        try:
-                            established = bool(establish_workspace(answer))
-                        except Exception:
-                            established = False
+                # A user can supply the missing project folder in response to
+                # this question: only that answer (or a yes to the folder the
+                # question names) counts, never a model-selected parameter.
+                was_required = getattr(self.api, "_workspace_required_for_task", False)
+                folders = self._take_folder_answer(question, answer)
+                established = was_required and len(folders) == 1
                 if is_decline_answer(answer):
                     print("  [AskUser] declined")
                     self.api.memory.add_action("ask_user", False)
@@ -4121,16 +4296,13 @@ class AgentLoop:
                 empty_lists = 0
                 vision_reads = 0
                 if established:
-                    history.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "[WORKSPACE] The user explicitly supplied a valid "
-                                "project path. The workspace is now established; "
-                                "inspect the target file before editing it."
-                            ),
-                        }
-                    )
+                    history.append({"role": "user", "content":
+                                    FOLDER_KNOWN_NOTE.format(folder=folders[0])})
+                elif folder_question:
+                    why = ("matches more than one folder: " + "; ".join(folders[:4])
+                           if folders else "matches no folder found on this PC")
+                    history.append({"role": "user", "content":
+                                    FOLDER_UNCLEAR_NOTE.format(why=why)})
                 self.api.memory.add_action("ask_user", True)
                 continue
 
@@ -4205,6 +4377,7 @@ class AgentLoop:
                                            if gate_confirmed and gate.guard_reason else None)
             self.api._gate_confirmed = (action, str(param)) if gate_confirmed else None
             self.api._confirm_reason = confirm_reason if gate_confirmed else None
+            to_be_made = self._folders_to_be_made(action, param) if gate_confirmed else []
             try:
                 res = self.api.executor.run(action, param)
             finally:
@@ -4258,6 +4431,9 @@ class AgentLoop:
                     executed_action == "watch_window" and not res.success):
                 watch_route_noted = True
             executed_param = getattr(res, "parameter", param)
+            if success:
+                self._note_worked_folder(executed_action, executed_param, to_be_made,
+                                         gate_confirmed or (not needs_confirm and not untrusted_now))
             last_executed = executed_action
             acted = True
             if INCOMPLETE_MARK in str(result_text or ""):

@@ -1145,6 +1145,17 @@ def hold_card(action, param, d, api=None, again=False):
                         warning=warning)
 
 
+# Title: what the voice says for a hold (core/spoken.py), beside its card
+def _attach_spoken(api, question, action, param, d, again=False):
+    from . import spoken                  # imported here: spoken reads this module's verbs
+
+    folder = ""
+    if action == "run_command":
+        folder = command_run_folder(param, getattr(api, "_resolve_path_placeholders", None))[1]
+    spoken.set_spoken_question(
+        api, question, lambda: spoken.for_hold(action, param, d, folder=folder or "", again=again))
+
+
 def _ask(api, question, reason=""):
     ask = getattr(api, "_guard_ask", None)
     if not callable(ask):
@@ -1176,6 +1187,7 @@ def gate(api, action, param):
     pre = getattr(api, "_guard_preapproved", None) == (action, str(param), d.reason)
     if not pre:
         set_confirm_card(api, d.question, hold_card(action, param, d, api))
+        _attach_spoken(api, d.question, action, param, d)
         verdict = _ask(api, d.question, d.reason)
         if verdict != "yes":
             outcome = {"no-prompt": "no-prompt", None: "stopped"}.get(verdict, "denied")
@@ -1187,6 +1199,7 @@ def gate(api, action, param):
         again = (f"{d.protected} is a protected location. Really {d.what}? "
                  "Say yes again only if you are sure.")
         set_confirm_card(api, again, hold_card(action, param, d, api, again=True))
+        _attach_spoken(api, again, action, param, d, again=True)
         verdict = _ask(api, again, "protected location")
         if verdict != "yes":
             outcome = {"no-prompt": "no-prompt", None: "stopped"}.get(verdict, "denied")

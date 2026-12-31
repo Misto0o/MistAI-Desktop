@@ -1,0 +1,12 @@
+Models for the "Hey Mist" wake word.
+
+hey_mist.onnx           MistAI's own wake word model.
+melspectrogram.onnx     From openWakeWord (https://github.com/dscripka/openWakeWord),
+embedding_model.onnx    Apache License 2.0. The embedding is based on Google's speech_embedding
+                        model, Apache License 2.0.
+                        openWakeWord's ready-made wake words ("hey jarvis" and others)
+                        are non-commercial and are NOT included.
+silero_vad.onnx         Silero VAD (https://github.com/snakers4/silero-vad), MIT License.
+
+Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+MIT License: https://opensource.org/license/mit

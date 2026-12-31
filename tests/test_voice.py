@@ -95,6 +95,7 @@
 #   88. NARRATION STREAM LIFECYCLE TESTS
 #   89. ON-PC SPEECH ENGINE
 #   90. TALKING TO A RUNNING TASK
+#   91. HEY MIST
 # ============================================================
 
 """Wake word, push-to-talk, voice turns, voice timing and diagnostics."""
@@ -253,9 +254,9 @@ def test_the_wake_loop_counts_clips_sent_and_logs_every_tenth(capsys):
 def test_the_wake_loop_counts_before_each_speech_to_text_call():
     import inspect
 
-    src = inspect.getsource(Api._google_wake_loop)
+    src = inspect.getsource(Api._wake_clip_text)
     assert src.index("self._count_wake_clip()") < src.index("stt.transcribe(rec, audio)")
-    assert "cal.note" in src
+    assert "cal.note" in inspect.getsource(Api._set_wake_threshold)
 
 
 @pytest.mark.parametrize("measured,expected", [(5, 60), (5000, 1500)])
@@ -4598,7 +4599,8 @@ def test_the_sanitizer_never_touches_chat_or_answer_text():
         for path in (_SAN_ROOT / d).rglob("*.py"):
             if "clean_for_speech" in path.read_text(encoding="utf-8"):
                 users.append(path.relative_to(_SAN_ROOT).as_posix())
-    assert sorted(users) == ["core/api.py", "core/tts.py"]
+    # spoken.py builds only what is SAID for a confirmation, never the box.
+    assert sorted(users) == ["core/api.py", "core/spoken.py", "core/tts.py"]
     api_src = (_SAN_ROOT / "core" / "api.py").read_text(encoding="utf-8")
     assert api_src.count("clean_for_speech(") == 1        # only inside _clean_spoken
 
@@ -6820,3 +6822,265 @@ def test_the_pause_prompt_closes_when_answered_by_voice(tmp_path):
                " String(inp.dataset.answering) + '|' + inp.placeholder + '|' + busy"}])
     assert r["actions"][-1]["errors"] == []
     assert r["actions"][-1]["text"] == "false|Tell MistAI what to do...|true"
+
+
+# ============================================================
+# HEY MIST
+# ============================================================
+# core/hey_mist.py on the listening loop's own microphone. The detector is a
+# stand-in that fires at a chosen chunk; the sound counts up, so a test can see
+# that nothing between the wake and the command was lost.
+
+class _HeyDetector:
+    def __init__(self, *fire_at):
+        self.fire_at, self.fed = set(fire_at), 0
+
+    def feed(self, chunk, width, rate, now=None):
+        self.fed += 1
+        return self.fed in self.fire_at
+
+
+class _HeyRec:
+    """Push-to-talk's recognizer: reads 40 chunks, then hears ``text``."""
+
+    pause_threshold = non_speaking_duration = 0.5
+    energy_threshold = 300
+
+    def __init__(self, text):
+        self.text, self.clips = text, []
+
+    def listen(self, src, timeout=None, phrase_time_limit=None):
+        self.clips.append(b"".join(src.stream.read(src.CHUNK) for _ in range(40)))
+        if self.text is None:
+            raise sr.WaitTimeoutError("nothing said")
+        return object()
+
+    def recognize_google(self, _audio):
+        return self.text
+
+
+def _hey_api(monkeypatch, text="open notepad", fire_at=(20,), saved=None, data=None,
+             transcripts=()):
+    import numpy as np
+
+    if data is None:
+        data = np.arange(1, 1024 * 400, dtype=np.int64).astype("<i2").tobytes()
+    api = _clap_loop_api(monkeypatch, _room(0.1, 1), saved=saved, transcripts=transcripts)
+    api.microphone = _ClapMic(data)
+    monkeypatch.setattr(api_mod.time, "sleep", lambda s: threading.Event().wait(min(s, 0.01)))
+    if saved is None:
+        api._wake_enabled.clear()
+    api._ptt_waiting, api._listen_waiting = threading.Event(), threading.Event()
+    api._awaiting_text_answer = threading.Event()
+    api._hey_mist_on, api._hey_mist_model = True, _HeyDetector(*fire_at)
+    api.ptt_recognizer = _HeyRec(text)
+    api.events, api.asked, api.turn_over = [], [], threading.Event()
+    api._notify_js = api.events.append
+
+    def ask(message, model=None, gender=None, input_mode="text"):
+        api.asked.append((message, input_mode))
+        return {"success": True}
+
+    api.ask_mistai = ask
+    real_turn = api._ptt_turn
+
+    def turn(woken=False):
+        try:
+            real_turn(woken=woken)
+        finally:
+            api._wake_shutdown.set()
+            api.turn_over.set()
+
+    api._ptt_turn = turn
+    return api
+
+
+def test_hey_mist_is_one_talk_turn_on_the_same_open_microphone(monkeypatch):
+    sounds = []
+    monkeypatch.setattr(api_mod.hey_mist, "play_sound", sounds.append)
+    api = _hey_api(monkeypatch)
+    api._google_wake_loop()
+    assert api.turn_over.wait(5)
+    assert sounds == ["wake"] and api.asked == [("open notepad", "voice")]
+    assert _states(api)[:2] == ['handleListenState("waiting","")', 'handleListenState("listening","")']
+    assert api.microphone.opened == 1                       # handed over, never opened twice
+    clip, = api.ptt_recognizer.clips                        # one listen: no follow-up
+    whole = api.microphone.source.data
+    at = whole.index(clip[:4096])
+    assert whole[at:at + len(clip)] == clip                 # nothing lost in the handover
+    assert at < 20 * 2048                                   # and it starts just before the wake
+    assert not api._mic_lock.locked() and not api._conversation_lock.locked()
+    assert not api._ptt_waiting.is_set() and "_hey_mist_chunks" not in api.__dict__
+
+
+@pytest.mark.parametrize("text", [None, "", "Mist.", "Hey Mist", "missed"])
+def test_hey_mist_with_nothing_after_it_ends_quietly(monkeypatch, text):
+    api = _hey_api(monkeypatch, text=text)
+    api._google_wake_loop()
+    assert api.turn_over.wait(5)
+    assert api.asked == [] and _states(api)[-1] == 'handleListenState("idle","")'
+    assert not any("handleVoiceTurn" in e or "catch" in e for e in api.events)
+
+
+@pytest.mark.parametrize("block", ["speaking", "task", "conversation", "question", "_ptt_waiting",
+                                   "_listen_waiting", "_awaiting_text_answer"])
+def test_hey_mist_leaves_the_microphone_closed(monkeypatch, block):
+    api = _hey_api(monkeypatch, fire_at=(1,))
+    if block == "speaking":
+        api.tts.speaking = True
+    elif block == "task":
+        api._agent_lock.acquire()
+    elif block == "conversation":
+        api._conversation_lock.acquire()
+    elif block == "question":
+        api._question_open = 1
+    else:
+        getattr(api, block).set()
+    for _ in range(3):
+        api._hey_mist_pass(api._hey_mist_model, None, None, {}, False)
+    assert api.microphone.opened == 0 and not api._mic_lock.locked() and api.asked == []
+
+
+def test_hey_mist_closes_the_microphone_when_mist_starts_talking(monkeypatch):
+    api = _hey_api(monkeypatch, fire_at=())
+    det = api._hey_mist_model
+    feed = det.feed
+
+    def talk_soon(*a, **k):
+        api.tts.speaking = det.fed >= 4
+        return feed(*a, **k)
+
+    det.feed = talk_soon
+    api._hey_mist_pass(det, None, None, {}, False)
+    assert det.fed == 5 and api.microphone.stream is None and not api._mic_lock.locked()
+
+
+def test_hey_mist_claps_and_the_phrase_share_one_open_microphone(monkeypatch):
+    api = _hey_api(monkeypatch, fire_at=(), saved={}, data=_pcm(_double(sec=8.0)),
+                   transcripts=["i'm home"])
+    api._welcome_trigger = lambda source, kind="preset", heard_at=None: api.triggered.append(source)
+    from core.tts import WakeCalibration
+
+    cal = WakeCalibration()
+    cal.calibrated(300, api_mod.time.monotonic())
+    api._hey_mist_pass(api._hey_mist_model, api_mod.sr.Recognizer(), cal,
+                       {"detector": None, "meter": None}, False)
+    for t in [t for t in threading.enumerate() if t.name == "WakeClip"]:
+        t.join(5)
+    assert sorted(set(api.triggered)) == ["clap", "wake"]
+    assert api.microphone.opened == 1 and api._hey_mist_model.fed > 100
+
+
+def test_hey_mist_alone_sends_no_clip_anywhere(monkeypatch):
+    api = _hey_api(monkeypatch, fire_at=(), data=_pcm(_speech(4.0, 6000)))
+    api._hey_mist_pass(api._hey_mist_model, api_mod.sr.Recognizer(), None,
+                       {"detector": None, "meter": None}, False)
+    assert api._hey_mist_model.fed > 100 and api.sent == [] and api.triggered == []
+
+
+def test_hey_mist_is_off_until_turned_on_and_is_remembered(monkeypatch):
+    rows, started = {}, []
+    api = Api.__new__(Api)
+    api._wake_lock = threading.Lock()
+    api.memory = SimpleNamespace(get_profile=lambda k, d=None: rows.get(k, d),
+                                 set_profile=rows.__setitem__)
+    api._start_wake_worker = lambda: started.append(1)
+    monkeypatch.setattr(api_mod.hey_mist, "Detector", _HeyDetector)
+    assert api.start_hey_mist_if_enabled() is False and started == []
+    assert api.get_hey_mist() == {"on": False}
+    assert api.set_hey_mist(True) == {"success": True, "on": True, "error": ""}
+    assert rows == {"hey_mist": "1"} and started == [1] and api.get_hey_mist()["on"] is True
+    api._hey_mist_on = False                                # the next launch
+    assert api.start_hey_mist_if_enabled() is True and len(started) == 2
+    assert api.set_hey_mist(False)["on"] is False and rows == {"hey_mist": "0"}
+
+
+def test_hey_mist_without_its_model_stays_off_and_says_so(monkeypatch):
+    def broken():
+        raise FileNotFoundError
+
+    rows = {}
+    api = Api.__new__(Api)
+    api._wake_lock = threading.Lock()
+    api.memory = SimpleNamespace(set_profile=rows.__setitem__)
+    monkeypatch.setattr(api_mod.hey_mist, "Detector", broken)
+    r = api.set_hey_mist(True)
+    assert r == {"success": False, "on": False, "error": api_mod.hey_mist.UNAVAILABLE_MESSAGE}
+    assert rows == {} and api.get_hey_mist() == {"on": False}
+
+
+@pytest.mark.parametrize("heard,command", [
+    ("Hey Mist, open notepad", "open notepad"), ("Missed what time is it?", "what time is it?"),
+    ("mist. stop", "stop"), ("Open the mist folder", "Open the mist folder"),
+    ("mister smith called", "mister smith called"), ("hey there", "hey there")])
+def test_what_is_left_of_the_wake_word_is_not_part_of_the_command(heard, command):
+    from core.hey_mist import without_wake_word
+
+    assert without_wake_word(heard) == command
+
+
+def test_only_mistais_own_wake_word_is_shipped():
+    from pathlib import Path
+
+    from core import hey_mist
+
+    folder = Path(hey_mist.model_dir())
+    assert {p.name for p in folder.iterdir()} == set(hey_mist.MODEL_FILES) | {"NOTICE.txt"}
+    spec = (folder.parent / "MistAI.spec").read_text(encoding="utf-8")
+    assert "jarvis" not in spec and "'openwakeword'" not in spec
+
+
+def test_the_real_detector_stays_silent_on_quiet_noise_and_speech_like_sound():
+    from core.hey_mist import THRESHOLD, Detector
+
+    assert THRESHOLD == 0.5
+    det = Detector()
+    pcm = _pcm(_room(2.0, 30) + _speech(2.0, 6000))
+    assert not any(det.feed(pcm[i:i + 2048], 2, CLAP_RATE) for i in range(0, len(pcm), 2048))
+
+
+@pytest.mark.parametrize("rate", [44100, 48000, 16000])
+def test_the_resampler_keeps_the_voice_and_drops_what_would_fold_into_it(rate):
+    import numpy as np
+
+    from core.hey_mist import To16k
+
+    def level(hz):
+        x = (8000 * np.sin(2 * np.pi * hz * np.arange(rate * 2) / rate)).astype(np.int16)
+        r = To16k(rate)
+        out = np.concatenate([r.feed(x[i:i + 1000]) for i in range(0, len(x), 1000)])
+        assert abs(len(out) - 32000) <= 1
+        return float(np.sqrt(np.mean(out[1000:-1000].astype(float) ** 2)))
+
+    assert level(1000) == pytest.approx(8000 / 2 ** 0.5, rel=0.03)
+    if rate != 16000:
+        assert level(12000) < 60
+
+
+def test_short_sounds_are_valid_and_short():
+    import io
+    import wave
+
+    from core.hey_mist import SOUNDS, sound_wav
+
+    for name in SOUNDS:
+        with wave.open(io.BytesIO(sound_wav(name))) as f:
+            assert 0.1 < f.getnframes() / f.getframerate() < 0.25
+
+
+def test_the_loops_listen_ends_when_mist_talks(monkeypatch):
+    api = _clap_loop_api(monkeypatch, _room(1.0, 30))
+    with api.microphone as src:
+        talk = api._yield_to_talk(src, SimpleNamespace(energy_threshold=300))
+        assert talk.read(1024) and not talk.stopped
+        api.tts.speaking = True
+        assert talk.read(1024) == b"" and talk.stopped
+
+
+@needs_node
+def test_the_page_shows_and_switches_hey_mist(tmp_path):
+    r = _run_page(tmp_path, actions=[
+        {"js": "showHeyMist(true)"},
+        {"js": "showHeyMist(false)"}])
+    assert r["actions"][0]["errors"] == [] and r["actions"][0]["text"] == 'Ready: say "Hey Mist"'
+    assert r["actions"][1]["text"] == "Ready"

@@ -4551,7 +4551,10 @@ def test_the_loop_takes_guard_waits_out_of_exec_and_times_both_questions():
 
     src = inspect.getsource(AgentLoop._loop_steps)
     assert 'record_time("exec", max(0.0, time.monotonic() - t0 - waited)' in src
-    assert src.count("self.note_user_wait(") >= 1                         # ask_user
+    # ask_user and the project folder question both wait in _put_question.
+    assert src.count("self._put_question(question, input_mode)") == 2
+    assert "_get_text_answer(" not in src and "_listen_once(" not in src
+    assert "self.note_user_wait(" in inspect.getsource(AgentLoop._put_question)
     assert "self.note_user_wait(" in inspect.getsource(AgentLoop._ask_confirmation)
 
 
