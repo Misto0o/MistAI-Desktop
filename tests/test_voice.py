@@ -6832,6 +6832,8 @@ def test_the_pause_prompt_closes_when_answered_by_voice(tmp_path):
 # that nothing between the wake and the command was lost.
 
 class _HeyDetector:
+    threshold, fired_score = 0.5, 0.8765
+
     def __init__(self, *fire_at):
         self.fire_at, self.fed = set(fire_at), 0
 
@@ -6976,6 +6978,191 @@ def test_hey_mist_alone_sends_no_clip_anywhere(monkeypatch):
     api._hey_mist_pass(api._hey_mist_model, api_mod.sr.Recognizer(), None,
                        {"detector": None, "meter": None}, False)
     assert api._hey_mist_model.fed > 100 and api.sent == [] and api.triggered == []
+
+
+class _EscKeys:
+    """live_state.InputWatch's stand-in: esc() is Esc pressed twice."""
+
+    made = []
+
+    def __init__(self, on_input, on_stop, counts, keys_only=False):
+        assert keys_only and not counts(False)
+        self.esc, self.log = on_stop, []
+        self.made.append(self)
+
+    def start(self):
+        self.log.append("start")
+
+    def stop(self):
+        self.log.append("stop")
+
+
+def _esc_api(monkeypatch, **k):
+    monkeypatch.setattr(_EscKeys, "made", [])
+    monkeypatch.setattr(live_state, "InputWatch", _EscKeys)
+    api = _hey_api(monkeypatch, **k)
+    api.cut = []
+    api.tts.interrupt = lambda: api.cut.append("speech")
+    monkeypatch.setattr(api_mod.hey_mist, "stop_sound", lambda: api.cut.append("chime"))
+    return api
+
+
+def _back_to_waiting(api):
+    """Nothing was sent or shown, the orb is idle and the mic is free again."""
+    assert api.turn_over.wait(5)
+    keys, = _EscKeys.made
+    assert keys.log == ["start", "stop"] and api.cut == ["chime", "speech"]
+    assert api.asked == [] and _states(api)[-1] == 'handleListenState("idle","")'
+    assert not any("handleVoiceTurn" in e or "handleSystemNote" in e for e in api.events)
+    assert not api._ptt_stop_event().is_set() and "_hey_mist_chunks" not in api.__dict__
+    assert api._hey_mist_cancel is None and not api._hey_mist_must_wait()
+    keys.esc()                                              # late presses: nothing left to cancel
+    assert not api._ptt_stop_event().is_set() and api.cut == ["chime", "speech"]
+
+
+def test_esc_twice_while_it_listens_cancels_the_wake(monkeypatch):
+    api = _esc_api(monkeypatch)
+    rec, listen = api.ptt_recognizer, api.ptt_recognizer.listen
+    rec.recognize_google = lambda _a: pytest.fail("a cancelled clip was read")
+
+    def talk(src, **k):
+        rec.heard_speech = True                             # words were already said
+        _EscKeys.made[0].esc()
+        assert src.stream.read(src.CHUNK) == b""            # the listen ends within a chunk
+        return listen(src, **k)
+
+    rec.listen = talk
+    api._google_wake_loop()
+    _back_to_waiting(api)
+
+
+def test_esc_twice_before_the_turn_starts_opens_no_listen(monkeypatch):
+    api = _esc_api(monkeypatch)
+    monkeypatch.setattr(api_mod.hey_mist, "play_sound", lambda name: _EscKeys.made[0].esc())
+    api._google_wake_loop()
+    _back_to_waiting(api)
+    assert api.ptt_recognizer.clips == []
+
+
+def test_esc_twice_during_transcription_does_not_wait_for_the_words(monkeypatch):
+    api = _esc_api(monkeypatch)
+    go, read = threading.Event(), threading.Event()
+
+    def slow(_audio):
+        _EscKeys.made[0].esc()
+        assert go.wait(5)
+        read.set()
+        return "sir, delete everything"
+
+    api.ptt_recognizer.recognize_google = slow
+    api._detect_gender_address = lambda text: pytest.fail("cancelled words were used")
+    api._google_wake_loop()
+    _back_to_waiting(api)                                   # while the engine still works
+    assert not read.is_set()
+    go.set()
+    assert read.wait(5) and api.asked == []
+
+
+def test_a_cancelled_wake_can_be_followed_by_another(monkeypatch):
+    api = _esc_api(monkeypatch, fire_at=(20, 60))
+    rec, listen, turns = api.ptt_recognizer, api.ptt_recognizer.listen, []
+
+    def turn(woken=False):
+        try:
+            Api._ptt_turn(api, woken=woken)
+        finally:
+            turns.append(1)
+            if len(turns) == 2:
+                api._wake_shutdown.set()
+                api.turn_over.set()
+
+    def talk(src, **k):
+        if not turns:
+            _EscKeys.made[0].esc()
+        return listen(src, **k)
+
+    api._ptt_turn, rec.listen = turn, talk
+    api._google_wake_loop()
+    assert api.turn_over.wait(5)
+    assert api.asked == [("open notepad", "voice")] and len(_EscKeys.made) == 2
+
+
+def test_esc_is_watched_only_until_the_words_are_handed_on(monkeypatch):
+    api = _esc_api(monkeypatch)
+    ask = api.ask_mistai
+
+    def sent(*a, **k):
+        assert _EscKeys.made[0].log == ["start", "stop"]
+        _EscKeys.made[0].esc()                              # a request now: its task has its own
+        return ask(*a, **k)
+
+    api.ask_mistai = sent
+    api._google_wake_loop()
+    assert api.turn_over.wait(5)
+    assert api.asked == [("open notepad", "voice")] and api.cut == []
+
+
+def test_a_failed_transcription_after_a_wake_ends_as_before(monkeypatch):
+    api = _esc_api(monkeypatch)
+
+    def broken(_audio):
+        raise sr.UnknownValueError
+
+    api.ptt_recognizer.recognize_google = broken
+    api._google_wake_loop()
+    assert api.turn_over.wait(5)
+    assert api.asked == [] and api.cut == []
+    assert _states(api)[-1] == 'handleListenState("idle","")'
+
+
+def test_esc_twice_on_a_wake_leaves_the_watched_window(monkeypatch):
+    api = _esc_api(monkeypatch)
+    api._current_watch = lambda: pytest.fail("the watch was looked up")
+    api._hey_mist_cancel = threading.Event()
+    api._escape_stops_watch()                               # its presses, seen first
+    api._escape_cancels_wake()
+    api._hey_mist_over()
+    api._escape_stops_watch()                               # its presses, seen after
+
+
+def test_a_wake_logs_its_score_and_threshold_and_no_words(monkeypatch, capsys):
+    api = _hey_api(monkeypatch)
+    api._google_wake_loop()
+    assert api.turn_over.wait(5)
+    out = capsys.readouterr().out
+    assert "[HeyMist] heard (score 0.876, threshold 0.500)" in out
+    assert "notepad" not in out
+
+
+def test_the_detector_keeps_the_score_that_fired():
+    from core.hey_mist import Detector
+
+    det = Detector()
+    scores = iter([0.3, 0.7])
+    det.step = lambda samples: next(scores)
+    assert det.feed(b"\0\0" * 1280, 2, 16000) is False and det.fired_score == 0.0
+    assert det.feed(b"\0\0" * 1280, 2, 16000) is True and det.fired_score == 0.7
+
+
+def test_a_cut_chime_stops_and_one_not_started_yet_never_does(monkeypatch):
+    import importlib.util
+
+    from core import hey_mist
+
+    spec = importlib.util.spec_from_file_location("hey_mist_sounds", hey_mist.__file__)
+    own = importlib.util.module_from_spec(spec)             # conftest stubs the shared one
+    spec.loader.exec_module(own)
+    played, threads = [], []
+    monkeypatch.setattr(own, "_play_wav", lambda data, flags=0: played.append(data))
+    monkeypatch.setattr(own, "threading", SimpleNamespace(
+        Thread=lambda target, **k: SimpleNamespace(start=lambda: threads.append(target))))
+    own.play_sound("wake")
+    own.stop_sound()
+    threads.pop()()
+    assert played == [None]
+    own.play_sound("wake")
+    threads.pop()()
+    assert played == [None, own.sound_wav("wake")]
 
 
 def test_hey_mist_is_off_until_turned_on_and_is_remembered(monkeypatch):

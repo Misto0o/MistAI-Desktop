@@ -7324,8 +7324,9 @@ def test_recalling_a_fact_from_outside_text_flags_the_task():
 # ============================================================
 # AWAY TASKS
 # ============================================================
-# A task whose user is not at this PC (config.AWAY_MODE): every question gets
-# no answer at once, which is never a yes, and nothing is shown or spoken.
+# A task whose user is not at this PC (config.AWAY_MODE): nothing is shown or
+# spoken here. A question goes to api._away_ask when a module set it, else it
+# gets no answer at once, which is never a yes.
 
 def _away_api(running=True):
     api = _confirmation_buttons_api(listen="yes")
@@ -7368,6 +7369,62 @@ def test_questions_at_the_pc_are_asked_again_once_the_away_task_ended():
     api._agent_lock.release()                          # the mode is still "away"
     api.ask_confirmation("Delete it?", "text")
     assert any(js.startswith("showConfirmPrompt(") for js in api.rec["js"])
+
+
+@pytest.mark.parametrize("said, answer", [
+    ("yes", ("yes", "button")), ("no", ("no", "button")), (None, (None, "typed")),
+    ("Yes", (None, "typed")), ("remember", (None, "typed")), ("sure", (None, "typed")),
+    ("", (None, "typed")), (True, (None, "typed"))])
+def test_an_away_user_is_asked_where_they_are_and_only_yes_is_a_yes(said, answer):
+    api, asked = _away_api(), []
+    api._away_ask = lambda *a: asked.append(a) or said
+    card = {"question": "Run this?", "detail": "del x"}
+    config.set_confirm_card(api, "Run it?", card)
+    assert api.ask_confirmation("Run it?", "away", offer_remember=True) == answer
+    assert asked == [("Run it?", card, "confirm")]
+    assert getattr(api, "_away_unanswered", 0) == (0 if answer[0] else 1)
+    assert api.rec == {"js": [], "spoken": [], "listens": [], "window": []}
+
+
+def test_a_failed_way_to_the_away_user_is_no_answer():
+    api = _away_api()
+
+    def broken(*_a):
+        raise OSError("no network")
+
+    api._away_ask = broken
+    assert api.ask_confirmation("Delete it?", "away") == (None, "typed")
+    assert api._get_text_answer("Which file?") is None and api._away_unanswered == 2
+
+
+def test_an_away_users_words_answer_a_question():
+    api = _away_api()
+    api._away_ask = lambda question, card, kind: f"{kind}: the blue one"
+    assert api._get_text_answer("Which file?") == "text: the blue one"
+
+
+def test_the_away_user_is_not_asked_about_a_task_at_the_pc():
+    api = _away_api()
+    api._task_input_mode = "text"
+    api._away_ask = lambda *_a: pytest.fail("asked the away user")
+    api.ask_confirmation("Delete it?", "text")
+    assert any(js.startswith("showConfirmPrompt(") for js in api.rec["js"])
+
+
+def test_waiting_for_the_away_user_is_counted(monkeypatch):
+    api, clock = _away_api(), SimpleNamespace(t=100.0)
+    monkeypatch.setattr(config.time, "monotonic", lambda: clock.t)
+
+    def ask(*_a):
+        clock.t += 60
+        assert config.away_waited(api) == 60            # while it still waits
+        return "yes"
+
+    api._away_ask = ask
+    assert config.away_waited(api) == 0
+    api.ask_confirmation("Delete it?", "away")
+    clock.t += 60
+    assert config.away_waited(api) == 60
 
 
 def test_an_away_task_stops_a_plan_that_asks_to_continue():

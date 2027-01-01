@@ -110,6 +110,7 @@ def _no_sounds(monkeypatch):
     from core import hey_mist
 
     monkeypatch.setattr(hey_mist, "play_sound", lambda name: None)
+    monkeypatch.setattr(hey_mist, "stop_sound", lambda: None)
 
 
 # ============================================================

@@ -2984,8 +2984,9 @@ def unattended_mode():
 
 
 # ask_mistai's input_mode for a task whose user is not at this PC: nobody can
-# answer here, so every question it asks gets no answer (never a yes) and
-# remembered approvals don't count (core/api.py AWAY TASKS).
+# answer here, so its questions are never asked here and remembered approvals
+# don't count (core/api.py AWAY TASKS). Without a module that can reach the
+# user (Api._away_ask) every question gets no answer, which is never a yes.
 AWAY_MODE = "away"
 
 
@@ -2997,9 +2998,37 @@ def away_task(api):
 
 
 def away_no_answer(api):
-    """Counts a question an away task asked."""
+    """Counts a question an away task asked and got no answer to."""
     api._away_unanswered = getattr(api, "_away_unanswered", 0) + 1
     print("[Confirm] no answer: the user is away")
+
+
+def away_answer(api, question, card=None, kind="confirm"):
+    """The away user's answer, or None. api._away_ask(question, card, kind)
+    reaches them; without it, or when it fails, nothing came. kind "confirm":
+    exactly "yes" or "no", anything else is no answer; "text": their words."""
+    ask, answer = getattr(api, "_away_ask", None), None
+    if callable(ask):
+        started = api._away_asking_since = time.monotonic()
+        try:
+            answer = ask(question, card, kind)
+        except Exception as e:
+            print(f"[Confirm] the away user was not asked ({type(e).__name__})")
+        finally:
+            api._away_asking_since = None
+            api._away_waited = (getattr(api, "_away_waited", 0.0)
+                                + time.monotonic() - started)
+    if (not isinstance(answer, str) or not answer.strip()
+            or (kind == "confirm" and answer not in ("yes", "no"))):
+        away_no_answer(api)
+        return None
+    return answer
+
+
+def away_waited(api):
+    """Seconds this task has spent waiting for its away user."""
+    since = getattr(api, "_away_asking_since", None)
+    return getattr(api, "_away_waited", 0.0) + (time.monotonic() - since if since else 0.0)
 
 
 def extra_protected_paths():

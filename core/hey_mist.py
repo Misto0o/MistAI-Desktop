@@ -131,6 +131,7 @@ class Detector:
         self._mel, self._embed, self._vad, self._wake = (load(name) for name in MODEL_FILES)
         self._wake_input = self._wake.get_inputs()[0].name
         self.threshold = threshold
+        self.fired_score = 0.0                       # the score of the last wake
         # What "before any sound" looks like: 4 s of faint noise, as openWakeWord.
         noise = np.random.RandomState(0).randint(-1000, 1000, SAMPLE_RATE * 4).astype(np.int16)
         spec = self._mels(noise)
@@ -211,7 +212,9 @@ class Detector:
         self._rest = np.concatenate((self._rest, sound))
         while len(self._rest) >= STEP:
             samples, self._rest = self._rest[:STEP], self._rest[STEP:]
-            if self.step(samples) >= self.threshold:
+            score = self.step(samples)
+            if score >= self.threshold:
+                self.fired_score = score
                 self.reset()                          # never twice for one "Hey Mist"
                 return True
         return False
@@ -270,8 +273,9 @@ def without_wake_word(text):
 # ============================================================
 # SHORT SOUNDS
 # ============================================================
-# Two soft notes made here, played by Windows (winsound), so they never touch
-# the voice's own audio stream. A sound never delays the microphone.
+# Two soft notes made here, played by Windows (PlaySound), so they never touch
+# the voice's own audio stream. A sound never delays the microphone. Not
+# winsound: it plays a sound in memory only to its end, and Esc twice cuts it.
 
 SOUND_RATE = 22050
 SOUNDS = {"wake": ((660, 0.07), (990, 0.09)), "clap": ((880, 0.07), (880, 0.09))}
@@ -296,14 +300,44 @@ def sound_wav(name):
     return out.getvalue()
 
 
+SND_ASYNC, SND_NODEFAULT, SND_MEMORY = 0x1, 0x2, 0x4
+_sound_lock = threading.Lock()
+_sound_cuts = 0                # stop_sound calls: a sound asked for before one never starts
+_wavs = {}                     # kept: Windows reads the memory while it plays
+
+
+# Title: Windows' PlaySound; no data = stop what it plays
+def _play_wav(data, flags=0):
+    import ctypes
+
+    play = ctypes.WinDLL("winmm").PlaySoundW
+    play.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32]
+    play.restype = ctypes.c_int
+    return bool(play(data, None, flags))
+
+
 # Title: play a sound in the background (never raises)
 def play_sound(name):
+    cuts = _sound_cuts
+
     def play():
         try:
-            import winsound
-
-            winsound.PlaySound(sound_wav(name), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+            with _sound_lock:
+                if cuts == _sound_cuts:
+                    data = _wavs.setdefault(name, sound_wav(name))
+                    _play_wav(data, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)
         except Exception as e:
             print(f"[Sound] not played ({type(e).__name__})")
 
     threading.Thread(target=play, daemon=True, name="ShortSound").start()
+
+
+# Title: cut the sound that plays or is about to (never raises)
+def stop_sound():
+    global _sound_cuts
+    try:
+        with _sound_lock:
+            _sound_cuts += 1
+            _play_wav(None)
+    except Exception as e:
+        print(f"[Sound] not stopped ({type(e).__name__})")

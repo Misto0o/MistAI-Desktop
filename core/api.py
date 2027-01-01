@@ -4388,9 +4388,11 @@ class InitiativeActionsMixin:
 
     # Title: Esc twice while a window is watched (a running task comes first)
     def _escape_stops_watch(self):
-        since = time.monotonic() - self.__dict__.get("_task_stopped_at", float("-inf"))
-        if self._agent_lock.locked() or since < clip.ESC_GAP_S * 2:
-            return                                   # these presses stopped the task
+        since = time.monotonic() - max(self.__dict__.get("_task_stopped_at", float("-inf")),
+                                       self._hey_mist_cancelled_at)
+        if (self._agent_lock.locked() or self._hey_mist_cancel is not None
+                or since < clip.ESC_GAP_S * 2):
+            return                                   # these presses stopped the task or a wake
         watch = self._current_watch()
         if watch is not None and self._cancel_watch():
             print("[Watch] Esc twice -- stopped")
@@ -6014,6 +6016,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             with self._wake_microphone() as src:
                 heard = self._hey_mist_listen(src, wake_word, rec, cal, claps, save_clips)
                 if heard is not None:
+                    print(f"[HeyMist] heard (score {wake_word.fired_score:.3f}, "
+                          f"threshold {wake_word.threshold:.3f})")
                     self._hey_mist_heard(heard)
         except Exception as e:
             print(f"[HeyMist] listen error ({type(e).__name__})")
@@ -6098,18 +6102,79 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             return False
         if not self._conversation_lock.acquire(blocking=False):
             return False
-        print("[HeyMist] heard")
         self._ptt_waiting.set()                   # before the mic closes: it is handed over
         self._hey_mist_chunks = chunks
         try:
+            self._hey_mist_cancel = threading.Event()
+            keys = self._hey_mist_keys = clip.InputWatch(
+                on_input=lambda browser: None, on_stop=self._escape_cancels_wake,
+                counts=lambda moving: False, keys_only=True)
+            keys.start()
             hey_mist.play_sound("wake")
             threading.Thread(target=self._ptt_turn, kwargs={"woken": True}, daemon=True,
                              name="HeyMist").start()
         except Exception:
+            self._hey_mist_over()
             self._ptt_waiting.clear()
             self._conversation_lock.release()
             raise
         return True
+
+    # Esc twice cancels a wake until its words are handed on (_hey_mist_over);
+    # from then on it is a request like any other. _hey_mist_cancel exists only
+    # that long and is set by the cancel.
+    _hey_mist_cancel = None
+    _hey_mist_keys = None
+    _hey_mist_cancelled_at = float("-inf")       # _escape_stops_watch
+    _hey_mist_cancel_lock = threading.Lock()
+
+    # Title: Esc twice after "Hey Mist"
+    def _escape_cancels_wake(self):
+        with self._hey_mist_cancel_lock:
+            cancel = self._hey_mist_cancel
+            if cancel is None or cancel.is_set():
+                return
+            self._hey_mist_cancelled_at = time.monotonic()
+            cancel.set()
+            self._ptt_stop_event().set()         # after cancel: _ptt_turn clears it first
+        print("[HeyMist] Esc twice -- cancelled")
+        hey_mist.stop_sound()
+        self.tts.interrupt()
+
+    # Title: a wake can't be cancelled any more; True when it was
+    def _hey_mist_over(self):
+        with self._hey_mist_cancel_lock:
+            cancel, self._hey_mist_cancel = self._hey_mist_cancel, None
+            keys, self._hey_mist_keys = self._hey_mist_keys, None
+        if keys is not None:
+            keys.stop()
+        return cancel is not None and cancel.is_set()
+
+    # Title: turn a wake's clip into text, unless it is cancelled meanwhile
+    @staticmethod
+    def _unless_cancelled(cancel, read):
+        """read()'s result, or _PTT_CANCELLED as soon as ``cancel`` is set: the
+        engine can't be interrupted, so it ends on its own thread, unused."""
+        out, done = {}, threading.Event()
+
+        def work():
+            try:
+                out["text"] = read()
+            except Exception as e:
+                out["error"] = e
+            finally:
+                done.set()
+
+        if cancel.is_set():
+            return _PTT_CANCELLED
+        threading.Thread(target=work, daemon=True, name="WakeText").start()
+        while not done.wait(0.05) and not cancel.is_set():
+            pass
+        if cancel.is_set():
+            return _PTT_CANCELLED
+        if "error" in out:
+            raise out["error"]
+        return out["text"]
 
     @contextmanager
     def _wake_microphone(self):
@@ -6411,6 +6476,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                         src, timeout=timeout, phrase_time_limit=phrase_limit
                     )
                     self._voice_mark("speech_end")
+                    cancel = self._hey_mist_cancel if ptt else None
+                    if cancel is not None and cancel.is_set():
+                        self._voice_mark("cancelled", end=True)
+                        if diag is not None:
+                            diag["result"] = "cancelled"
+                        return _PTT_CANCELLED
                     if ptt:
                         if not self._ptt_stop_event().is_set():   # measured to the end
                             self._ptt_calibrated_at = time.monotonic()
@@ -6433,12 +6504,16 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                         return None
                     # Every listen but push-to-talk answers a question of
                     # Mist's, which the on-PC engine judges more strictly.
-                    text = stt.transcribe(rec, audio, answer=not ptt,
-                                          hints=self._speech_hints,
-                                          people=self._messaged_people)
-                    self._voice_mark("stt_done")
+                    def read():
+                        return stt.transcribe(rec, audio, answer=not ptt,
+                                              hints=self._speech_hints,
+                                              people=self._messaged_people)
+
+                    text = read() if cancel is None else self._unless_cancelled(cancel, read)
+                    cancelled = text is _PTT_CANCELLED
+                    self._voice_mark("cancelled" if cancelled else "stt_done", end=cancelled)
                     if diag is not None:
-                        diag["result"] = "ok"
+                        diag["result"] = "cancelled" if cancelled else "ok"
                     return text
             except Exception as e:
                 if diag is not None:
@@ -6660,6 +6735,10 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         stop = self._ptt_stop_event()
         try:
             stop.clear()                          # a press never leaks into this turn
+            cancel = self._hey_mist_cancel if woken else None
+            if cancel is not None and cancel.is_set():       # Esc twice already
+                self._ptt_waiting.clear()
+                return idle()
             self._ptt_mic_live = False
             self._voice_start("hey mist" if woken else "ptt", t0=self.__dict__.pop("_ptt_press_t", None))
             self._voice_mark("turn_thread")
@@ -6671,6 +6750,9 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                 self._notify_js('handleListenState("listening","")')
 
             heard = self._listen_once(timeout=6, on_listening=listening, ptt=True)
+            if woken and self._hey_mist_over():   # Esc twice: what was heard is dropped
+                self._ptt_waiting.clear()
+                return idle()
             if heard is _PTT_CANCELLED:
                 return self._ptt_cancelled(idle)
             cmd = (heard or "").strip()
@@ -6695,6 +6777,8 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             if not idle_sent:
                 idle("Push-to-talk failed")
         finally:
+            if woken:
+                self._hey_mist_over()             # before stop.clear: a late Esc sets nothing
             self._ptt_waiting.clear()
             stop.clear()
             self.__dict__.pop("_hey_mist_chunks", None)
@@ -7656,10 +7740,12 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
     # AWAY TASKS
     # ------------------------------------------------------------
     # A task run with input_mode config.AWAY_MODE: its user is not at this PC.
-    # Every yes/no and ask_user question it asks is answered "nothing came" at
-    # once, which every caller already treats as not approved. Nothing is shown
-    # or spoken, so nobody else here can say yes for them. _away_unanswered
-    # counts the questions (config away_task, away_no_answer).
+    # Its yes/no and ask_user questions are never shown or spoken here, so
+    # nobody else can say yes for them. They go to _away_ask, which an optional
+    # module may set (config away_answer); without it "nothing came" at once,
+    # which every caller already treats as not approved. "Always for this
+    # person" is never offered. _away_unanswered counts questions without an
+    # answer; the wait for an answer is not the task's working time.
 
     CONFIRM_LISTEN_TIMEOUT = 10
     CONFIRM_TEXT_TIMEOUT = 60
@@ -7673,12 +7759,13 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
         "button", "typed" or "voice"; answer None when nothing came. A stop
         request wakes it (stop_current_task). Never logs the question.
         offer_remember: also show "Always for this person" (its click answers
-        "remember" from the button). An away task gets no answer (AWAY TASKS)."""
+        "remember" from the button). An away task's user is asked where they
+        are, never here (AWAY TASKS)."""
         if input_mode == config.AWAY_MODE or config.away_task(self):
-            take_confirm_card(self, question)
+            card = take_confirm_card(self, question)
             take_spoken_question(self, question)
-            config.away_no_answer(self)
-            return None, "typed"
+            answer = config.away_answer(self, question, card)
+            return answer, "button" if answer else "typed"
         nonce = secrets.token_hex(16)           # this prompt's id: only its page answer counts
         with self._answer_lock:
             self._pending_answer = self._pending_source = None
@@ -7809,8 +7896,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
 
     def _get_text_answer(self, question, timeout=60):
         if config.away_task(self):
-            config.away_no_answer(self)
-            return None
+            return config.away_answer(self, question, kind="text")
         with self._answer_lock:
             self._pending_answer = None
             self._answer_event.clear()
@@ -8275,6 +8361,7 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
                     my_gen = self._agent_generation
                     self._agent_task = message
                     self._task_input_mode = input_mode   # config.away_task, _say_watch_started
+                    self._away_waited = 0.0
                     self._start_user_words(original_goal, said, resume_rec, continued)
                     self._agent_started_at = time.time()
                     self._reset_narration()
@@ -8412,6 +8499,11 @@ class Api(InitiativeActionsMixin, WelcomeHomeActionsMixin, WindowActionsMixin, S
             # caller then treated Mist as idle. Wait for the real end; if a
             # hard ceiling is hit, say so explicitly rather than pretending.
             finished = done_event.wait(timeout=self.AGENT_HARD_TIMEOUT)
+            waited = 0.0
+            while (not finished and input_mode == config.AWAY_MODE
+                   and (more := config.away_waited(self) - waited) > 0):
+                waited += more               # AWAY TASKS: waiting is not work
+                finished = done_event.wait(timeout=more)
             if not finished:
                 print(f"[API] ask_mistai: agent still running after "
                       f"{self.AGENT_HARD_TIMEOUT}s -- reporting busy, not done")

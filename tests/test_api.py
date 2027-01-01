@@ -1796,6 +1796,27 @@ def test_the_result_says_when_the_task_was_stopped(stop, result, said):
     assert Api.ask_mistai(api, "open calculator")["stopped"] is said
 
 
+@pytest.mark.parametrize("mode, error", [("away", ""), ("text", "still_running")])
+def test_waiting_for_an_away_user_is_not_working_time(mode, error):
+    """The limit is 0.01 s of work; the answer takes 0.3 s."""
+    from core import config
+
+    api = _locked_api()
+    api._away_ask = lambda *_a: time.sleep(0.3) or "yes"
+
+    def run_project(*_args, on_done, **_kwargs):
+        def work():
+            config.away_answer(api, "Delete it?")
+            on_done({"success": True, "speech": "Hi."})
+
+        threading.Thread(target=work, daemon=True).start()
+        while not config.away_waited(api):
+            time.sleep(0.001)
+
+    api.agent.run_project = run_project
+    assert Api.ask_mistai(api, "open calculator", input_mode=mode)["error"] == error
+
+
 def test_typed_stop_interrupts_an_active_agent_instead_of_becoming_filler():
     api = Api.__new__(Api)
     api._agent_lock = threading.Lock()
